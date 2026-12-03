@@ -4,7 +4,7 @@
 
 <h1 align="center">GMXBUILDER</h1>
 
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://gmxbuilder.com/">官方网页版</a></p>
 
 **当前正式版：1.0.0。** [发布文件与安装目录](docs/RELEASE.zh-CN.md)。
 

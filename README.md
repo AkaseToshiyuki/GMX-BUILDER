@@ -4,7 +4,7 @@
 
 <h1 align="center">GMXBUILDER</h1>
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://gmxbuilder.com/">Official web app</a></p>
 
 **Current stable release: 1.0.0.** [Release files and installation layout](docs/RELEASE.md).
 
