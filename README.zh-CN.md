@@ -91,4 +91,4 @@ gmxbuilder --help
 
 如果 GMXBUILDER 支持了公开研究，请引用本软件以及导出 `CITATIONS.json` 中列出的方法、力场、水模型和参数化文献。仓库引用元数据见 [`CITATION.cff`](CITATION.cff)。
 
-GMXBUILDER 原创代码与文档使用 GNU General Public License v3.0 或更高版本。公开分发的修改版本必须继续使用 GPL 并提供对应源代码，不允许闭源衍生。科学数据、力场、生成参数和外部程序仍保留各自上游许可证与引用要求；再分发前请阅读许可证说明与第三方声明。
+GMXBUILDER 原创代码与文档采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条排除 Anthropic 及该条定义的其他主体。再分发时须保留规定的声明及排除条款。适用范围和第三方条款见[许可证说明](LICENSING.zh-CN.md)与[第三方声明](THIRD_PARTY_NOTICES.zh-CN.md)。

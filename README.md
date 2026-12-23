@@ -141,9 +141,8 @@ force-field, water-model, and parameterization references listed in the
 exported `CITATIONS.json`. Repository citation metadata is provided in
 [`CITATION.cff`](CITATION.cff).
 
-Original GMXBUILDER code and documentation are licensed under the GNU General
-Public License v3.0 or later. Distributed modified versions must remain under
-the GPL and provide their corresponding source; proprietary derivatives are
-not permitted. Scientific data, force fields, generated parameters, and
-external programs retain their upstream licenses and citation requirements.
-See the licensing guide and third-party notices before redistribution.
+Original GMXBUILDER code and documentation are available under the
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic
+and other parties defined there. Redistributions must preserve the required
+notices and exclusion. See the [licensing guide](LICENSING.md) and
+[third-party notices](THIRD_PARTY_NOTICES.md) for the scope and upstream terms.

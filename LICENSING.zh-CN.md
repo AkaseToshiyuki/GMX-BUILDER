@@ -6,9 +6,11 @@
 
 Copyright (C) 2026 Haochen Yang.
 
-GMXBUILDER 原创代码与文档采用 GNU General Public License 第 3 版或任意更高版本（`GPL-3.0-or-later`）。使用者可以在 GPL 条件下使用、研究、修改和再分发。公开传递修改版或与 GPL 覆盖代码结合的版本时，必须保留声明、继续使用 GPL，并按许可证要求提供对应源代码；不得将 GPL 覆盖的 GMXBUILDER 代码制作为闭源衍生品。
+本次修订的 GMXBUILDER 原创代码与文档采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)，条款来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)。软件包中的许可标识为 `LicenseRef-MITNC-1.0`。
 
-完整 GPLv3 正文见 [`LICENSE`](LICENSE)。已经依据 MIT License 获得的旧版本仍按其当时随附的许可有效；GPL 适用于本版本以及后续明确采用 GPL 的版本。
+第 2 条排除 Anthropic, PBC 及该条定义的其他主体。其他接收者在遵守许可证的前提下，可以使用、修改、再分发、再许可和销售作品。作品的副本或实质性部分须保留版权声明、许可声明和第 2 条。再分发、再许可及衍生作品仍须遵守该排除条款。
+
+完整条款以英文 [LICENSE](LICENSE) 为准。此前按 MIT 或 GPL-3.0-or-later 分发的副本继续适用其原有条款。
 
 ## 第三方材料边界
 
@@ -24,4 +26,4 @@ GMXBUILDER 原创代码与文档采用 GNU General Public License 第 3 版或�
 
 ## 商标与科学保证
 
-GPL 不授予使用 GMXBUILDER 名称或标志暗示认可的权利。软件和生成体系均不附带保证；通过构建检查不代表已经证明生物学正确性、平衡性或特定模拟用途适用性。
+使用 GMXBUILDER 名称或标志暗示项目方认可须另行获得许可。软件和生成体系均不附带保证；通过构建检查不代表已经证明生物学正确性、平衡性或特定模拟用途适用性。

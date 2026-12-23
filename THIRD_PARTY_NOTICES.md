@@ -4,9 +4,9 @@
 
 GMXBUILDER combines original orchestration code with scientific data formats,
 force-field ports and optional external programs. The project-level
-GPL-3.0-or-later license applies only to original GMXBUILDER code and
-documentation. It does
-not replace upstream licenses, citation requirements or usage conditions.
+[MITNC-1.0](LICENSE) license applies only to original GMXBUILDER code and
+documentation. Third-party materials retain their upstream licenses,
+citation requirements and usage conditions.
 
 ## Force-field data
 
@@ -45,7 +45,7 @@ themselves are Amber-derived and the Amber project states its force fields are
 public domain; the GROMACS file format descends from the ffamber ports now in
 GROMACS, under LGPL-2.1-or-later. Rather than redistribute on that inference,
 GMXBUILDER installs the archive from its official source and ships only the
-merge logic, which is original GPL-3.0-or-later work.
+merge logic, which is original MITNC-1.0 work.
 
 Cite OL24 (Zgarbova et al., J. Chem. Theory Comput. 21, 833-846, 2025) and the
 refinements it builds on; the assembled `forcefield.doc` lists all of them.
@@ -102,7 +102,7 @@ packages rather than vendoring their source:
 
 Their respective licenses and citation requirements remain upstream. Generated
 packages include `CITATIONS.json` with the model and tool references. The
-project GPL license does not replace Martini model citation requirements.
+project MITNC-1.0 license does not replace Martini model citation requirements.
 
 ## Installed Python dependencies
 

@@ -6,18 +6,19 @@
 
 Copyright (C) 2026 Haochen Yang.
 
-Original GMXBUILDER code and documentation are licensed under the GNU General
-Public License, version 3, or (at your option) any later version
-(`GPL-3.0-or-later`). You may use, study, modify, and redistribute that work
-under the GPL. If you convey a modified or combined GPL-covered version, you
-must preserve the notices, license the covered work under the GPL, and provide
-the corresponding source as required by the license. Proprietary derivatives
-of GPL-covered GMXBUILDER code are not permitted.
+Original GMXBUILDER code and documentation in this revision are covered by
+the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), based on the
+[upstream license](https://github.com/the-shop/mitnc). The package license
+identifier is `LicenseRef-MITNC-1.0`.
 
-The complete GPLv3 text is in [`LICENSE`](LICENSE). Earlier GMXBUILDER versions
-already received under the MIT License remain available to those recipients
-under the terms granted with those versions; the GPL applies to this release
-and later GPL-licensed releases.
+Section 2 excludes Anthropic, PBC and the other parties defined there.
+Subject to the license, other recipients may use, modify, redistribute,
+sublicense and sell the work. Copies and substantial portions must retain
+the copyright and permission notices and Section 2. The exclusion continues
+to apply to redistributions, sublicenses and derivative works.
+
+The full terms are in [LICENSE](LICENSE). Copies previously distributed
+under MIT or GPL-3.0-or-later retain their original terms.
 
 ## Third-party scope
 
@@ -38,7 +39,7 @@ license controls the affected third-party material.
 
 ## No trademark or scientific warranty
 
-The GPL does not grant rights to use the GMXBUILDER name or logo to imply
-endorsement. The software and generated systems are provided without warranty.
+Use of the GMXBUILDER name or logo to imply endorsement requires separate
+permission. The software and generated systems are provided without warranty.
 Passing construction checks does not establish biological correctness,
 equilibrium, or fitness for a particular simulation.

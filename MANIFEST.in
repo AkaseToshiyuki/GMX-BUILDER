@@ -3,6 +3,7 @@ exclude AGENTS.md CLAUDE.md
 include install-local.sh
 include uv.lock
 include CITATION.cff
+include LICENSING.md LICENSING.zh-CN.md README.zh-CN.md
 include THIRD_PARTY_NOTICES.md
 include THIRD_PARTY_NOTICES.zh-CN.md
 recursive-include deploy *
