@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ from gmxbuilder.pipeline.step_executor import StepRunner, _get_module, get_pipel
 from gmxbuilder.web import server
 from gmxbuilder.web.server import app, task_manager
 from gmxbuilder.web.task_types import get_all_task_types, get_task_type
-from tests.prerequisites import requires_gaff_runtime, requires_lfs_assets
+from tests.prerequisites import requires_gromacs, requires_martini_assets
 
 
 def test_martini_task_types_and_workflow_modules_are_independent():
@@ -95,7 +96,7 @@ def test_martini_task_types_and_workflow_modules_are_independent():
         assert len(set(classes)) == len(expected)
 
 
-@requires_lfs_assets
+@requires_martini_assets
 def test_martini_assets_and_public_boundaries_are_explicit():
     verified = verify_assets()
     capabilities = public_capabilities()
@@ -557,7 +558,7 @@ def test_cg_orientation_preview_matches_manual_check_coordinates(tmp_path, monke
     )
 
 
-@requires_lfs_assets
+@requires_martini_assets
 def test_coarse_grained_capabilities_and_protein_free_input_api(tmp_path, monkeypatch):
     monkeypatch.setattr(task_manager, "root", tmp_path)
     server._step_runners.clear()
@@ -638,7 +639,9 @@ def test_coarse_grained_frontend_keeps_step_validation_and_viewer_confirmation_s
     assert "buildModuleConfig(stepName)[stepName]" in app_source
     # Shared input selection is exercised by the browser tests for all three workflows.
     assert "this browser does not provide a working WebGL context" in app_source
-    assert "cgConfirmation.disabled = cgViewerRendered !== true" in app_source
+    assert "cg-confirm-system" not in app_source
+    assert "window.isFinalReviewConfirmed()" in app_source
+    assert 'id="panel-final_review"' in template
     assert "await _doCheckStep(spec[1], spec[2], spec[0]);" in app_source
     assert "if (spec[1] !== 'cg_model') await renderCoarseGrainedViewer" not in app_source
     assert 'id="cg-mapping-controls"' in template
@@ -654,11 +657,11 @@ def test_coarse_grained_frontend_keeps_step_validation_and_viewer_confirmation_s
     assert 'id="cg-orient-manual-phi"' in template
     assert "/api/cg-orient-preview/" in app_source
     assert "viewer.removeAllShapes()" in app_source
-    assert "function addCgOrientationPlaneMarkers" in app_source
-    assert "Number(halfThicknessNm) * 10.0" in app_source
+    assert "GMXOrientation.cg.planes(viewer, pdb)" in app_source
     assert "stepName !== 'cg_mapping' && stepName !== 'cg_orientation'" in app_source
     assert "GMXStyle.apply(viewer, GMXStyle.pdbAtoms(viewer, pdb), {coarse: true})" in app_source
-    assert "not an energy-minimized or equilibrated membrane" in template
+    assert "dry COBY structure" in template
+    assert "Run energy minimization, NVT and semi-isotropic NPT" in template
 
 
 def _run(runner: StepRunner, step: str, config: dict) -> None:
@@ -702,9 +705,10 @@ def _write_glycine_hairpin(path: Path) -> None:
     path.write_text("\n".join(lines) + "\nEND\n", encoding="utf-8")
 
 
-@requires_lfs_assets
-def test_real_martinize_and_coby_solution_protein_path(tmp_path):
-    """Exercise the previously uncovered atomistic-to-CG protein path."""
+@pytest.fixture(scope="module")
+def solution_hairpin(tmp_path_factory):
+    """Prepare the common, unconfirmed system once. Consumers only read this tree."""
+    tmp_path = tmp_path_factory.mktemp("solution-hairpin")
     pdb = tmp_path / "gly_hairpin.pdb"
     _write_glycine_hairpin(pdb)
     runner = StepRunner(tmp_path / "task", pipeline_type="martini3-solvent")
@@ -730,13 +734,6 @@ def test_real_martinize_and_coby_solution_protein_path(tmp_path):
             "elastic_upper": 0.9,
         },
     )
-    mapped = runner.load_system("cg_mapping")
-    assert mapped is not None
-    assert mapped.component_by_kind(ComponentKind.PROTEIN)
-    assert mapped.metadata["cg_mapping"]["beads"] == 8
-    assert mapped.metadata["cg_mapping"]["elastic_network"] is True
-    topology_text = "\n".join(mapped.metadata["cg_topology_texts"].values())
-    assert "Rubber band" in topology_text or "RUBBER" in topology_text.upper()
     _run(
         runner,
         "cg_environment",
@@ -760,6 +757,20 @@ def test_real_martinize_and_coby_solution_protein_path(tmp_path):
             "confirm_system": False,
         },
     )
+    return runner.task_dir
+
+
+@requires_martini_assets
+def test_real_martinize_and_coby_solution_protein_path(solution_hairpin):
+    """Check mapping and the hydrated system even without GROMACS."""
+    runner = StepRunner(solution_hairpin, pipeline_type="martini3-solvent")
+    mapped = runner.load_system("cg_mapping")
+    assert mapped is not None
+    assert mapped.component_by_kind(ComponentKind.PROTEIN)
+    assert mapped.metadata["cg_mapping"]["beads"] == 8
+    assert mapped.metadata["cg_mapping"]["elastic_network"] is True
+    topology_text = "\n".join(mapped.metadata["cg_topology_texts"].values())
+    assert "Rubber band" in topology_text or "RUBBER" in topology_text.upper()
     final = runner.load_system("cg_system")
     assert final is not None
     quality = final.metadata["cg_scientific_check"]
@@ -769,9 +780,10 @@ def test_real_martinize_and_coby_solution_protein_path(tmp_path):
     assert final.component_by_kind(ComponentKind.PROTEIN)
 
 
-@requires_gaff_runtime
-@requires_lfs_assets
-def test_real_coby_mixed_bilayer_exports_exact_neutral_package(tmp_path):
+@requires_gromacs
+@requires_martini_assets
+@pytest.mark.parametrize("layers", [{}, {"padding_lower_nm": 1.2, "padding_upper_nm": 3.1}])
+def test_real_coby_mixed_bilayer_exports_exact_neutral_package(tmp_path, layers):
     """Run the pinned builder, not a mock, across the complete pure-bilayer path."""
     runner = StepRunner(tmp_path / "task", pipeline_type="martini3-bilayer")
     _run(runner, "input", {"include_protein": False, "environment": "bilayer"})
@@ -803,11 +815,18 @@ def test_real_coby_mixed_bilayer_exports_exact_neutral_package(tmp_path):
             ],
         },
     )
-    _run(runner, "cg_solvation", {"include_solvent": True, "salt_molarity": 0.15})
+    _run(runner, "cg_solvation", {"include_solvent": True, "salt_molarity": 0.15, **layers})
     _run(runner, "cg_system", {"salt_molarity": 0.15, "confirm_system": False})
 
     final = runner.load_system("cg_system")
     assert final is not None
+    if layers:
+        from gmxbuilder.modules.solvation.membrane_exclusion import membrane_slab
+
+        for stage in ("cg_solvation", "cg_system"):
+            wet = runner.load_system(stage)
+            lower, upper, height = membrane_slab(wet)
+            assert [lower, height - upper] == pytest.approx([1.2, 3.1], abs=0.0011)
     quality = final.metadata["cg_scientific_check"]
     assert quality["passed"] is True
     assert quality["net_charge_e"] == pytest.approx(0.0, abs=1e-5)
@@ -880,13 +899,26 @@ def test_real_coby_mixed_bilayer_exports_exact_neutral_package(tmp_path):
             "mdp/production.mdp",
         } <= members
         manifest = json.loads(archive.read("manifest.json"))
+        actual = {
+            entry.filename: entry.file_size
+            for entry in archive.infolist()
+            if entry.filename != "manifest.json"
+        }
+        assert actual == {item["path"]: item["bytes"] for item in manifest["provenance"]["files"]}
+        assert sum(actual.values()) == manifest["provenance"]["total_bytes"]
         assert manifest["coordinate_source"] == "exact cg_system Check checkpoint"
         assert manifest["simulation_ready"] is True
+        assert set(manifest["validated_mdp_files"]) == {
+            "mdp/mini.mdp",
+            "mdp/equilibration_1.mdp",
+            "mdp/equilibration_2.mdp",
+            "mdp/production.mdp",
+        }
         for member in members:
             assert not member.startswith("/") and ".." not in Path(member).parts
 
 
-@requires_lfs_assets
+@requires_martini_assets
 def test_coarse_grained_cli_builds_dry_bilayer_package(tmp_path, monkeypatch):
     output = tmp_path / "cli-output"
 
@@ -921,39 +953,23 @@ def test_coarse_grained_cli_builds_dry_bilayer_package(tmp_path, monkeypatch):
         assert "run_md.sh" not in archive.namelist()
         assert not any(name.startswith("mdp/") for name in archive.namelist())
         manifest = json.loads(archive.read("manifest.json"))
+        actual = {
+            entry.filename: entry.file_size
+            for entry in archive.infolist()
+            if entry.filename != "manifest.json"
+        }
+        assert actual == {item["path"]: item["bytes"] for item in manifest["provenance"]["files"]}
+        assert sum(actual.values()) == manifest["provenance"]["total_bytes"]
         assert manifest["gromacs_validation"] == "not-requested"
+        assert manifest["validated_mdp_files"] == []
 
 
-@requires_lfs_assets
-def test_real_martinize_and_coby_solution_path_exports_a_package(tmp_path):
-    """The solvent workflow's export half, which nothing else reached.
-
-    ``test_real_martinize_and_coby_solution_protein_path`` stops at the
-    ``cg_system`` checkpoint, so the finalize-and-export half of this pipeline
-    had no end-to-end coverage at all -- the bilayer workflow's export was
-    covered and the solvent workflow's was not.
-    """
-    pdb = tmp_path / "gly_hairpin.pdb"
-    _write_glycine_hairpin(pdb)
-    runner = StepRunner(tmp_path / "task", pipeline_type="martini3-solvent")
-    _run(runner, "input", {"pdb": str(pdb), "include_protein": True, "environment": "solution"})
-    _run(runner, "cg_model", {"model": "martini3", "water_model": "W"})
-    _run(
-        runner,
-        "cg_mapping",
-        {
-            "protein_model": "folded",
-            "secondary_structure": "manual",
-            "secondary_structure_string": "HHHHHHHH",
-            "elastic": True,
-            "elastic_lower": 0.3,
-            "elastic_upper": 0.9,
-        },
-    )
-    _run(runner, "cg_environment", {"seed": 2718})
-    _run(runner, "cg_solvation", {"include_solvent": True, "salt_molarity": 0.15})
-    _run(runner, "cg_system", {"salt_molarity": 0.15, "confirm_system": False})
-
+@requires_martini_assets
+@requires_gromacs
+def test_real_martinize_and_coby_solution_path_exports_a_package(tmp_path, solution_hairpin):
+    """Confirm and export an isolated copy, never the shared checkpoints."""
+    task = shutil.copytree(solution_hairpin, tmp_path / "task")
+    runner = StepRunner(task, pipeline_type="martini3-solvent")
     system = runner.load_system("cg_system")
     assert system is not None
     confirmed = np.array(system.structure.coordinates, copy=True)
@@ -986,6 +1002,48 @@ def test_real_martinize_and_coby_solution_path_exports_a_package(tmp_path):
         "manifest.json",
     } <= members
     assert any(name.startswith("mdp/") for name in members)
+    replicas = runner.finalize_from_checkpoint(
+        "cg_system",
+        simparams={"equilibration_1": False, "equilibration_2": True},
+        export_config={"write_mdp": True, "system_name": "cg_replicas", "replica_count": 2},
+    )
+    assert replicas["status"] == "ok", replicas
+    with zipfile.ZipFile(replicas["zip_path"]) as handle:
+        plan = json.loads(handle.read("manifest.json"))["independent_replicas"]
+        assert len(set(plan["velocity_seeds"])) == 2
+        for n, seed in enumerate(plan["velocity_seeds"], 1):
+            text = handle.read(f"mdp/replicas/replica-{n:03}/equilibration_2.mdp").decode()
+            assert f"gen-seed = {seed}" in text
+
+    shared = runner.finalize_from_checkpoint(
+        "cg_system",
+        simparams={"equilibration_1": False, "equilibration_2": True},
+        export_config={"write_mdp": True, "replica_count": 2, "replica_equilibration": "shared"},
+    )
+    assert shared["status"] == "ok", shared
+    with zipfile.ZipFile(shared["zip_path"]) as handle:
+        manifest = json.loads(handle.read("manifest.json"))
+        assert set(manifest["validated_mdp_files"]) == {
+            "mdp/mini.mdp",
+            "mdp/equilibration_2.mdp",
+            "mdp/production.mdp",
+            "mdp/replicas/replica-001/production.mdp",
+        }
+        plan = manifest["independent_replicas"]
+        assert plan["equilibration"] == "shared" and plan["branch_stage"] == "production"
+        assert plan["stages"] == ["mini", "equilibration_2", "production"]
+        for n in (1, 2):
+            prefix = f"mdp/replicas/replica-{n:03}/"
+            assert prefix + "production.mdp" in handle.namelist()
+            assert prefix + "equilibration_2.mdp" not in handle.namelist()
+
+    with pytest.raises(ModuleConfigError, match=r"mdp/production\.mdp") as rejected:
+        runner.finalize_from_checkpoint(
+            "cg_system",
+            simparams={"production_tau_p": 0.1, "production_timestep_fs": 20.0},
+            export_config={"write_mdp": True, "system_name": "invalid_pressure_coupling"},
+        )
+    assert "tau-p" in str(rejected.value)
 
     # Exporting must not move a single bead: the confirmed checkpoint is what
     # the user reviewed, and the package has to be that system.
@@ -994,7 +1052,7 @@ def test_real_martinize_and_coby_solution_path_exports_a_package(tmp_path):
     assert np.array_equal(exported.structure.coordinates, confirmed)
 
 
-@requires_lfs_assets
+@requires_martini_assets
 def test_an_elastic_network_that_cannot_form_is_refused_not_silently_omitted(tmp_path):
     """A two-residue peptide has no non-neighbour pair to restrain.
 

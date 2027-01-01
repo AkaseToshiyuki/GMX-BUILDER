@@ -82,6 +82,21 @@ def test_vectorized_blocks_match_independent_array_split_reference():
         np.testing.assert_allclose(_blocks(values, size), expected, atol=1e-14)
 
 
+def test_local_interval_matches_welch_reference_and_zero_variance():
+    from scipy.stats import ttest_ind
+
+    from gmxbuilder.modules.membrane.local_relaxation import compare
+
+    a = np.array([0.1, 0.101, 0.102, 0.099])
+    b = np.array([0.102, 0.101, 0.101, 0.099, 0.097])
+    interval = ttest_ind(b, a, equal_var=False).confidence_interval()
+    check = compare("bond:ab", a, b, 1, 1)
+    assert check["ci95_half_width"] == pytest.approx((interval.high - interval.low) / 2)
+    assert check["passed"] == (max(abs(interval.low), abs(interval.high)) <= 0.002)
+    flat = np.full(4, 0.1)
+    assert compare("bond:ab", flat, flat, 1, 1)["ci95_half_width"] == 0
+
+
 def test_constant_unvisited_torsion_sector_is_explicit_and_not_a_frozen_trajectory():
     item = local_fixture()
     for key in item["series"]:

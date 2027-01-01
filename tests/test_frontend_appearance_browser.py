@@ -28,6 +28,24 @@ def themed_page(browser, live_server):
         browser.set_window_size(**original_size)
 
 
+@pytest.mark.parametrize("width", [1280, 390])
+def test_homepage_identifies_the_official_repository(themed_page, width):
+    page = themed_page
+    page.set_window_size(width, 900)
+    link = page.find_element("css selector", '#panel-task-type a[itemprop="codeRepository"]')
+    docs = page.find_element("css selector", '.home-links a[href="/docs"]')
+    assert docs.is_displayed() and docs.text == "Documentation"
+    assert docs.rect["x"] + docs.rect["width"] <= link.rect["x"] + 1
+    assert abs(docs.rect["y"] - link.rect["y"]) < 2
+    assert link.is_displayed() and link.text == "Official GitHub repository"
+    assert link.get_attribute("href") == "https://github.com/AkaseToshiyuki/GMX-BUILDER"
+    assert page.execute_script(
+        "const r = arguments[0].getBoundingClientRect();"
+        "return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;",
+        link,
+    )
+
+
 def test_classic_rollback_survives_workflow_navigation_and_reload(themed_page, live_server):
     page = themed_page
     page.get(live_server + "/?appearance=classic")

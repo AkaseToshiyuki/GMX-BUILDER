@@ -107,6 +107,26 @@ class LibraryEntry:
     admitted_files: tuple[Path, ...] | None = None
     validation_summary: dict | None = None
 
+    def galactose_diagnostics(self) -> Iterator[dict]:
+        """Stream an admitted entry's ring evidence on demand, outside the gate."""
+        from gmxbuilder.modules.membrane.galactose_rings import RINGS, measure_rings, source_record
+
+        lipid = self.metadata.get("lipid_name")
+        if lipid not in RINGS or self.metadata.get("parameter_family") not in {
+            "charmm36-lipid",
+            "charmm36m-lipid",
+        }:
+            return
+        provenance = {r["file"]: r for r in self.metadata.get("conformer_provenance", [])}
+        for path in self.conformer_files:
+            with np.load(path, allow_pickle=False) as data:
+                names = data["atom_names"].tolist()
+                if names != self.metadata["atom_names"]:
+                    raise ValueError(f"Atom order does not match metadata: {path}")
+                rings = measure_rings(lipid, names, data["coords"])
+            source = source_record(self.metadata, provenance.get(path.name, {"file": path.name}))
+            yield {"lipid": lipid, "source": source, "rings": rings}
+
     @property
     def conformer_files(self) -> list[Path]:
         return (
@@ -145,6 +165,7 @@ class EquilibratedLipidLibrary:
 
     def __init__(self, roots: list[str | Path] | None = None):
         self.require_v4 = roots is None
+        self.cache_admission = True
         if roots is None:
             from gmxbuilder.runtime.prebuilt_assets import ensure_prebuilt_assets
 
@@ -330,13 +351,29 @@ class EquilibratedLipidLibrary:
                     from gmxbuilder.modules.membrane.area_observable import AUTOCORRELATION_METHOD
 
                     current = resolve_protocol(lipid_name, expected_family)["sha256"]
-                    valid = _assembled_admission(payload, current, AUTOCORRELATION_METHOD)
+                    if self.cache_admission:
+                        valid = _assembled_admission(payload, current, AUTOCORRELATION_METHOD)
+                    else:
+                        # A one-pass catalog scan can validate the parsed evidence directly
+                        # without retaining large JSON strings in the production LRU.
+                        from gmxbuilder.modules.membrane.v4_evidence import assembled_evidence_valid
+
+                        valid = assembled_evidence_valid(metadata)
                 except (ValueError, KeyError, TypeError):
                     valid = False
                 if valid and metadata.get("reused_from"):
                     from gmxbuilder.modules.membrane.v4_reuse import reused_coordinates_valid
 
                     valid = reused_coordinates_valid(directory, metadata)
+            from gmxbuilder.geometry.inositol import PI_LIPIDS, validate_library_conformers
+
+            if valid and lipid_name.upper() in PI_LIPIDS:
+                try:
+                    validate_library_conformers(
+                        lipid_name.upper(), expected_family, tuple(stored_names), files
+                    )
+                except (KeyError, OSError, ValueError):
+                    valid = False
             if valid:
                 if entry_stamp(directory) != admitted_stamp:
                     raise ValueError("Conformer library changed during admission")
@@ -422,6 +459,8 @@ class EquilibratedLipidLibrary:
         force_field: str,
         lipid_ff: str | None = None,
         rng: np.random.Generator | None = None,
+        *,
+        source: dict | None = None,
     ) -> tuple[np.ndarray, list[str]]:
         from gmxbuilder.modules.membrane.conformer_reader import prepared_entry, stamp
 
@@ -438,6 +477,9 @@ class EquilibratedLipidLibrary:
             )
         generator = rng or np.random.default_rng()
         files = prepared.files if prepared is not None else entry.conformer_files
+        from gmxbuilder.modules.membrane.galactose_sampling import prepare_selection
+
+        selection = prepared.selection if prepared is not None else prepare_selection(entry, files)
         if entry.metadata.get("conformer_sampling") == "equal-replica-then-uniform-conformer":
             if prepared is not None:
                 sources = prepared.sources
@@ -450,6 +492,8 @@ class EquilibratedLipidLibrary:
                 by_name = {path.name: path for path in files}
             selected = sources[int(generator.integers(len(sources)))]
             name = selected[int(generator.integers(len(selected)))]
+            if selection is not None:
+                name = selection.select(name, generator)
             if name not in by_name:
                 raise ValueError("Conformer provenance references an absent coordinate file")
             path = by_name[name]
@@ -467,6 +511,30 @@ class EquilibratedLipidLibrary:
         expected = entry.metadata.get("atom_names", [])
         if expected and atom_names != expected:
             raise ValueError(f"Atom order does not match metadata: {path}")
+        if selection is not None:
+            from gmxbuilder.modules.membrane.galactose_rings import measure_rings, require_chairs
+
+            require_chairs(
+                entry.metadata["lipid_name"],
+                measure_rings(entry.metadata["lipid_name"], atom_names, coords),
+            )
+        if source is not None:
+            from gmxbuilder.modules.membrane.galactose_rings import source_record
+
+            item = next(
+                (
+                    r
+                    for r in entry.metadata.get("conformer_provenance", [])
+                    if r["file"] == path.name
+                ),
+                {"file": path.name},
+            )
+            # Placement retries can select a different replica and frame.
+            source.clear()
+            source.update(source_record(entry.metadata, item))
+            if selection is not None:
+                source["library_metadata_sha256"] = selection.metadata_sha256
+                source["library_coordinates_sha256"] = selection.coordinate_sha256
         if entry.metadata.get("conformer_validation", {}).get("intrinsic_geometry_passed"):
             from gmxbuilder.geometry.molecular_identity import validate_stereochemistry
             from gmxbuilder.modules.membrane.local_conformations import validate_intrinsic_geometry

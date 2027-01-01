@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -14,7 +13,7 @@ from gmxbuilder.io.gro import GROWriter
 from gmxbuilder.io.mdp import derive_velocity_seed
 from gmxbuilder.io.pdb import PDBWriter
 from gmxbuilder.modules.coarse_grained.assets import load_manifest, materialize_assets
-from gmxbuilder.modules.coarse_grained.common import run_checked, write_topology_texts
+from gmxbuilder.modules.coarse_grained.common import write_topology_texts
 from gmxbuilder.modules.coarse_grained.protocol import (
     normalize_protocol,
     write_index,
@@ -28,8 +27,11 @@ from gmxbuilder.modules.export.naming import (
     record_authoritative_archive,
     validated_system_name,
 )
+from gmxbuilder.modules.export.preflight import check_inputs
+from gmxbuilder.modules.export.replicas import prepare_replicas, replica_count, replica_instructions
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
-from gmxbuilder.pipeline.provenance import build_manifest, file_inventory
+from gmxbuilder.pipeline.progress import report_progress
+from gmxbuilder.pipeline.provenance import build_manifest, write_package_manifest
 
 
 class CGExportModule(CGWorkflowAdmission, BaseModule):
@@ -43,12 +45,15 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
                 "output_dir",
                 "system_name",
                 "write_mdp",
+                "replica_count",
+                "replica_equilibration",
                 "execution_hardware",
                 "seed",
                 "_task_dir",
                 "_step_dir",
             },
         )
+        replica_count(config)
         if not config.get("output_dir"):
             raise ModuleConfigError("CG export output directory is missing")
         validated_system_name(config.get("system_name"), default="martini3_system")
@@ -63,6 +68,15 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
         assert_membrane_water_free(system)
         output_dir = Path(str(config["output_dir"])).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
+        count = replica_count(config)
+        equilibration = config.get("replica_equilibration", "independent")
+        replica_plan = None
+        extra_files = []
+        (output_dir / "run_md.sh").unlink(missing_ok=True)
+        for name in ("mini", "equilibration_1", "equilibration_2", "production"):
+            (output_dir / "mdp" / f"{name}.mdp").unlink(missing_ok=True)
+        (output_dir / "replica_runner.py").unlink(missing_ok=True)
+        shutil.rmtree(output_dir / "mdp" / "replicas", ignore_errors=True)
         system_name = validated_system_name(config.get("system_name"), default="martini3_system")
         structure_dir = output_dir / STRUCTURE_DIR
         topology_dir = output_dir / TOPOLOGY_DIR
@@ -107,14 +121,28 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
         stages: list[tuple[str, str]] = []
         if write_mdp:
             stages = write_mdp_files(output_dir / "mdp", sim)
-            write_run_script(
-                output_dir / "run_md.sh",
-                stages,
-                sim,
-                config.get("execution_hardware"),
-            )
+            if count > 1:
+                paths = [output_dir / "mdp" / filename for _, filename in stages]
+                replica_plan, extra_files = prepare_replicas(
+                    output_dir,
+                    paths,
+                    count,
+                    config.get("execution_hardware"),
+                    atomistic=False,
+                    equilibration=equilibration,
+                )
+            else:
+                write_run_script(
+                    output_dir / "run_md.sh", stages, sim, config.get("execution_hardware")
+                )
+        validated_mdps = []
         if write_mdp:
-            self._validate_with_gromacs(output_dir, sim)
+            mdps = [output_dir / "mdp" / filename for _, filename in stages]
+            # Replica MDPs for a branch differ only by persisted RNG seeds.
+            # Check every branch variant once, including fresh production velocities.
+            mdps.extend(path for path in extra_files if path.parent.name == "replica-001")
+            self._validate_with_gromacs(output_dir, mdps)
+            validated_mdps = [mdp.relative_to(output_dir).as_posix() for mdp in mdps]
         manifest = load_manifest()
         readme = [
             "GMXBUILDER Martini 3 simulation package",
@@ -140,6 +168,13 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
                 "production use."
             ),
         ]
+        if replica_plan:
+            readme.append(replica_instructions(count, equilibration))
+        elif write_mdp:
+            readme.append(
+                "Interactive terminals open the simulation monitor. Q stops the run. "
+                "Rerun to resume, or choose Archive & restart. Use --status to inspect progress."
+            )
         (output_dir / "README.txt").write_text("\n".join(readme) + "\n", encoding="utf-8")
         (output_dir / "CITATIONS.json").write_text(
             json.dumps(manifest["citations"], indent=2) + "\n", encoding="utf-8"
@@ -153,6 +188,7 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
             "coordinate_source": "exact cg_system Check checkpoint",
             "simulation_ready": write_mdp,
             "gromacs_validation": "grompp-maxwarn-0" if write_mdp else "not-requested",
+            "validated_mdp_files": validated_mdps,
             "protocol": sim if write_mdp else None,
         }
         # The same record the atomistic exporter writes -- what was asked for
@@ -161,24 +197,30 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
         # system is built from command-line options rather than a
         # PipelineConfig, so there is no `modules` block to feed back in, and
         # promising one would be a lie a reviewer would discover the hard way.
+        if replica_plan:
+            package_manifest["independent_replicas"] = replica_plan
+            package_manifest["replica_validation"] = (
+                "Replica 001 represents branch MDPs differing only in RNG seeds."
+            )
         package_manifest["replayable"] = False
         package_manifest["provenance"] = build_manifest(
             system,
             system_name=system_name,
             seed=int(system.metadata.get("seed", config.get("seed", 42))),
-            files=file_inventory(output_dir),
+            files=[],
         )["provenance"]
-        (output_dir / "manifest.json").write_text(
-            json.dumps(package_manifest, indent=2, default=str) + "\n", encoding="utf-8"
-        )
+        members = self._archive_members(output_dir, stages=stages)
+        members.extend(extra_files)
+        members.append(write_package_manifest(output_dir, package_manifest, members))
+        report_progress(0.95, "Packing the download archive")
         archive_path = confined_archive_path(output_dir, system_name)
         if archive_path.exists():
             archive_path.unlink()
         with zipfile.ZipFile(
             archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
         ) as archive:
-            for path in self._archive_members(output_dir, write_mdp=write_mdp):
-                archive.write(path, path.relative_to(output_dir).as_posix())
+            for path in members:
+                archive.write(path, path.resolve().relative_to(output_dir.resolve()).as_posix())
         record_authoritative_archive(archive_path)
         output = system.copy()
         output.metadata["export_archive"] = archive_path.name
@@ -202,7 +244,7 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
         )
 
     @staticmethod
-    def _archive_members(output_dir: Path, *, write_mdp: bool) -> list[Path]:
+    def _archive_members(output_dir: Path, *, stages: list[tuple[str, str]]) -> list[Path]:
         """Return only files produced for the current Martini export."""
         members = {
             output_dir / STRUCTURE_DIR / "input.gro",
@@ -211,7 +253,6 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
             output_dir / TOPOLOGY_DIR / "topol.top",
             output_dir / "README.txt",
             output_dir / "CITATIONS.json",
-            output_dir / "manifest.json",
         }
         top = output_dir / TOPOLOGY_DIR / "topol.top"
         include_pattern = re.compile(r'^\s*#include\s+"([^"]+)"')
@@ -230,43 +271,18 @@ class CGExportModule(CGWorkflowAdmission, BaseModule):
                 if included not in members:
                     members.add(included)
                     pending.append(included)
-        if write_mdp:
+        if stages:
             members.add(output_dir / "run_md.sh")
-            members.update((output_dir / "mdp").glob("*.mdp"))
+            members.update(output_dir / "mdp" / filename for _, filename in stages)
         return sorted(path for path in members if path.is_file() and not path.is_symlink())
 
     @staticmethod
-    def _validate_with_gromacs(output_dir: Path, sim: dict) -> None:
-        """Validate coordinate/topology order without retaining temporary TPR files."""
+    def _validate_with_gromacs(output_dir: Path, mdps: list[Path]) -> None:
+        """Preprocess every active stage against the confirmed coordinates and topology."""
         from gmxbuilder.runtime.hardware import find_gromacs_executable
 
         executable = find_gromacs_executable()
         if not executable:
             raise ModuleConfigError("GROMACS is required to validate a Martini 3 export")
-        with tempfile.TemporaryDirectory(
-            prefix="gmxbuilder-cg-grompp-", dir=output_dir.parent
-        ) as temporary:
-            scratch = Path(temporary)
-            mini_mdp = output_dir / "mdp" / "mini.mdp"
-            run_checked(
-                [
-                    executable,
-                    "grompp",
-                    "-f",
-                    str(mini_mdp),
-                    "-c",
-                    f"{STRUCTURE_DIR}/input.gro",
-                    "-p",
-                    f"{TOPOLOGY_DIR}/topol.top",
-                    "-n",
-                    f"{STRUCTURE_DIR}/index.ndx",
-                    "-o",
-                    str(scratch / "validation.tpr"),
-                    "-po",
-                    str(scratch / "validation.mdp"),
-                    "-maxwarn",
-                    "0",
-                ],
-                cwd=output_dir,
-                timeout=120.0,
-            )
+        stages = [str(mdp.relative_to(output_dir)) for mdp in mdps]
+        check_inputs(output_dir, executable, stages, atomistic=False)

@@ -142,7 +142,7 @@ class MDPWriter:
         for stage in production_source:
             if not stage.get("enabled", True):
                 continue
-            hydrated = _stage_defaults(params, "npt")
+            hydrated = _stage_defaults(params, stage.get("ensemble", "npt"))
             hydrated.update(copy.deepcopy(stage))
             for _ in range(int(stage.get("repeat", 1))):
                 production.append(copy.deepcopy(hydrated))
@@ -175,11 +175,20 @@ class MDPWriter:
         for _path, content, label, dynamics in rendered:
             _validate_rendered_mdp(content, params, label, dynamics=dynamics)
             assignments = _rendered_assignments(content)
-            if (
-                self.last_velocity_seed is None
-                and assignments.get("gen-vel", "no").strip().lower() == "yes"
-            ):
+            if not dynamics:
+                continue
+            generates = assignments.get("gen-vel", "no").strip().lower() == "yes"
+            if self.last_velocity_seed is None:
+                if not generates:
+                    raise ValueError(
+                        f"{label}: first dynamics stage requires gen-vel = yes "
+                        "because no prior velocity checkpoint exists"
+                    )
                 self.last_velocity_seed = int(float(assignments["gen-seed"]))
+            elif generates:
+                raise ValueError(
+                    f"{label}: gen-vel = yes would replace velocities from the preceding checkpoint"
+                )
         for path, content, _label, _dynamics in rendered:
             paths.append(self._write(path, content))
 
@@ -337,6 +346,8 @@ class MDPWriter:
                 mdp_context[key] = raw[key]
 
         legacy_stage = {key: copy.deepcopy(raw[key]) for key in _LEGACY_STAGE_KEYS if key in raw}
+        if "compressibility" in raw:
+            legacy_stage.setdefault("compress", raw["compressibility"])
         legacy_overrides = copy.deepcopy(raw.get("mdp_overrides", {}))
 
         eq_source = raw.get("eq_stages")
@@ -1018,7 +1029,7 @@ def _stage_defaults(params: dict, ensemble: str) -> dict[str, object]:
         "lipid": 1000 if has_membrane else 0,
         "dih": 1000 if has_membrane else 0,
         "tcoupl": "v-rescale",
-        "tau_t": 1.0,
+        "tau_t": params.get("tau_t", 1.0),
         "temperature": params.get("temperature", 310.15),
         "comm_mode": "linear",
         # Keep the embedded solute and membrane in one COM-removal group while
@@ -1046,7 +1057,7 @@ def _stage_defaults(params: dict, ensemble: str) -> dict[str, object]:
                 "pcoupl_type": "semisotropic" if has_membrane else "isotropic",
                 "tau_p": 5.0,
                 "ref_p": 1.0,
-                "compress": "4.5e-5",
+                "compress": params.get("compress", params.get("compressibility", "4.5e-5")),
             }
         )
     return values
@@ -1438,8 +1449,11 @@ def _build_prod(params: dict) -> str:
     )
     lines.append(_output_control(params, params))
     lines.append(_nonbond_params(params, stage=params))
-    lines.append(_temp_coupling(params))
-    lines.append(_pressure_coupling(params))
+    lines.append(_temp_coupling(params, params))
+    if params.get("ensemble", "npt") == "nvt":
+        lines.append("pcoupl                  = no")
+    else:
+        lines.append(_pressure_coupling(params, params))
     lines.append(";")
     lines.append(f"constraints             = {params.get('constraints', 'h-bonds')}")
     lines.append("constraint-algorithm    = Lincs")

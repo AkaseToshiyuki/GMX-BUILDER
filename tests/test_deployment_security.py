@@ -4,17 +4,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import tomllib
 from pathlib import Path
 
 import pytest
-
-# tomllib joined the standard library in 3.11, and this project supports 3.10.
-# An unconditional import here failed collection for the whole module, taking
-# every unrelated test in it down on the oldest supported interpreter.
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -253,7 +246,6 @@ def test_template_has_no_runtime_cdn_dependency_or_inline_script_handler():
     assert "/static/vendor/smiles-drawer-2.0.3/smiles-drawer.min.js" in assets
 
 
-@pytest.mark.skipif(tomllib is None, reason="tomllib requires Python 3.11 or newer")
 def test_uv_lock_pins_registry_and_direct_url_artifacts():
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     packages = lock["package"]
@@ -269,7 +261,6 @@ def test_uv_lock_pins_registry_and_direct_url_artifacts():
     assert pdbfixer["sdist"]["hash"].startswith("sha256:")
 
 
-@pytest.mark.skipif(tomllib is None, reason="tomllib requires Python 3.11 or newer")
 def test_distribution_excludes_runtime_outputs_and_bytecode():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     excluded = project["tool"]["setuptools"]["exclude-package-data"]["gmxbuilder"]
@@ -364,3 +355,112 @@ def test_same_origin_write_is_allowed_on_a_non_default_port(monkeypatch, tmp_pat
             json={"task_type": "pure-membrane"},
         )
         assert response.status_code == 403
+
+
+@pytest.mark.parametrize(("password", "token"), [("short", "t" * 32), ("p" * 16, "short")])
+def test_mixed_public_credentials_each_meet_minimum_strength(
+    monkeypatch, tmp_path, password, token
+):
+    _public_environment(monkeypatch, tmp_path)
+    monkeypatch.setenv("GMXBUILDER_AUTH_PASSWORD", password)
+    monkeypatch.setenv("GMXBUILDER_ACCESS_TOKEN", token)
+    assert SecurityConfig.from_environment().errors
+    monkeypatch.setenv("GMXBUILDER_AUTH_PASSWORD", "p" * 16)
+    monkeypatch.setenv("GMXBUILDER_ACCESS_TOKEN", "t" * 32)
+    assert not SecurityConfig.from_environment().errors
+
+
+def test_failed_login_budget_shared_between_basic_and_token(monkeypatch, tmp_path):
+    _public_environment(monkeypatch, tmp_path)
+    limiter = server._rate_limiter()
+    for _ in range(19):
+        assert limiter.allow("testclient", "auth-failure", 20, 60)[0]
+    client = TestClient(server.app, base_url="https://testserver", client=("testclient", 50000))
+    assert client.get("/api/task-types", headers=_basic_header()).status_code == 200
+    assert (
+        client.get("/api/task-types", headers={"X-GMXBUILDER-Token": "invalid"}).status_code == 401
+    )
+    for credentials in (_basic_header(), {"X-GMXBUILDER-Token": "incorrect"}):
+        response = client.get("/api/task-types", headers=credentials)
+        assert response.status_code == 429
+        assert int(response.headers["retry-after"]) > 0
+    assert client.get("/health/live").status_code == 200
+
+
+def test_limiter_globally_reclaims_a_bounded_batch_from_a_legacy_database(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE rate_hits (client_hash TEXT NOT NULL, bucket TEXT NOT NULL, "
+            "ts REAL NOT NULL)"
+        )
+        connection.executemany(
+            "INSERT INTO rate_hits VALUES (?, 'old', 1)", [(str(i),) for i in range(300)]
+        )
+    limiter = DurableRateLimiter(path)
+    assert limiter.allow("long-lived", "custom", 1, 10000, now=2)[0]
+    assert limiter.allow("new-client", "api-read", 1, 60, now=4000)[0]
+    with sqlite3.connect(path) as connection:
+        assert (
+            connection.execute("SELECT COUNT(*) FROM rate_hits WHERE bucket='old'").fetchone()[0]
+            == 172
+        )
+    assert not limiter.allow("long-lived", "custom", 1, 10000, now=4001)[0]
+    assert not limiter.allow("new-client", "api-read", 1, 60, now=4002)[0]
+    with sqlite3.connect(path) as connection:
+        assert (
+            connection.execute("SELECT COUNT(*) FROM rate_hits WHERE bucket='old'").fetchone()[0]
+            == 0
+        )
+
+
+def test_concurrent_budget_is_exact_across_threads_connections_and_reopen(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "shared.db"
+    limiters = [DurableRateLimiter(path) for _ in range(2)]
+    try:
+
+        def charge(index):
+            return limiters[index % 2].allow("same", "read", 32, 60, now=50)
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            outcomes = list(workers.map(charge, range(128)))
+        assert outcomes.count((True, 0)) == 32
+        assert outcomes.count((False, 60)) == 96
+        for limiter in limiters:
+            limiter.close()
+        assert limiters[0].allow("same", "read", 32, 60, now=51) == (False, 59)
+        assert limiters[0].allow("same", "read", 32, 60, now=110) == (True, 0)
+    finally:
+        for limiter in limiters:
+            limiter.close()
+
+
+def test_busy_database_fails_closed_for_auth_and_writes_then_recovers(monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    _public_environment(monkeypatch, tmp_path)
+    monkeypatch.setattr(server, "task_manager", TaskManager(tmp_path / "tasks"))
+    monkeypatch.setenv("GMXBUILDER_API_RATE", "1")
+    with TestClient(server.app, base_url="https://testserver") as client:
+        limiter = server._rate_limiter()
+        assert limiter.allow("warmup", "read", 1, 60)[0]
+        with closing(sqlite3.connect(limiter.path)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            for response in (
+                client.post("/api/tasks", headers=_basic_header(), json={}),
+                client.get("/api/task-types", headers={"X-GMXBUILDER-Token": "wrong"}),
+            ):
+                assert response.status_code == 503
+                assert response.headers["Retry-After"] == "1"
+            assert client.get("/health/live").status_code == 200
+            assert blocker.execute("SELECT COUNT(*) FROM rate_hits").fetchone() == (1,)
+            blocker.rollback()
+        assert client.get("/api/task-types", headers=_basic_header()).status_code == 200
+        assert client.post("/api/tasks", headers=_basic_header(), json={}).status_code == 400
+        assert client.post("/api/tasks", headers=_basic_header(), json={}).status_code == 429
+    assert limiter._connection is None

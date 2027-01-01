@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 
 def center_of_mass(coords: np.ndarray, masses: np.ndarray | None = None) -> np.ndarray:
@@ -21,6 +20,8 @@ def center_of_geometry(coords: np.ndarray) -> np.ndarray:
 
 def minimal_distance(set1: np.ndarray, set2: np.ndarray) -> float:
     """Minimum distance between any point in *set1* and any point in *set2*."""
+    from scipy.spatial import cKDTree
+
     tree = cKDTree(set2)
     dists, _ = tree.query(set1, k=1)
     return float(dists.min())

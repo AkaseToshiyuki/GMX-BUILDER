@@ -7,12 +7,107 @@
 
 let _lipidPickerData = { lipids: [], categories: {} };
 let _selectedLipid = 'POPC';
+let _customLipidRequest = 0;
+
+function clearTaskLipidOverlay() {
+  _lipidPickerData.lipids = _lipidPickerData.lipids.filter(lipid => !lipid.task_scoped);
+  delete _lipidPickerData.categories['Custom Lipids'];
+}
+
+function resetTaskLipids() {
+  ++_customLipidRequest;
+  clearTaskLipidOverlay();
+  state.customLipidBusy = false;
+  _selectedLipid = 'POPC';
+  _dominantLipidDHH = null;
+  _mixUpper = [{name:'POPC', ratio:100}];
+  _mixLower = [{name:'POPC', ratio:100}];
+  _asymmetric = false;
+  closeLipidDropdown();
+  document.getElementById('lipid-picker-list')?.replaceChildren();
+  const notice = document.getElementById('custom-lipid-legacy-status');
+  if (notice) { notice.textContent = ''; notice.classList.add('hidden'); }
+  const toggle = document.getElementById('asymmetric-bilayer');
+  if (toggle) toggle.checked = false;
+  document.getElementById('lower-leaflet-section')?.classList.add('hidden');
+  updateLeafletLabels();
+  renderMixList('upper');
+  renderMixList('lower');
+}
 let _v4ListState = 'pending';
 let _v4ListRequest = 0;
+let _v4Snapshot = null;
+let _v4Etag = null;
 
 let _v4RefreshPromise = null;
 let _v4RefreshTimer = null;
-function applyV4Availability(data) {
+let _v4DueAt = 0;
+let _v4PendingDelay = 2000;
+const V4_HOUR_MS = 60 * 60 * 1000;
+
+// A "ready" API response means the catalog is readable, not that every
+// lipid / force-field combination has completed its independent validation.
+function scheduleV4Refresh() {
+  clearTimeout(_v4RefreshTimer);
+  const entries = _v4Snapshot?.entries;
+  const complete = _v4ListState === 'ready' && entries?.length > 0 &&
+    entries.every(entry => entry.ready === true);
+  let delay = complete ? 24 * V4_HOUR_MS : V4_HOUR_MS;
+  if (_v4ListState === 'loading') {
+    // A transient "checking" response has no usable catalog. Finish this
+    // initial read with backoff, without leaving a two-second polling loop.
+    delay = _v4PendingDelay;
+    _v4PendingDelay = Math.min(V4_HOUR_MS, delay * 2);
+  } else {
+    _v4PendingDelay = 2000;
+  }
+  _v4DueAt = Date.now() + delay;
+  _v4RefreshTimer = setTimeout(refreshV4IfDue, delay);
+}
+
+function v4AvailabilityFailed() { return _v4ListState === 'error'; }
+
+function refreshV4IfDue() {
+  if (!window._optionsReady || document.hidden ||
+      !document.querySelector('#panel-task-type.active, #panel-membrane.active')) return;
+  const remaining = _v4DueAt - Date.now();
+  if (remaining > 0) {
+    clearTimeout(_v4RefreshTimer);
+    _v4RefreshTimer = setTimeout(refreshV4IfDue, remaining);
+    return;
+  }
+  if (_stepRunning || document.getElementById('resume-task-btn')?.disabled) {
+    clearTimeout(_v4RefreshTimer);
+    _v4RefreshTimer = setTimeout(refreshV4IfDue, 60000);
+    return;
+  }
+  return refreshV4LipidAvailability();
+}
+
+document.addEventListener('visibilitychange', refreshV4IfDue);
+
+function renderV4Coverage() {
+  const meter = document.getElementById('v4-coverage');
+  const label = document.getElementById('v4-coverage-label');
+  if (!meter || !label) return;
+  const entries = _v4Snapshot?.entries || [];
+  if (_v4ListState !== 'ready' || !entries.length) {
+    meter.removeAttribute('value');
+    meter.hidden = _v4ListState !== 'loading';
+    label.textContent = _v4ListState === 'error' ? 'Availability check failed. Reload to retry.'
+      : _v4ListState === 'ready' ? 'No library entries' : 'Checking availability…';
+    return;
+  }
+  const ready = entries.filter(entry => entry.ready === true).length;
+  meter.hidden = false;
+  meter.max = entries.length;
+  meter.value = ready;
+  label.textContent = ready + ' / ' + entries.length + ' combinations available';
+}
+
+function applyV4Availability(data, etag = null) {
+  _v4Snapshot = data;
+  _v4Etag = etag;
   if (data.status === 'checking' || data.status === 'error') {
     _v4ListState = data.status === 'error' ? 'error' : 'loading';
   } else {
@@ -20,18 +115,15 @@ function applyV4Availability(data) {
       if (lipid._custom) return;
       const entries = data.entries.filter(entry => entry.lipid_name === lipid.name && entry.ready === true);
       lipid.parameterizations = entries.map(entry => entry.lipid_ff);
-      lipid.validation_scopes = Object.fromEntries(entries.map(entry => [entry.lipid_ff, entry.validation_scope]));
-      const mixed = entries.find(entry => entry.amber_mixed_ready);
-      if (mixed) {
+      if (entries.some(entry => entry.amber_mixed_ready)) {
         lipid.parameterizations.push('amber-mixed');
-        lipid.validation_scopes['amber-mixed'] = mixed.validation_scope;
       }
     });
     _v4ListState = 'ready';
   }
+  renderV4Coverage();
   updateV4CompositionAvailability();
-  clearTimeout(_v4RefreshTimer);
-  if (_v4ListState === 'loading') _v4RefreshTimer = setTimeout(refreshV4LipidAvailability, 2000);
+  scheduleV4Refresh();
 }
 function refreshV4LipidAvailability() {
   if (_v4RefreshPromise) return _v4RefreshPromise;
@@ -39,15 +131,26 @@ function refreshV4LipidAvailability() {
   if (_v4ListState !== 'ready') { _v4ListState = 'loading'; updateV4CompositionAvailability(); }
   _v4RefreshPromise = (async () => {
     try {
-      const data = await GMXHttp.json('/api/lipid-library-list', {cache: 'no-store'}, {
+      const cached = _v4Snapshot;
+      let tag = _v4Etag;
+      const data = await GMXHttp.json('/api/lipid-library-list', {cache: 'no-store', headers: tag ? {'If-None-Match':tag} : {}}, {
+        cached, timeoutMs: 30000, onResponse: response => { tag = response.headers?.get?.('ETag') || null; },
         current: () => request === _v4ListRequest,
         validate: data => data.library_version === 4 && Array.isArray(data.entries)
       });
       if (request !== _v4ListRequest) return false;
-      applyV4Availability(data);
+      // A conditional 304 reuses the same object. Do not re-render a ready
+      // picker or re-run step invalidation on every unchanged heartbeat.
+      if (data === cached && _v4ListState === 'ready') {
+        scheduleV4Refresh();
+        return true;
+      }
+      applyV4Availability(data, tag);
     } catch (error) {
       if (request !== _v4ListRequest) return false;
       _v4ListState = 'error';
+      scheduleV4Refresh();
+      renderV4Coverage();
       updateV4CompositionAvailability();
     } finally { _v4RefreshPromise = null; }
     const dropdown = document.getElementById('lipid-picker-dropdown');
@@ -86,23 +189,15 @@ function updateV4CompositionAvailability() {
   if (notice) notice.textContent = errors.join(' ');
   if (errors.length && _v4ListState === 'ready' && (_compositionChecked || _checkedSteps.has('membrane'))) {
     _invalidateMembraneBuild();
-    revokeStepPass('membrane');
   }
   updateNextButtonState();
 }
 
-setInterval(() => {
-  if (!document.hidden && document.getElementById('panel-membrane')?.classList.contains('active') && !_stepRunning) {
-    refreshV4LipidAvailability();
-  }
-}, 30000);
-
-
 let _pickerTarget = null;  // { leaflet, idx } of which row triggered the picker
 let _lipidPickerReturnFocus = null;
 
-function buildLipidPicker(lipids, categories, availability) {
-  _lipidPickerData = { lipids, categories };
+function buildLipidPicker(lipids, categories, availability, etag) {
+  _lipidPickerData = { lipids:lipids.slice(), categories:{...categories} };
 
   const dropdown = document.getElementById('lipid-picker-dropdown');
   const searchInput = document.getElementById('lipid-picker-search');
@@ -125,7 +220,7 @@ function buildLipidPicker(lipids, categories, availability) {
   }
 
   // Composition defaults are applied separately; refresh before allowing selection.
-  if (availability) applyV4Availability(availability);
+  if (availability) applyV4Availability(availability, etag);
   else refreshV4LipidAvailability();
 }
 
@@ -185,7 +280,7 @@ function selectLipid(name, {restoreDefault = false} = {}) {
     const { leaflet, idx } = _pickerTarget;
     const mix = leaflet === 'upper' ? _mixUpper : _mixLower;
     if (idx < mix.length) {
-      mix[idx] = lipidMixEntry(name, mix[idx].ratio);
+      mix[idx] = {name, ratio:mix[idx].ratio};
       if (!_asymmetric && leaflet === 'upper') {
         _mixLower = _mixUpper.map(m => ({...m}));
       }
@@ -203,9 +298,9 @@ function selectLipid(name, {restoreDefault = false} = {}) {
   if (existing >= 0) {
     // Already in mix — highlight it
   } else if (_mixUpper.length === 1 && _mixUpper[0].ratio === 100) {
-    _mixUpper[0] = lipidMixEntry(name, 100);
+    _mixUpper[0] = {name, ratio:100};
   } else {
-    _mixUpper.push(lipidMixEntry(name, 0));
+    _mixUpper.push({name, ratio:0});
     normalizeRatios(_mixUpper);
   }
 
@@ -216,31 +311,6 @@ function selectLipid(name, {restoreDefault = false} = {}) {
   renderMixList('lower');
 
   closeLipidDropdown();
-}
-
-function lipidMixEntry(name, ratio) {
-  const lipid = (_lipidPickerData.lipids || []).find(l => l.name === name);
-  if (!lipid || !lipid._custom) return {name, ratio};
-  return {
-    name,
-    ratio,
-    category: lipid.category,
-    common_name: lipid.common_name,
-    formula: lipid.formula,
-    tail1: lipid.tail1,
-    tail2: lipid.tail2,
-    chains: lipid.chains,
-    chain_label: lipid.chain_label,
-    area_per_lipid: lipid.area_per_lipid,
-    bilayer_thickness: lipid.bilayer_thickness,
-    vdw_radius: lipid.vdw_radius,
-    charge: lipid.charge,
-    mass: lipid.mass,
-    smiles: lipid.smiles,
-    canonical_smiles: lipid.canonical_smiles,
-    inchi_key: lipid.inchi_key,
-    _custom: true,
-  };
 }
 
 function selectedLipidParameterSource() {
@@ -323,13 +393,15 @@ function renderLipidList(filter) {
       card.className = 'lipid-card';
       card.dataset.lipidName = l.name;
       card.setAttribute('role', 'option');
-      const supported = _v4ListState === 'ready' && (l._custom || (l.parameterizations || []).includes(selectedSource));
+      const availableSources = l.parameterizations || [];
+      const supported = _v4ListState === 'ready' && (l._custom || availableSources.indexOf(selectedSource) >= 0);
       card.disabled = !supported;
       card.setAttribute('aria-selected', l.name === _selectedLipid ? 'true' : 'false');
       if (!supported) {
         card.classList.add('unavailable');
         card.setAttribute('aria-disabled', 'true');
-        card.title = lipidAvailabilityMessage(l, selectedSource);
+        card.title = _v4ListState === 'ready' ? lipidAvailabilityMessage(l, selectedSource)
+          : _v4ListState === 'error' ? 'Availability check failed.' : 'Checking V4 lipid availability…';
       }
       if (l.name === _selectedLipid) card.classList.add('selected');
 
@@ -371,29 +443,22 @@ function renderLipidList(filter) {
 
       const parameterTag = document.createElement('span');
       parameterTag.className = 'lipid-card-tag';
-      var availableSources = l.parameterizations || [];
-      parameterTag.textContent = availableSources.indexOf(selectedSource) >= 0
-        ? lipidParameterSourceLabel(selectedSource)
-        : 'Unavailable';
+      parameterTag.textContent = supported ? lipidParameterSourceLabel(selectedSource)
+        : _v4ListState === 'loading' ? 'Checking…' : 'Unavailable';
       parameterTag.title = 'Topology parameter source';
       meta.appendChild(parameterTag);
 
       const tailTag = document.createElement('span');
       tailTag.className = 'lipid-card-tag';
       tailTag.textContent = l.chain_label || 'See full molecular structure';
-      const scope = (l.validation_scopes || {})[selectedLipidParameterSource()];
-      if (scope) {
-        tailTag.textContent += ' · ' + scope.label;
-        tailTag.title = scope.description;
-      }
-      tailTag.title = (scope ? scope.description + ' ' : '') + 'Double-bond positions count from chain C1; Z/E specify geometry. Chains are listed without assigning sn positions.';
+      tailTag.title = 'Double-bond positions count from chain C1; Z/E specify geometry. Chains are listed without assigning sn positions.';
       meta.appendChild(tailTag);
 
       info.appendChild(meta);
       if (!supported) {
         const unavailable = document.createElement('div');
         unavailable.className = 'lipid-card-unavailable';
-        unavailable.textContent = lipidAvailabilityMessage(l, selectedSource);
+        unavailable.textContent = card.title;
         info.appendChild(unavailable);
       }
       card.appendChild(info);
@@ -534,14 +599,23 @@ function addReadyTaskLipid(data) {
   }
 }
 
+function scheduleTaskCustomLipids() {
+  const task = state.taskId, navigation = _taskNavigation;
+  setTimeout(() => {
+    if (navigation === _taskNavigation && task === state.taskId) loadTaskCustomLipids();
+  }, 0);
+}
+
 async function loadTaskCustomLipids() {
   if (!state.taskId) return;
   const taskId = state.taskId;
+  const request = ++_customLipidRequest;
   try {
     const response = await fetch('/api/task/' + taskId + '/custom-lipids');
     if (!response.ok) return;
     const payload = await response.json();
-    if (state.taskId !== taskId) return;
+    if (state.taskId !== taskId || request !== _customLipidRequest) return;
+    clearTaskLipidOverlay();
     const records = payload.lipids || [];
     records.filter(record => record.state === 'ready').forEach(addReadyTaskLipid);
     const incomplete = records.filter(record => record.state !== 'ready');

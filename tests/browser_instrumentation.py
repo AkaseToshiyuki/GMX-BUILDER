@@ -1,5 +1,7 @@
 """Test-only early JavaScript error collection, served under the normal CSP."""
 
+import gzip
+
 SCRIPT_PATH = "/__test_browser_errors.js"
 SCRIPT = b"""
 window.__browserErrors = [];
@@ -61,9 +63,15 @@ class BrowserInstrumentation:
         await self.app(scope, receive, collect)
         start = messages[0]
         body = b"".join(m.get("body", b"") for m in messages[1:])
+        compressed = (b"content-encoding", b"gzip") in start["headers"]
+        if compressed:
+            body = gzip.decompress(body)
+        assert b"<head>" in body, "browser instrumentation could not locate the HTML head"
         body = body.replace(
             b"<head>", b'<head><script src="' + SCRIPT_PATH.encode() + b'"></script>', 1
         )
+        if compressed:
+            body = gzip.compress(body, mtime=0)
         start["headers"] = [(k, v) for k, v in start["headers"] if k.lower() != b"content-length"]
         start["headers"].append((b"content-length", str(len(body)).encode()))
         await send(start)

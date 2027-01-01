@@ -18,7 +18,9 @@ from gmxbuilder.modules.membrane.lipids import CATEGORY_NAMES, LipidRegistry
 from gmxbuilder.modules.solvation.water_models import WaterRegistry, supported_force_fields
 
 
-def build_ui_options(*, availability: dict | None = None) -> dict:
+def build_ui_options(
+    *, availability: dict | None = None, verified_gaff: frozenset[str] = frozenset()
+) -> dict:
     """Return the available, locally executable choices for UI dropdowns."""
     from gmxbuilder.modules.membrane.v4_availability import refresh_availability_list
 
@@ -40,7 +42,14 @@ def build_ui_options(*, availability: dict | None = None) -> dict:
         lipid21_supported, _lipid21_reason = lipid21_capability(name)
         if lipid21_supported:
             sources.append("lipid21")
-        gaff_supported, gaff_reason = gaff_lipid_capability(name)
+        if availability.get("status") == "checking":
+            gaff_supported, gaff_reason = False, "Checking availability"
+        elif name in verified_gaff and (name, "gaff2") in ready:
+            # Strict V4 admission clears historical holds and already checked
+            # superseded identity. Never infer capability from a ready flag alone.
+            gaff_supported, gaff_reason = True, ""
+        else:
+            gaff_supported, gaff_reason = gaff_lipid_capability(name)
         if gaff_ready and gaff_supported:
             sources.append("gaff2")
         if lipid_has_rtp(name, "charmm36m"):

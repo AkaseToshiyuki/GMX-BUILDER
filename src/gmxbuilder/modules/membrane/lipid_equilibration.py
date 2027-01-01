@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -144,6 +143,11 @@ def validate_prepared_geometry(work: Path, record: dict, protocol: dict) -> None
     Hashes prove persistence, not chemical correctness. Walk complete molecular
     graphs so multi-residue lipid templates cannot split a molecule into tails.
     """
+    _validated_stage_geometry(work, record, protocol, "em.gro")
+
+
+def _validated_stage_geometry(work, record, protocol, filename):
+    """Return whole, chemically validated molecules for one retained stage."""
     from collections import Counter
 
     from gmxbuilder.geometry.molecular_identity import validate_stereochemistry, whole_molecule
@@ -152,7 +156,13 @@ def validate_prepared_geometry(work: Path, record: dict, protocol: dict) -> None
     from gmxbuilder.modules.membrane.local_conformations import validate_intrinsic_geometry
     from gmxbuilder.modules.membrane.v4_comparison import SALT_RESIDUES, WATER_RESIDUES
 
-    structure = GROReader().read(work / "em.gro")
+    structure = GROReader().read(work / filename)
+    if (
+        not np.isfinite(structure.coordinates).all()
+        or not np.isfinite(structure.box_vectors).all()
+        or np.linalg.det(structure.box_vectors) <= 0
+    ):
+        raise ValueError(f"Nonfinite coordinates or invalid box in {filename}")
     force_field, lipid_ff = record["force_field"], record["lipid_ff"]
     composition = protocol["composition"]
     aliases = _simulation_lipid_resname_map(set(composition), force_field, lipid_ff)
@@ -161,6 +171,7 @@ def validate_prepared_geometry(work: Path, record: dict, protocol: dict) -> None
         for name, fraction in composition.items()
     }
     counts = Counter()
+    groups = []
     index = 0
     while index < structure.num_atoms:
         raw = str(structure.resnames[index]).strip().upper()
@@ -179,10 +190,13 @@ def validate_prepared_geometry(work: Path, record: dict, protocol: dict) -> None
         xyz = whole_molecule(structure.coordinates[span], bonds, structure.box_vectors)
         validate_stereochemistry(lipid.smiles, elements, bonds, xyz)
         validate_intrinsic_geometry(xyz, elements, bonds)
+        structure.coordinates[span] = xyz
+        groups.append(list(range(index, index + len(names))))
         counts[name] += 1
         index += len(names)
     if dict(counts) != expected:
         raise ValueError(f"Prepared lipid composition {dict(counts)} differs from {expected}")
+    return structure, groups, aliases
 
 
 def _orientation_gate(
@@ -712,17 +726,43 @@ class LipidEquilibrationBuilder:
 
             run_grompp(args, cwd, stage=charge_stage, timeout=timeout)
             return
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            input=input_text,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
+        from gmxbuilder.modules.membrane.execution_evidence import begin_mdrun, finish_mdrun
+
+        evidence = begin_mdrun(args, cwd) if len(args) > 1 and args[1] == "mdrun" else None
+        try:
+            result = subprocess.run(
+                args,
+                cwd=cwd,
+                input=input_text,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if evidence is not None:
+                finish_mdrun(
+                    cwd,
+                    evidence,
+                    returncode=None,
+                    stdout=exc.stdout,
+                    stderr=exc.stderr,
+                    timed_out=True,
+                )
+            raise
+        if evidence is not None:
+            evidence = finish_mdrun(
+                cwd,
+                evidence,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+            )
         if result.returncode:
             output = (result.stdout + "\n" + result.stderr)[-6000:]
-            raise RuntimeError(f"Command failed ({' '.join(args)}):\n{output}")
+            reason = (
+                evidence.get("signal", str(result.returncode)) if evidence else result.returncode
+            )
+            raise RuntimeError(f"Command failed, exit {reason} ({' '.join(args)}):\n{output}")
 
     @staticmethod
     def _assert_finite_minimization(log_path: Path, *, force_limit: float | None = None) -> None:
@@ -1426,30 +1466,16 @@ class LipidEquilibrationBuilder:
     @contextmanager
     def _entry_lock(self, lipid_name: str, force_field: str) -> Iterator[None]:
         """Serialize every writer of one library entry across processes."""
-        safe_name = self.library._safe_component(str(lipid_name).strip().upper(), "lipid name")
-        safe_force_field = self.library._safe_component(
-            str(force_field).strip().lower(), "force field"
-        )
-        lock_root = self.library.roots[0].expanduser().resolve() / ".locks"
-        lock_root.mkdir(parents=True, exist_ok=True)
-        # Deliberately omit lipid_ff from the lock key: an automatic Amber
-        # backend selection and an explicit GAFF2/Lipid21 request for the same
-        # lipid must not publish concurrently to related cache paths.
-        lock_path = lock_root / f"{safe_force_field}-{safe_name}.lock"
         from gmxbuilder.modules.forcefield.lipid_policy import rebuilding_library_entry
+        from gmxbuilder.modules.membrane.replica_publication import entry_lock
 
-        with lock_path.open("a+") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                # This *is* the process that replaces a superseded entry, so it
-                # must not be refused for the entry being superseded. Without
-                # the scope the report blocks its own remedy: rebuilding a
-                # GAFF2 entry asks for a GAFF2 backend for exactly the lipid
-                # whose GAFF2 entry is superseded.
-                with rebuilding_library_entry(retry_failed_validation=self.v4_protocol is not None):
-                    yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        # The process replacing a superseded entry must be able to request
+        # that entry's backend without admitting it to ordinary user builds.
+        with (
+            entry_lock(self.library.roots[0], lipid_name, force_field),
+            rebuilding_library_entry(retry_failed_validation=self.v4_protocol is not None),
+        ):
+            yield
 
     def build(
         self,
@@ -1578,8 +1604,14 @@ class LipidEquilibrationBuilder:
         from gmxbuilder.modules.membrane.parameter_provenance import validate_work_parameters
 
         validate_work_parameters(Path(work_dir), metadata)
-        if self.v4_protocol and metadata.get("v4_protocol") != self.v4_protocol:
+        from gmxbuilder.modules.membrane.v4_budget import MAXIMUM_NS, protocol_compatible
+
+        if self.v4_protocol and not protocol_compatible(
+            metadata.get("v4_protocol"), self.v4_protocol
+        ):
             raise RuntimeError("Retained trajectory uses a different or absent V4 protocol")
+        if self.v4_protocol and (not np.isfinite(to_ps) or to_ps > MAXIMUM_NS * 1000):
+            raise ValueError(f"V4 continuation cannot exceed {MAXIMUM_NS:g} ns")
         published_ps = float(metadata.get("npt_ps") or 0.0)
         if to_ps <= published_ps:
             raise ValueError(
@@ -1677,10 +1709,11 @@ class LipidEquilibrationBuilder:
         # while still providing >=20 molecules per leaflet for validation.
         host_lipid = LipidRegistry.get("POPC") if lipid.category in HOST_CATEGORIES else None
         if self.v4_protocol:
+            from gmxbuilder.modules.membrane.v4_budget import protocol_compatible
             from gmxbuilder.modules.membrane.v4_protocol import resolve_protocol
 
             expected = resolve_protocol(name, lipid_parameter_family(force_field, lipid_ff))
-            if self.v4_protocol != expected:
+            if not protocol_compatible(self.v4_protocol, expected):
                 raise ValueError("V4 protocol identity or fingerprint mismatch")
             host_lipid = LipidRegistry.get("POPC") if expected["environment"] == "host" else None
         n_leaflet = self.v4_protocol["lipids_per_leaflet"] if self.v4_protocol else 64
@@ -1752,7 +1785,10 @@ class LipidEquilibrationBuilder:
             lipid_ff,
         )
 
+        from gmxbuilder.modules.membrane.replica_publication import recover_replica
+
         output_dir = self.library.entry_dir(name, force_field, lipid_ff, writable=True)
+        recover_replica(output_dir)
         return _EntryContext(
             name=name,
             lipid=lipid,
@@ -1796,7 +1832,16 @@ class LipidEquilibrationBuilder:
                 structure.atom_names[span],
             )
             xyz = whole_molecule(structure.coordinates[span], bonds, structure.box_vectors)
-            validate_stereochemistry(lipid.smiles, elements, bonds, xyz)
+            identity = validate_stereochemistry(lipid.smiles, elements, bonds, xyz)
+            if name in {"MGDG", "DGDG"}:
+                from gmxbuilder.geometry.galactose import mapped_names
+                from gmxbuilder.modules.membrane.galactose_rings import (
+                    measure_rings,
+                    require_chairs,
+                )
+
+                labels = mapped_names(name, lipid.smiles, identity["mapping"])
+                require_chairs(name, measure_rings(name, labels, xyz))
             structure.coordinates[span] = xyz
 
     def _repair_ceramide_bootstrap(self, system):
@@ -2260,6 +2305,7 @@ class LipidEquilibrationBuilder:
 
     def _run_prepared_once(self, work: Path, *, retain_work: Path | None) -> Path:
         from gmxbuilder.modules.membrane.grompp_policy import ensure_dynamics_policy
+        from gmxbuilder.modules.membrane.stage_evidence import record_stage_geometry
 
         record = validate_prepared_work(work, self.v4_protocol)
         context = self._entry_context(
@@ -2269,8 +2315,12 @@ class LipidEquilibrationBuilder:
             replica_seed=record["replica_seed"],
         )
         ensure_dynamics_policy(self.gmx, work, "nvt")
+        if self.v4_protocol:
+            record_stage_geometry(work, record, self.v4_protocol, "em", "em.gro")
         (work / "production-started.json").write_text(json.dumps({"started": time.time()}))
         nvt_output = self._mdrun("nvt", work, timeout=3600)
+        if self.v4_protocol:
+            record_stage_geometry(work, record, self.v4_protocol, "nvt", f"{nvt_output}.gro")
         self._run(
             [
                 self.gmx,
@@ -2359,8 +2409,10 @@ class LipidEquilibrationBuilder:
             raise ValueError("Initial dry-membrane evidence changed during simulation")
         analysis_history = []
         if self.v4_protocol:
+            from gmxbuilder.modules.membrane.stage_evidence import record_stage_geometry
             from gmxbuilder.modules.membrane.v4_reanalysis import archive_analysis
 
+            record_stage_geometry(work, prepared, self.v4_protocol, "npt", f"{npt_output}.gro")
             analysis_history = archive_analysis(work, output_dir)
         n_leaflet = self.v4_protocol["lipids_per_leaflet"] if self.v4_protocol else 64
         from gmxbuilder.modules.membrane.parameter_provenance import work_parameter_files
@@ -2494,6 +2546,8 @@ class LipidEquilibrationBuilder:
                         "trajectory_local_conformations.npz",
                     ):
                         shutil.copy2(work / evidence_file, retain_work)
+                    if "galactose_names" in sampler.target_group:
+                        shutil.copy2(work / "trajectory_galactose.npz", retain_work)
         from gmxbuilder.modules.membrane.local_conformations import (
             canonical_coordinates,
             source_orientation,
@@ -2559,7 +2613,12 @@ class LipidEquilibrationBuilder:
         )
         provenance = []
         if trajectory_analysis is not None:
-            provenance = sampler.collect(work / f"{npt_output}.xtc", trajectory_analysis, staging)
+            provenance = sampler.collect(
+                work / f"{npt_output}.xtc",
+                trajectory_analysis,
+                staging,
+                evidence_path=(retain_work or work) / "collection-diagnostics.json",
+            )
             selected = np.arange(len(provenance))
         else:
             for number, index in enumerate(selected):
@@ -2851,9 +2910,9 @@ class LipidEquilibrationBuilder:
             if test_mode or production_quality
             else output_dir.with_name(output_dir.name + ".failed")
         )
-        if publish_dir.exists():
-            shutil.rmtree(publish_dir)
-        staging.replace(publish_dir)
+        from gmxbuilder.modules.membrane.replica_publication import publish_replica
+
+        publish_replica(staging, publish_dir)
         if not test_mode and not production_quality:
             gate_projection_minimum = (
                 float(gate_projections.min()) if len(gate_projections) else float("nan")

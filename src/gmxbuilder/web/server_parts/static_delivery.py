@@ -29,6 +29,7 @@ class CatalogCompression:
         compress = (
             path.startswith("/static/") and path.endswith((".js", ".css", ".svg"))
         ) or path in {
+            "/",  # Public shell with no request-derived data.
             "/api/options",
             "/api/task-types",
             "/api/lipid-library-list",

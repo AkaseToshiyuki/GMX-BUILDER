@@ -7,7 +7,8 @@ import numpy as np
 from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.system import System
-from gmxbuilder.geometry.transforms import rotation_matrix_from_axis_angle
+from gmxbuilder.geometry import membrane_pose
+from gmxbuilder.geometry.membrane_topology import CHARGED_SIDECHAIN_ATOMS
 from gmxbuilder.modules import register_module
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
 
@@ -22,12 +23,8 @@ _HYDROPHOBIC_RESIDUES = {
     "CYS",
     "CYX",
 }
-_CHARGED_RESIDUES = {
-    "ARG",
-    "LYS",
-    "ASP",
-    "GLU",
-    "HIP",
+# This fraction uses CA depth, separately from the side-chain tip screen.
+_CHARGED_RESIDUES = set(CHARGED_SIDECHAIN_ATOMS) | {
     "SEP",
     "TPO",
     "PTR",
@@ -108,7 +105,13 @@ def assess_membrane_orientation(
     hydrophobic_core_fraction = len(hydrophobic_core) / max(n_core, 1)
     charged_core_fraction = len(charged_core) / max(n_core, 1)
     z_values = np.asarray([float(row[2][2]) for row in residue_rows])
-    spans_bilayer = bool(z_values.min() <= -half_thickness and z_values.max() >= half_thickness)
+    runs = membrane_pose.backbone_runs(
+        np.asarray([r[2] for r in residue_rows]), [r[0][0] for r in residue_rows], cg=False
+    )
+    spans_bilayer = any(
+        z_values[run].min() <= -half_thickness and z_values[run].max() >= half_thickness
+        for run in runs
+    )
 
     warnings: list[str] = []
     from gmxbuilder.core.hydrophobicity import WW_INTERFACE
@@ -157,7 +160,10 @@ def assess_membrane_orientation(
         _membrane_transfer_score,
     )
 
-    tm_analysis = _analyze_tm_helix_bundle(structure)
+    protein = (
+        structure if len(atom_indices) == structure.num_atoms else structure.take(atom_indices)
+    )
+    tm_analysis = _analyze_tm_helix_bundle(protein)
     tm_confident = bool(
         tm_analysis["axis"] is not None
         and tm_analysis["confidence"] >= 0.72
@@ -191,7 +197,7 @@ def assess_membrane_orientation(
 
     applied_transfer_score = None
     optimal_transfer_score = system.metadata.get("_orientation_optimal_score")
-    residue_coords, transfer_energies = _get_residue_coords_and_energies(structure)
+    residue_coords, transfer_energies = _get_residue_coords_and_energies(protein)
     if residue_coords is not None and transfer_energies is not None:
         applied_transfer_score = float(
             _membrane_transfer_score(
@@ -210,7 +216,19 @@ def assess_membrane_orientation(
                 "membrane-transfer score; rerun automatic orientation."
             )
 
+    from gmxbuilder.geometry.membrane_topology import assess_topology
+
+    topology = assess_topology(
+        system,
+        half_thickness,
+        tm_analysis["covered_residue_keys"],
+        guide=system.metadata.get("tm_guidance")
+        if system.metadata.get("_orientation_method") == "tm_guided"
+        else None,
+    )
+    warnings.extend(topology["warnings"])
     return {
+        "topology": topology,
         "status": "warning" if warnings else "ok",
         "warnings": warnings,
         "half_thickness_nm": round(float(half_thickness), 3),
@@ -250,13 +268,22 @@ class OrientModule(BaseModule):
     name = "orient"
     description = "Determine protein orientation in membrane (PPM-like or manual)"
 
+    optimizing = False
+
     def validate_config(self, config: dict) -> bool:
+        membrane_pose.validate_guidance(config, preview=self.optimizing)
         self.validate_config_keys(
             config,
-            {"method", "z_offset", "tilt", "phi", "half_thickness", "seed"},
+            {"method", "z_offset", "tilt", "phi", "half_thickness", "seed", "base_method"}
+            | membrane_pose.GUIDE_KEYS,
         )
         method = config.get("method", "ppm")
-        if method not in ("ppm", "hmoment", "tmd", "pca", "com", "manual"):
+        if "base_method" in config and (
+            method != "manual"
+            or config["base_method"] not in ("ppm", "pca", "hmoment", "tmd", "com")
+        ):
+            raise ModuleConfigError("Manual orientation requires a known automatic base method")
+        if method not in ("ppm", "hmoment", "tmd", "pca", "com", "manual", "tm_guided"):
             raise ModuleConfigError(f"Unknown orientation method: {method}")
         if config.get("half_thickness") is not None:
             try:
@@ -278,9 +305,6 @@ class OrientModule(BaseModule):
             tilt = values["tilt"]
             if tilt < 0.0 or tilt > 45.0:
                 raise ModuleConfigError(f"Tilt angle must be 0–45°, got {tilt:.1f}°")
-            z_off = values["z_offset"]
-            if z_off < -10.0 or z_off > 10.0:
-                raise ModuleConfigError(f"Z-offset must be ±10 nm, got {z_off:.2f} nm")
             phi = values["phi"]
             if phi < 0.0 or phi > 360.0:
                 raise ModuleConfigError(f"Phi angle must be 0–360°, got {phi:.1f}°")
@@ -300,31 +324,57 @@ class OrientModule(BaseModule):
         log = []
         optimal_score = None
 
+        if not has_protein and method == "tm_guided":
+            raise ModuleConfigError("TM guidance requires a protein.")
         if has_protein:
-            if method == "manual":
+            notices = []
+            protein_indices = np.unique(
+                np.concatenate(
+                    [c.atom_indices for c in system.component_by_kind(ComponentKind.PROTEIN)]
+                )
+            )
+            if len(protein_indices) == system.num_atoms:
+                protein_indices = None
+            if method == "tm_guided":
+                pose = membrane_pose.apply_guidance(
+                    system, config, half_thickness or 1.4, cg=False, preview=self.optimizing
+                )
+                system.metadata["_orient_params"] = {
+                    "z_offset": pose["z_offset_nm"],
+                    "normal": pose["normal"],
+                }
+                log.append("Experimental rigid TM-guided orientation")
+            elif method == "manual":
+                if "reference_id" in config:
+                    membrane_pose.check_reference(system, config, half_thickness or 1.4, False)
                 z_off = float(config.get("z_offset", 0.0))
                 tilt = float(config.get("tilt", 0.0))
                 phi = float(config.get("phi", 0.0))
-                # Use PPM to find the best membrane-normal axis (matching the
-                # orientation the user sees in the 3D viewer).  Only the axis
-                # rotation is applied — manual z_offset/tilt/phi REPLACE PPM's
-                # computed values rather than adding on top of them.
-                from gmxbuilder.geometry.transforms import rotation_matrix_from_vectors
-                from gmxbuilder.modules.membrane.orient import _find_best_ppm_orientation
+                if "base_method" in config:
+                    from gmxbuilder.modules.membrane.orient import apply_auto_orientation
 
-                best_axis, _, _, _, _, _ = _find_best_ppm_orientation(
-                    system.structure, half_thickness=half_thickness
-                )
-                rot = rotation_matrix_from_vectors(best_axis, np.array([0, 0, 1]))
-                system.structure.rotate(rot)
-                # Apply manual Z offset (replaces PPM's z_offset)
-                system.structure.translate(np.array([0.0, 0.0, z_off]))
-                # Apply manual tilt (replaces PPM's tilt)
-                if tilt > 0.01:
-                    phi_rad = np.radians(phi)
-                    axis = np.array([-np.sin(phi_rad), np.cos(phi_rad), 0.0])
-                    R = rotation_matrix_from_axis_angle(axis, np.radians(tilt))
-                    system.structure.rotate(R)
+                    apply_auto_orientation(
+                        system.structure,
+                        protein_indices=protein_indices,
+                        notices=notices,
+                        method=config["base_method"],
+                        half_thickness=half_thickness,
+                    )
+                else:
+                    # Archived AA configurations used absolute values relative
+                    # to the PPM normal. Never reinterpret them as increments.
+                    from gmxbuilder.geometry.transforms import rotation_matrix_from_vectors
+                    from gmxbuilder.modules.membrane.orient import _find_best_ppm_orientation
+
+                    best_axis, _, _, _, _, _ = _find_best_ppm_orientation(
+                        system.structure, half_thickness=half_thickness
+                    )
+                    system.structure.rotate(
+                        rotation_matrix_from_vectors(best_axis, np.array([0, 0, 1]))
+                    )
+                # A centroid rotation commutes with a whole-system translation.
+                effective_tilt = tilt if "base_method" in config or tilt > 0.01 else 0.0
+                membrane_pose.adjust_pose(system, effective_tilt, phi, z_off, half_thickness or 1.4)
                 # Store orient params for downstream steps (MembraneBuilder)
                 system.metadata["_orient_params"] = {
                     "z_offset": float(z_off),
@@ -340,6 +390,8 @@ class OrientModule(BaseModule):
                 orientation = apply_auto_orientation(
                     system.structure,
                     method=method,
+                    protein_indices=protein_indices,
+                    notices=notices,
                     half_thickness=half_thickness,
                 )
                 z_off = orientation["z_offset"]
@@ -375,6 +427,9 @@ class OrientModule(BaseModule):
                 system,
                 half_thickness=(half_thickness if half_thickness is not None else 1.4),
             )
+            if notices:
+                quality["status"] = "warning"
+                quality["warnings"].extend(notices)
             system.metadata["_orientation_quality"] = quality
             if quality.get("tm_bundle_tilt_degrees") is not None:
                 log.append(

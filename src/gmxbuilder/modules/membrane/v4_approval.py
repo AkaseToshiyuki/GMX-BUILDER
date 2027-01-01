@@ -73,7 +73,20 @@ def reviewed_local_sampling_approval(metadatas, result):
     structure/identity, other local deficits and quantitative area are never
     waived. The caller keeps the automatic verdict and failures unchanged.
     """
-    if result.get("accepted") or result.get("status") != "capped_unaccepted":
+    from gmxbuilder.modules.membrane.v4_budget import PREVIOUS_MAXIMUM_NS
+
+    # A budget increase does not revoke an exact prior maintainer approval.
+    # The evidence hashes below still bind the original 200 ns artifacts;
+    # newly extended trajectories or newly recorded policies cannot inherit it.
+    retained_previous_cap = result.get("status") == "extendable" and all(
+        m.get("npt_ps") == PREVIOUS_MAXIMUM_NS * 1000
+        and m.get("v4_protocol", {}).get("construction_policy", {}).get("maximum_npt_ns")
+        == PREVIOUS_MAXIMUM_NS
+        for m in metadatas
+    )
+    if result.get("accepted") or (
+        result.get("status") != "capped_unaccepted" and not retained_previous_cap
+    ):
         return None
     failures = result.get("failures", [])
     pattern = (

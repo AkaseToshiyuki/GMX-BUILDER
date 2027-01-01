@@ -10,7 +10,6 @@ mixing nor the sterol fallback certifies the equilibrium area of a new mixture."
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 
@@ -107,72 +106,40 @@ def converged_library_area(
     the mixture and using it as the sterol's own would repeat the error this
     module exists to correct.
     """
-    from gmxbuilder.modules.membrane.equilibrated_library import (
-        EquilibratedLipidLibrary,
-        lipid_parameter_family,
-    )
+    from gmxbuilder.modules.membrane.area_observable import AUTOCORRELATION_METHOD
+    from gmxbuilder.modules.membrane.equilibrated_library import EquilibratedLipidLibrary
+    from gmxbuilder.modules.membrane.v4_availability import accepted_entry
+    from gmxbuilder.modules.membrane.v4_sampling import quantitative_area
 
-    try:
-        family = lipid_parameter_family(force_field, lipid_ff)
-    except ValueError:
+    if temperature_K is None:
         return None
-
     try:
-        library = EquilibratedLipidLibrary()
-    except (RuntimeError, OSError, ValueError):
-        # Constructing the library materialises the prebuilt asset archive, and
-        # that can fail for reasons this function has no business propagating:
-        # a source checkout whose Git LFS pointers are unfetched, a read-only
-        # cache, a partial download. "No measured area is available" is the
-        # correct answer in every one of those cases, and the caller falls back
-        # to the registry. Raising instead took the whole membrane step down
-        # with it -- observed in CI, where the archive is an unfetched pointer.
+        entry = accepted_entry(EquilibratedLipidLibrary(), name, force_field, lipid_ff)
+        if entry is None:
+            return None
+        metadata = entry.metadata
+        protocol = metadata["v4_protocol"]
+        observables = metadata["observables"]
+        if (
+            metadata["lipid_name"] != name
+            or protocol["environment"] != "pure"
+            or not math.isclose(
+                float(protocol["temperature_K"]), temperature_K, abs_tol=1e-6, rel_tol=0
+            )
+            or observables.get("measures") != "pure-bilayer-area-per-lipid"
+            or observables.get("autocorrelation_method") != AUTOCORRELATION_METHOD
+            or observables.get("converged") is not True
+        ):
+            return None
+        pooled = quantitative_area(metadata["replica_analyses"])
+        if (
+            pooled["converged"]
+            and pooled["area_per_lipid_nm2"]["mean"] == observables["area_per_lipid_nm2"]["mean"]
+        ):
+            return pooled["area_per_lipid_nm2"]["mean"]
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError):
+        # Construction can still use its labelled registry estimate.
         return None
-
-    for root in library.roots:
-        try:
-            directory = library._contained_entry(root, family, name)
-        except ValueError:
-            continue
-        metadata_path = directory / "metadata.json"
-        if not metadata_path.is_file():
-            continue
-        try:
-            metadata = json.loads(metadata_path.read_text())
-        except (OSError, ValueError):
-            continue
-        protocol = metadata.get("v4_protocol")
-        if protocol:
-            # A protocol-scoped measurement is not a temperature-independent
-            # material constant. Callers without a target temperature keep the
-            # explicitly labelled construction estimate instead.
-            try:
-                if temperature_K is None or not math.isclose(
-                    float(protocol["temperature_K"]),
-                    float(temperature_K),
-                    abs_tol=1e-6,
-                    rel_tol=0,
-                ):
-                    continue
-            except (KeyError, TypeError, ValueError):
-                continue
-        observables = metadata.get("observables")
-        if not isinstance(observables, dict):
-            continue  # a V3 entry: its area is one frame of a 1 ns run
-        if not observables.get("converged"):
-            continue
-        from gmxbuilder.modules.membrane.area_observable import AUTOCORRELATION_METHOD
-
-        if observables.get("autocorrelation_method") != AUTOCORRELATION_METHOD:
-            continue
-        if observables.get("measures") != "pure-bilayer-area-per-lipid":
-            continue
-        block = observables.get("area_per_lipid_nm2")
-        if not isinstance(block, dict):
-            continue
-        mean = block.get("mean")
-        if isinstance(mean, (int, float)) and math.isfinite(mean) and mean > 0:
-            return float(mean)
     return None
 
 
@@ -180,10 +147,12 @@ def species_area(
     name: str,
     force_field: str = "",
     lipid_ff: str | None = None,
+    *,
+    temperature_K: float | None = None,
 ) -> tuple[float, str]:
     """Return this lipid's construction area and the source it came from."""
     if force_field:
-        measured = converged_library_area(name, force_field, lipid_ff)
+        measured = converged_library_area(name, force_field, lipid_ff, temperature_K=temperature_K)
         if measured is not None:
             return measured, "measured-converged-library"
 
@@ -200,6 +169,8 @@ def leaflet_area_per_lipid(
     composition: list[tuple[str, float]],
     force_field: str = "",
     lipid_ff: str | None = None,
+    *,
+    temperature_K: float | None = None,
 ) -> LeafletArea:
     """Return the ratio-weighted construction area for one leaflet."""
     terms: list[AreaTerm] = []
@@ -208,7 +179,7 @@ def leaflet_area_per_lipid(
         value = float(ratio)
         if value <= 0.0:
             continue
-        area, source = species_area(name, force_field, lipid_ff)
+        area, source = species_area(name, force_field, lipid_ff, temperature_K=temperature_K)
         terms.append(AreaTerm(lipid=str(name), fraction=value, area_nm2=area, source=source))
         total_ratio += value
 

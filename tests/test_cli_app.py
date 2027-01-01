@@ -7,6 +7,7 @@ from click.testing import CliRunner
 
 from gmxbuilder.app import _prepare_cli_build_config, main
 from gmxbuilder.pipeline.config import PipelineConfig
+from tests.checks import assert_all
 
 
 def test_cli_build_binds_top_level_output_name_and_seed(tmp_path):
@@ -85,6 +86,7 @@ def test_serve_defaults_and_explicit_wildcard_disable_capability_access_logs(mon
     assert calls[-1][1]["host"] == "127.0.0.1"
     assert calls[-1][1]["port"] == 7788
     assert calls[-1][1]["access_log"] is False
+    assert 0 < calls[-1][1]["timeout_graceful_shutdown"] < 90
 
     # A bare wildcard bind no longer authorizes itself: it is the broadest
     # exposure and needs the same explicit opt-in as any other non-loopback
@@ -126,37 +128,36 @@ def test_list_lipids_states_which_force_fields_can_build_each(listed_v4_availabi
     selection, so the listing says which force fields can actually build it
     rather than leaving that to be discovered several steps into a workflow.
     """
-    from click.testing import CliRunner
+    from inspect import signature
 
-    from gmxbuilder.app import main
-
-    result = CliRunner().invoke(main, ["list-lipids"])
+    # Click 8.0/8.1 combine streams unless explicitly asked to separate them.
+    options = {"mix_stderr": False} if "mix_stderr" in signature(CliRunner).parameters else {}
+    result = CliRunner(**options).invoke(main, ["list-lipids"])
     assert result.exit_code == 0
 
-    lines = {line.split()[0]: line for line in result.output.splitlines() if line.startswith("  ")}
+    def force_field_labels():
+        lines = {
+            line.split()[0]: line for line in result.stdout.splitlines() if line.startswith("  ")
+        }
 
-    def labels(name: str) -> set[str]:
-        rendered = lines[name].rsplit("[", 1)[1].rstrip("]")
-        return {item.strip() for item in rendered.split(",")} - {"none"}
+        def labels(name: str) -> set[str]:
+            assert name in lines and "[" in lines[name]
+            rendered = lines[name].rsplit("[", 1)[1].rstrip("]")
+            return {item.strip() for item in rendered.split(",")} - {"none"}
 
-    # V4 readiness, including per-family failures, controls the displayed labels.
-    assert {"C36", "C36m", "Lipid21"} <= labels("CHOL")
-    # The supplied snapshot accepts SAPI only under CHARMM36.
-    assert "C36" in labels("SAPI")
-    assert "C36m" not in labels("SAPI")
-    # Absent readiness must remain visible as unavailable in the unfiltered list.
-    assert labels("20AHC") == set()
-    assert "[none]" in lines["20AHC"]
+        # V4 readiness, including per-family failures, controls the displayed labels.
+        assert {"C36", "C36m", "Lipid21"} <= labels("CHOL")
+        # The supplied snapshot accepts SAPI only under CHARMM36.
+        assert "C36" in labels("SAPI")
+        assert "C36m" not in labels("SAPI")
+        # Absent readiness must remain visible as unavailable in the unfiltered list.
+        assert labels("20AHC") == set()
+        assert "[none]" in lines["20AHC"]
 
+    def unavailable_warning():
+        assert "cannot be built by any bundled force field" in result.stderr
 
-def test_list_lipids_names_the_unbuildable_ones_on_stderr(listed_v4_availability):
-    from click.testing import CliRunner
-
-    from gmxbuilder.app import main
-
-    result = CliRunner().invoke(main, ["list-lipids"])
-    assert result.exit_code == 0
-    assert "cannot be built by any bundled force field" in result.output
+    assert_all(force_field_labels, unavailable_warning)
 
 
 def test_list_lipids_can_filter_to_one_force_field(listed_v4_availability):
@@ -172,10 +173,13 @@ def test_list_lipids_can_filter_to_one_force_field(listed_v4_availability):
     assert "22RHC" not in result.output
 
 
-def test_list_lipids_rejects_an_unknown_force_field():
-    from click.testing import CliRunner
+def test_list_lipids_rejects_an_unknown_force_field(monkeypatch):
+    from gmxbuilder.modules.membrane import v4_availability
 
-    from gmxbuilder.app import main
+    def unexpected_scan(**kwargs):
+        pytest.fail("Invalid filters must be rejected before scanning V4")
+
+    monkeypatch.setattr(v4_availability, "refresh_availability_list", unexpected_scan)
 
     result = CliRunner().invoke(main, ["list-lipids", "--force-field", "nonsense"])
     assert result.exit_code != 0

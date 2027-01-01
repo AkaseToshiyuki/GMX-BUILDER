@@ -94,6 +94,9 @@ def relax_interleaflet_clashes_xy(
     candidate_offsets = np.linspace(-max_shift, max_shift, samples)
     best_score: tuple[float, float, float] | None = None
     best_shift = np.zeros(2, dtype=float)
+    # Linear interpolation at the 1st percentile can read both adjacent
+    # ranks, including the next rank when the fractional weight is zero.
+    required_neighbours = min(len(lower), (len(lower) - 1) // 100 + 2)
     for shift_x in candidate_offsets:
         for shift_y in candidate_offsets:
             candidate = lower.copy()
@@ -104,7 +107,18 @@ def relax_interleaflet_clashes_xy(
                     box_xy,
                 )
             candidate[:, 2] -= z_origin
-            nearest = tree.query(candidate, k=1, workers=workers)[0]
+            # The incumbent suggests a search radius, never a score cutoff.
+            # Missing neighbours are +inf and cannot affect the three low
+            # percentiles once every rank they read has a finite distance.
+            radius = 1.25 * best_score[2] if best_score is not None else 0.0
+            if radius > 0.0 and np.isfinite(radius):
+                nearest = tree.query(candidate, k=1, workers=workers, distance_upper_bound=radius)[
+                    0
+                ]
+                if np.count_nonzero(np.isfinite(nearest)) < required_neighbours:
+                    nearest = tree.query(candidate, k=1, workers=workers)[0]
+            else:
+                nearest = tree.query(candidate, k=1, workers=workers)[0]
             score = tuple(float(value) for value in np.percentile(nearest, [0.0, 0.1, 1.0]))
             if best_score is None or score > best_score:
                 best_score = score

@@ -124,7 +124,8 @@ def test_list_endpoint_reads_verified_snapshot_without_writing_library(tmp_path,
     with TestClient(app) as client:
         response = client.get("/api/lipid-library-list")
     assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["cache-control"] == "private, no-cache"
+    assert response.headers["etag"]
     assert response.json()["status"] == "ready"
     assert not (tmp_path / "list.json").exists()
     assert not any(entry["ready"] for entry in response.json()["entries"])

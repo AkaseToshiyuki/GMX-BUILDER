@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://gmxbuilder.com/">官方网页版</a></p>
 
-**当前正式版：1.0.0。** [发布文件与安装目录](docs/RELEASE.zh-CN.md)。
+**当前正式版：1.0.50。** [发布文件与安装目录](docs/RELEASE.zh-CN.md)。
 
 GMXBUILDER 是用于准备 GROMACS 模拟体系的网页、命令行和 HTTP API 应用。它支持原子级膜体系、纯脂质双分子层、溶液体系，以及独立的 Martini 3 膜和溶液工作流。构建结果包括坐标、拓扑、模拟参数、一键运行脚本、清单和方法引用。
 
@@ -30,27 +30,29 @@ GMXBUILDER 是用于准备 GROMACS 模拟体系的网页、命令行和 HTTP API
 
 ### 脂质资产支持范围
 
-**V4 脂质库** 提供 **37 个已验收的脂质/后端组合**，包含 134,000 个初始化构象。另附的 67 份 GAFF2 参数缓存与构象验收分开：已有参数缓存不代表该脂质已可用于膜构建。具体组合与验证范围见[发布支持清单](docs/release-support.zh-CN.md)。未验收或不兼容的组合继续保持不可用；使用已验收子集无需等待整个 V4 库完成。
+更新 CHARMM 糖脂的起始构象抽样，暂缓当前 MGDG 库的新构建，保留来源可核对的旧清单回放。 [版本说明](docs/RELEASE_NOTES_1.0.50.zh-CN.md)
 
-这些资产用于初始构建，不代表膜体系已达到热力学平衡或生产采样已收敛。每个新构建体系仍需单独平衡。
+**V4 脂质库** 提供 **31 个已验收的脂质/后端组合**，共 123,720 个初始化构象，另附 67 份 GAFF2 参数缓存。装膜时请按[发布支持清单](docs/release-support.zh-CN.md)选择脂质和参数后端。
 
 ### 安装
 
 引导环境要求：
 
-- Linux x86-64 与 Python 3.10 或更高版本；
+- Linux x86-64 与 Python 3.13 或更高版本；
 - CMake、C++17 编译器及 Python `venv` 模块；
 - 首次安装时能够访问网络；
 - 受管理 Web 服务需要 systemd、cgroup v2、Landlock ABI 3+ 和 FUSE3，详见[安装要求](docs/USER_MANUAL.zh-CN.md#21-引导环境要求)；
-- 只有构建 CUDA 加速的受管理 GROMACS 时才要求 NVIDIA CUDA Toolkit。
+- 构建 GPU 加速版 GROMACS 时，NVIDIA 使用 CUDA Toolkit，AMD 使用含 amdclang++ 和 rocPRIM 的 ROCm 工具链。
 
 克隆公开仓库并运行安装器：
 
 ```bash
-git clone --branch v1.0.0 --depth 1 https://github.com/AkaseToshiyuki/GMX-BUILDER.git
+git clone --branch v1.0.50 --depth 1 https://github.com/AkaseToshiyuki/GMX-BUILDER.git
 cd GMX-BUILDER
 ./install-local.sh
 ```
+
+如果默认的 `python3` 低于 3.13，可用 `PYTHON_BIN=python3.13 ./install-local.sh` 指定解释器。
 
 安装器会复用兼容的 GROMACS 2026.0 及以上版本，或从经校验的官方 GROMACS 2026.3 源码自动构建；它还会配置受管理的 GAFF2/AM1-BCC 运行时，从固定 HTTPS 来源获取单独分发的力场数据和预构建脂质归档，校验 SHA-256，安装 Python 依赖，写入用户缓存并启动本地服务。安装过程不要求 GitHub Token、Git LFS 或 root 权限。默认命令全程无人值守并使用安全的本机设置；运行 `./install-local.sh --help` 可查看地址、端口、CPU、队列和可选交互配置。
 
@@ -71,17 +73,17 @@ gmxbuilder lipid-library status
 gmxbuilder --help
 ```
 
-完整 YAML/CLI 流程和示例见用户手册。服务运行时，`/docs` 与 `/openapi.json` 提供请求和响应模式；应以当前安装返回的模式为准。
+在首页点击 Documentation 打开英文手册，点击右上角的“简体中文”切换语言。也可直接打开 `/docs?lang=zh-CN`，或通过 `/docs?lang=zh-CN#api` 查看中文调用示例。机器可读的接口定义见 `/openapi.json`。
 
 ## 输出与科学边界
 
 湿体系的根目录包含 `README.txt`、`manifest.json`、`CITATIONS.json` 和 `run_md.sh`；坐标与索引位于 `structure/`，拓扑及参数位于 `topology/`，模拟阶段位于 `mdp/`。干纯膜省略水、离子及运行阶段。清单记录输入哈希、构建设置、版本和输出校验值。保留原始输入与匹配的参数来源以便重建；上传文件不随下载包分发。
 
-通过自动检查表示压缩包在结构和拓扑层面可以进入能量最小化与分阶段平衡，不代表生物学朝向、质子化状态、相态、参数选择或生产轨迹已经正确或收敛。模拟前仍需复核最终坐标、总电荷、力场兼容性和生成的引用。
+模拟前请核对最终坐标、蛋白朝向、质子化状态、总电荷、力场兼容性和引用。对新体系进行能量最小化和分阶段平衡，再根据研究目标评估生产轨迹的收敛性。
 
 ## 文档
 
-- [用户手册 — 1.0.0](docs/USER_MANUAL.zh-CN.md)
+- [用户手册 — 1.0.50](docs/USER_MANUAL.zh-CN.md)
   （[PDF](docs/USER_MANUAL.zh-CN.pdf)）
 - [科学兼容性与能力边界](docs/SCIENTIFIC_COMPATIBILITY.zh-CN.md)
 - [许可证说明](LICENSING.zh-CN.md)

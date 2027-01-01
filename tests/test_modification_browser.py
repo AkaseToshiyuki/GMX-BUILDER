@@ -156,3 +156,36 @@ def test_resume_preserves_caps_while_capabilities_are_loading(page):
       return buildModuleConfig('structure').structure.termini;
     """)
     assert result == {"A": {"nter": "ACE", "cter": "NME"}}
+
+
+def test_delegated_selection_keeps_other_chain_and_terminal_rules(page):
+    result = page.execute_async_script("""
+        const done=arguments[0];
+        (async()=>{
+          await selectTaskType('solvator');
+          const names=['SER','SER','SER'];
+          state.pdbInfo={sequences:['A','B'].map(chain_id=>({chain_id,
+            residues:names.map((resname,i)=>({resid:i+1,resname,is_protein:true}))}))};
+          loadProcResidues();
+          await reloadModificationCatalog();
+          const f=window.fetch;
+          const patch={id:'TEST',name:'TEST',product_name:'T',description:'test',charge_shift:0,
+            target_residues:['SER'],supported:true,unsupported_free_termini:['N','C']};
+          window.fetch=async()=>new Response(JSON.stringify([patch]));
+          await reloadModificationCatalog();
+          restoreStructureProcessingConfig({termini:{A:{nter:'ACE',cter:''},B:{nter:'',cter:'NME'}}});
+          const buttons=Array.from(document.querySelectorAll('.proc-mod-res'));
+          const enabled=buttons.map(b=>b.classList.contains('modifiable'));
+          buttons[1].click();
+          buttons[4].click();
+          const stable=buttons.every(b=>b.isConnected);
+          const selected=buttons.map(b=>b.getAttribute('aria-selected')==='true');
+          window.fetch=f;
+          done({enabled,selected,stable});
+        })().catch(e=>done({error:String(e)}));
+    """)
+    assert result == {
+        "enabled": [True, True, False, False, True, True],
+        "selected": [False, False, False, False, True, False],
+        "stable": True,
+    }

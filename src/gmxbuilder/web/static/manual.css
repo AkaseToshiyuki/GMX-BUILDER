@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --fg: #182c3b;
+  --soft: #f3f7fa;
+  --rule: #d6e1ea;
+  --accent: #145b95;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0f151d; --fg: #d7e3ef; --soft: #182331; --rule: #364759; --accent: #86caff; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, sans-serif; }
+header { padding: 10px 5%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; font-size: 14px; border-bottom: 1px solid var(--rule); }
+header a { text-decoration: none; }
+.identity, .manual-links { display: flex; align-items: center; }
+.identity { margin-right: auto; gap: 12px; }
+.identity span { padding: 1px 8px; border-radius: 4px; background: var(--soft); font-size: 12px; }
+.brand img { display: block; width: clamp(160px, 16vw, 200px); height: auto; }
+.manual-links { flex-wrap: wrap; gap: 4px clamp(12px, 3vw, 24px); }
+@media (prefers-color-scheme: dark) {
+  .brand img { filter: brightness(1.8); }
+}
+main { display: grid; grid-template-columns: 16rem minmax(0, 1fr); max-width: 1240px; margin: auto; padding: 38px 4% 90px; gap: 5%; }
+nav { align-self: start; position: sticky; top: 24px; max-height: calc(100vh - 48px); overflow: auto; font-size: 15px; }
+nav strong, nav a { display: block; padding: 6px 0; text-decoration: none; }
+a { color: var(--accent); text-underline-offset: 3px; }
+a:hover { text-decoration: underline; }
+article { overflow-wrap: anywhere; }
+h1, h2, h3, h4 { line-height: 1.4; }
+h1 { margin-top: 0; }
+h2 { border-bottom: 1px solid var(--rule); padding-bottom: .4em; margin: 1.8em 0 .6em; scroll-margin-top: 20px; }
+h2:first-of-type { margin-top: 1em; }
+h3 { margin-top: 1.7em; }
+code { background: var(--soft); padding: .1em .24em; border-radius: 4px; font: 90%/1.6 ui-monospace, monospace; }
+pre { overflow: auto; padding: 16px; background: var(--soft); border-radius: 8px; border: 1px solid var(--rule); }
+pre code { padding: 0; }
+table { display: block; overflow: auto; border-collapse: collapse; font-size: .94em; }
+th, td { text-align: left; border: 1px solid var(--rule); padding: 8px 12px; vertical-align: top; min-width: 7rem; }
+th { background: var(--soft); }
+@media (max-width: 840px), print {
+  main { display: block; padding-top: 20px; }
+  nav { position: static; max-height: none; margin-bottom: 28px; }
+  nav a { padding: 3px 0; }
+}
+@media print {
+  pre { white-space: pre-wrap; }
+  nav, header a:not(.brand) { display: none; }
+}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+
 from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.system import System
 from gmxbuilder.modules.membrane.orient import compute_embedding_depth
@@ -34,9 +36,13 @@ def embed_protein(
     if not protein_comps:
         return system
 
-    for comp in protein_comps:
-        coords = system.coordinates[comp.atom_indices]
-        z_shift = compute_embedding_depth(coords, bilayer_thickness, method=method)
-        system.structure.coordinates[comp.atom_indices, 2] += z_shift
+    indices = np.unique(np.concatenate([comp.atom_indices for comp in protein_comps]))
+    if len(indices):
+        protein = system.structure.take(indices)
+        z_shift = compute_embedding_depth(
+            protein.coordinates, bilayer_thickness, method=method, protein=protein
+        )
+        # Retain all chain, ligand, cofactor and structural ion positions.
+        system.structure.translate(np.array([0.0, 0.0, z_shift]))
 
     return system

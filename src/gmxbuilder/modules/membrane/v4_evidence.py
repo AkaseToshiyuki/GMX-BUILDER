@@ -18,6 +18,10 @@ def assembled_evidence_valid(metadata: dict) -> bool:
 
 
 def replica_evidence_failures(metadata: dict, protocol: dict) -> list[str]:
+    return assess_replica_evidence(metadata, protocol)[0]
+
+
+def assess_replica_evidence(metadata: dict, protocol: dict) -> tuple[list[str], dict]:
     """Return sampling deficits; raise for missing/inconsistent provenance.
 
     A valid but undersampled trajectory can be extended. A mismatched identity,
@@ -71,7 +75,7 @@ def replica_evidence_failures(metadata: dict, protocol: dict) -> list[str]:
         raise ValueError("Trajectory endpoint differs from recorded NPT duration")
     if any(not math.isfinite(t) for t in accepted_times):
         raise ValueError("Non-finite conformer source time")
-    return failures
+    return failures, local
 
 
 def validation_scope(metadata: dict) -> dict:

@@ -36,8 +36,7 @@
   function invalidateIonCheck() {
     _ionsChecked = false;
     _systemConfirmed = false;
-    if (typeof _checkedSteps !== 'undefined') _checkedSteps.delete('ions');
-    if (typeof _checkedConfig !== 'undefined' && _checkedConfig) delete _checkedConfig.ions;
+    revokeStepPass('ions');
     var status = document.getElementById('ion-check-status');
     if (status) { status.textContent = 'Changed — Check again'; status.style.color = '#d97706'; }
     var confirm = document.getElementById('ion-confirm-system-btn');
@@ -71,14 +70,15 @@
       return '<option value="' + pi + '"' + sel + '>' + p.label + '</option>';
     }).join("");
     var c = getIonConc(ion);
+    const row = (type === 'cation' ? 'Cation ' : 'Anion ') + (idx + 1);
     return '<div class="ion-card">' +
-      '<select class="ion-species-sel" data-type="' + type + '" data-idx="' + idx + '">' + opts + '</select>' +
+      '<select class="ion-species-sel" aria-label="' + row + ' species" data-type="' + type + '" data-idx="' + idx + '">' + opts + '</select>' +
       '<span class="ion-name">' + ion.name + '</span>' +
       '<span class="ion-charge">' + (ion.charge >= 0 ? '+' : '') + ion.charge + '</span>' +
-      '<input class="ion-conc-input" type="number" data-type="' + type + '" data-idx="' + idx +
-        '" value="' + c + '" step="0.01" min="0" max="2.0" style="width:70px;" title="Concentration (M)">' +
+      '<input class="ion-conc-input" aria-label="' + row + ' concentration (M)" type="number" data-type="' + type + '" data-idx="' + idx +
+        '" value="' + c + '" step="any" required min="0" max="2.0" style="width:70px;" title="Concentration (M)">' +
       '<span class="hint" style="font-size:11px;">M</span>' +
-      '<button class="ion-remove" data-type="' + type + '" data-idx="' + idx + '" title="Remove">×</button>' +
+      '<button type="button" class="ion-remove" aria-label="Remove ' + row + '" data-type="' + type + '" data-idx="' + idx + '" title="Remove">×</button>' +
       '</div>';
   }
 
@@ -94,7 +94,9 @@
           var arr = type === "cation" ? _ionCations : _ionAnions;
           var oldConc = arr[idx].conc;
           arr[idx] = { name: chosen.name, charge: chosen.charge, conc: oldConc };
-          renderIonCards();
+          const card = sel.closest('.ion-card');
+          card.querySelector('.ion-name').textContent = chosen.name;
+          card.querySelector('.ion-charge').textContent = (chosen.charge > 0 ? '+' : '') + chosen.charge;
           invalidateIonCheck();
         }
       };
@@ -102,15 +104,10 @@
 
     // Concentration change
     document.querySelectorAll(".ion-conc-input").forEach(function(inp) {
-      inp.onchange = function() {
-        var type = inp.dataset.type;
-        var idx = parseInt(inp.dataset.idx);
-        var v = parseFloat(inp.value);
-        if (isNaN(v) || v < 0) v = 0;
-        if (v > 2.0) v = 2.0;
-        inp.value = v.toFixed(2);
-        var arr = type === "cation" ? _ionCations : _ionAnions;
-        if (arr[idx]) arr[idx].conc = v;
+      inp.oninput = inp.onchange = function() {
+        const arr = inp.dataset.type === 'cation' ? _ionCations : _ionAnions;
+        const ion = arr[Number(inp.dataset.idx)];
+        if (ion) ion.conc = inp.valueAsNumber;
         invalidateIonCheck();
       };
     });
@@ -124,6 +121,7 @@
         if (arr.length > 1) {
           arr.splice(idx, 1);
           renderIonCards();
+          document.querySelectorAll('#ion-' + type + '-cards select')[Math.min(idx, arr.length - 1)].focus();
           invalidateIonCheck();
         }
       };
@@ -141,6 +139,7 @@
     }
     arr.push({ name: avail.name, charge: avail.charge, conc: 0.15 });
     renderIonCards();
+    document.querySelectorAll('#ion-' + type + '-cards select')[arr.length - 1].focus();
     invalidateIonCheck();
   }
 
@@ -159,7 +158,7 @@
       var ion = pool.find(function(item) { return item.name === name; }) || { charge: 0 };
       rows += '<tr><td>' + escapeHtml(String(name)) + '</td><td>' + (ion.charge > 0 ? '+' : '') + ion.charge +
         '</td><td>' + Number(salt[name] || 0) + '</td><td>' + Number(neutralizing[name] || 0) +
-        '</td><td><b>' + Number(totals[name]) + '</b></td><td>' + Number(concentrations[name] || 0).toFixed(2) + '</td></tr>';
+        '</td><td><b>' + Number(totals[name]) + '</b></td><td>' + Number(concentrations[name] ?? 0) + '</td></tr>';
     });
     tbody.innerHTML = rows;
     resultDiv.classList.remove("hidden");
@@ -277,17 +276,31 @@
       statusEl.style.color = '#d97706';
       return;
     }
-    var cfg = buildModuleConfig().ions;
+    const invalid = document.querySelector('.ion-conc-input:invalid, #ion-exclusion:invalid');
+    if (invalid) {
+      invalidateIonCheck();
+      invalid.reportValidity();
+      return;
+    }
+    revokeStepPass('ions');
     var progress = startStepProgress('ions', 'ion-check-btn', 'ion-check-status');
+    const current = stepResponseGuard('ions', progress);
     try {
       _stepRunning = true;
       button.disabled = true;
       statusEl.textContent = '';
       statusEl.style.color = '#d97706';
+      const cfg = buildModuleConfig('ions').ions;
+      if (!cfg || !Array.isArray(cfg.cations) || !Array.isArray(cfg.anions) ||
+          !cfg.concentration || !Number.isFinite(cfg.exclusion_radius) ||
+          ![...cfg.cations, ...cfg.anions].every(name => Number.isFinite(cfg.concentration[name]))) {
+        throw new Error('Ion settings are incomplete. Check the solvent and ion selections.');
+      }
       var result = await _apiFetch('/api/step/' + state.taskId + '/ions', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ config: cfg })
       });
+      if (!current()) return;
       if (result.status !== 'ok') throw new Error(result.error || 'Ion placement failed');
       finishStepProgress(progress, true);
       var metrics = (result.metrics || {}).ions || {};
@@ -307,6 +320,7 @@
       statusEl.textContent = '✓ Ion Check complete. Continue to Final Structure Review.';
       updateStepNavHighlight();
     } catch (error) {
+      if (!current()) return;
       finishStepProgress(progress, false, error.message || 'Ion check failed');
       invalidateIonCheck();
       statusEl.textContent = '';
@@ -353,6 +367,38 @@
     renderIonCards();
     updateIonMethodWarning();
 
+    document.getElementById('ion-exclusion')?.addEventListener('input', invalidateIonCheck);
+    window.restoreIonConfig = function(cfg) {
+      function species(kind, fallback) {
+        const names = cfg[kind + 's'] || [cfg[kind] || fallback];
+        return names.map(raw => {
+          const name = String(raw).trim().toUpperCase();
+          const match = ION_POOL[kind + 's'].find(item => item.name === name);
+          if (!match) throw new Error('Unsupported saved ion species.');
+          const conc = typeof cfg.concentration === 'object' && cfg.concentration
+            ? cfg.concentration[name] ?? 0 : cfg.concentration ?? 0.15;
+          return {...match, conc: Number(conc)};
+        });
+      }
+      _ionCations = species('cation', 'NA');
+      _ionAnions = species('anion', 'CL');
+      neutCb.checked = cfg.neutralize !== false;
+      neutPair.classList.toggle('hidden', !neutCb.checked);
+      for (const [kind, ions, fallback] of [['cation', _ionCations, 'NA'], ['anion', _ionAnions, 'CL']]) {
+        const control = document.getElementById('ion-neutralize-' + kind);
+        const name = String(cfg['neutralize_' + kind] || ions[0]?.name || fallback).trim().toUpperCase();
+        if (![...control.options].some(option => option.value === name)) {
+          const item = ION_POOL[kind + 's'].find(entry => entry.name === name);
+          if (!item) throw new Error('Unsupported saved neutralizing ion.');
+          control.add(new Option(item.label, name));
+        }
+        control.value = name;
+      }
+      document.getElementById('ion-method').value = cfg.ion_method || 'random';
+      document.getElementById('ion-exclusion').value = cfg.exclusion_radius ?? 0.35;
+      renderIonCards();
+      updateIonMethodWarning();
+    };
     window._getIonCations = function() { return _ionCations.map(function(i) { return i.name; }); };
     window._getIonAnions = function() { return _ionAnions.map(function(i) { return i.name; }); };
     window._getIonConcs = function() {

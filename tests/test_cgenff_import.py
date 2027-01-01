@@ -243,7 +243,7 @@ def test_cgenff_frontend_requires_web_output_upload():
     assert "Choose submitted MOL2" in source
     assert "Choose returned STR" in source
     assert "No file selected" in source
-    assert "'/api/cgenff-upload/' + state.taskId" in source
+    assert "'/api/cgenff-upload/' + uploadTask" in source
     assert "cgenff_parameters: isPureMembrane ? {} : collectCGenFFParameters()" in source
 
 
@@ -276,3 +276,219 @@ def test_cgenff_upload_validates_and_persists_package(tmp_path, monkeypatch):
     assert (package_dir / saved["mol2_file"]).is_file()
     assert (package_dir / saved["str_file"]).is_file()
     assert saved["force_field"] == "charmm36m"
+
+
+@requires_forcefield("charmm36m")
+def test_cgenff_replacement_preserves_committed_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(task_manager, "root", tmp_path)
+    task_id = task_manager.create_task("ligand.pdb")["task_id"]
+    directory = task_manager.get_task_dir(task_id)
+    _ligand_system().save_checkpoint(directory / "steps/input")
+
+    def upload(client, stream):
+        return client.post(
+            f"/api/cgenff-upload/{task_id}",
+            data={"ligand_name": "LIG", "force_field": "charmm36m"},
+            files={"mol2_file": ("LIG.mol2", MOL2), "str_file": ("LIG.str", stream)},
+        )
+
+    def saved():
+        return task_manager.get_state(task_id)["cgenff_uploads"]["LIG"]
+
+    with TestClient(app) as client:
+        assert upload(client, STREAM).status_code == 200
+        original = saved()
+        root = directory / "cgenff/LIG"
+        from gmxbuilder.web import server
+
+        real_interactive = server._run_interactive
+
+        async def no_validation_slot(function, *args, **kwargs):
+            if function.__name__ == "store_cgenff_upload":
+                raise server.WorkQueueFull("Validation queue is full")
+            return await real_interactive(function, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(server, "_run_interactive", no_validation_slot)
+            assert upload(client, STREAM).status_code == 503
+        assert saved() == original
+        assert upload(client, "").status_code == 400
+        assert saved() == original
+        assert (root / original["mol2_file"]).read_text() == MOL2
+        assert (root / original["str_file"]).read_text() == STREAM
+        replacement = STREAM.replace("penalty = 12.0", "penalty = 15.0")
+        assert upload(client, replacement).status_code == 200
+        new = saved()
+        assert new["str_file"] != original["str_file"]
+        assert (root / new["str_file"]).read_text() == replacement
+        assert (root / original["str_file"]).read_text() == STREAM
+        assert upload(client, replacement).status_code == 200
+        assert saved() == new
+
+
+def test_ligand_upload_state_commits_independent_names_concurrently(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setattr(task_manager, "root", tmp_path)
+    task_id = task_manager.create_task("ligands.pdb")["task_id"]
+    gate = Barrier(4)
+
+    def commit(index):
+        gate.wait(timeout=5)
+        return task_manager.save_ligand_upload(
+            task_id, "cgenff_uploads", f"L{index}", {"version": index}
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(commit, range(4)))
+    assert task_manager.get_state(task_id)["cgenff_uploads"] == {
+        f"L{i}": {"version": i} for i in range(4)
+    }
+
+
+@requires_forcefield("charmm36m")
+def test_cgenff_aliases_preserve_parameters_and_reject_ambiguous_files(tmp_path):
+    mol2, stream = _write_package(tmp_path)
+
+    def prepare(directory):
+        return prepare_cgenff_molecule("LIG", mol2, stream, "charmm36m", tmp_path / directory)
+
+    reference = prepare("original")
+    mol2.write_text(MOL2.replace("LIG", "EXT").replace("\nEXT\n", "\nAlternate title\n"))
+    stream.write_text(STREAM.replace("RESI LIG", "RESI S-EXT"))
+    converted = prepare("alias")
+    assert (converted.name, converted.mol2_residue, converted.stream_residue) == (
+        "LIG",
+        "EXT",
+        "S-EXT",
+    )
+    assert converted.itp_path.read_bytes() == reference.itp_path.read_bytes()
+    assert converted.atomtypes_path.read_bytes() == reference.atomtypes_path.read_bytes()
+    for bad, expected in [
+        ("RESI LIG 0\n" + STREAM, "single RESI"),
+        (STREAM.replace("GROUP", "RESI TWO 0\nGROUP"), "single RESI"),
+        (STREAM.replace("CGX1 12.011", "CGX1 14.007"), "mass"),
+        (STREAM.replace("BOND C1 H1", "DOUBLE C1 H1"), "bond graphs"),
+    ]:
+        stream.write_text(bad)
+        with pytest.raises(ModuleConfigError, match=expected):
+            prepare("invalid")
+    stream.write_text(STREAM)
+    mol2.write_text(MOL2.replace("H   1 LIG", "H   2 LIG"))
+    with pytest.raises(ModuleConfigError, match="one MOL2 residue"):
+        prepare("multi")
+
+
+@pytest.mark.slow
+def test_generate_separate_mol2_at_solution_ph(tmp_path, monkeypatch):
+    from rdkit import Chem
+
+    from gmxbuilder.modules.forcefield.ligand_identity import LigandIdentityError, _obabel
+    from tests.test_charmm_complex import AMP_S, amp_system
+
+    try:
+        _obabel()
+    except LigandIdentityError:
+        pytest.skip("Open Babel unavailable")
+    monkeypatch.setattr(task_manager, "root", tmp_path)
+    task_id = task_manager.create_task(filename="sample.pdb")["task_id"]
+    original = amp_system()
+    saved = original.structure.coordinates.copy()
+    shift = np.array([3.0, 1.0, 2.0])
+    original.structure.translate(-shift)
+    original.metadata["input_coordinate_transform"] = {"translation_nm": shift.tolist()}
+    original.save_checkpoint(tmp_path / task_id / "steps/input")
+    with TestClient(app) as client:
+        for ph in [7.0, 7.4]:
+            response = client.post(
+                f"/api/ligand-chemistry/{task_id}",
+                json={"backend": "cgenff_prepare", "ligand_name": "AMP", "ligand_pH": ph},
+            )
+            assert response.status_code == 200, response.text
+            data = response.json()
+            mol = Chem.MolFromMol2Block(data["mol2"], removeHs=False)
+            assert Chem.GetFormalCharge(mol) == 1
+            assert Chem.MolToSmiles(Chem.RemoveHs(mol)) == AMP_S
+            assert mol.GetNumAtoms() == 24
+            np.testing.assert_allclose(
+                mol.GetConformer().GetPositions()[:10], saved * 10, atol=1e-4
+            )
+        assert not task_manager.get_state(task_id).get("cgenff_uploads")
+        assert (
+            client.post(
+                f"/api/ligand-chemistry/{task_id}",
+                json={"backend": "cgenff_prepare", "ligand_name": "AMP", "ligand_pH": 14},
+            ).status_code
+            == 400
+        )
+
+
+def test_state_review_checks_sites_and_binds_files_and_ph(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from rdkit import Chem
+
+    from gmxbuilder.modules.forcefield import cgenff_identity as identity
+    from tests.test_ligand_identity import ethanol, ethanol_mol2
+
+    mol2, stream = _write_package(tmp_path)
+    mol2.write_bytes(ethanol_mol2())
+    molecule = Chem.MolFromMol2Block(mol2.read_text(), removeHs=False)
+    template = SimpleNamespace(
+        name="LIG",
+        mol2_title="test",
+        mol2_residue="ETH",
+        stream_residue="X",
+        molecule=molecule,
+        net_charge=0,
+    )
+    structure = ethanol().structure
+
+    def review(ph):
+        return identity.review_package(
+            template, structure, [[0, 1, 2]], mol2, stream, "charmm36m", ph
+        )
+
+    monkeypatch.setattr(identity, "_at_ph", lambda m, p: Chem.RemoveHs(m))
+    assert review(7)["status"] == "match"
+    # A test double adds a proton to the named oxygen.
+    monkeypatch.setattr(identity, "_at_ph", lambda m, p: Chem.MolFromSmiles("[OH2+]CC"))
+    state = review(7.4)
+    assert state["status"] == "mismatch"
+    assert state["differences"][0] == {"atom": "O1", "uploaded_h": 1, "predicted_h": 2}
+    assert state["confirmation"] != review(7)["confirmation"]
+    stream.write_text(STREAM + "\n")
+    assert review(7.4)["confirmation"] != state["confirmation"]
+    structure.coordinates[0, 0] += 1
+    with pytest.raises(ModuleConfigError, match="connectivity"):
+        review(7.4)
+
+
+@requires_forcefield("charmm36m")
+def test_selector_requires_the_current_state_confirmation(tmp_path, monkeypatch):
+    from gmxbuilder.modules.forcefield import cgenff_identity
+
+    mol2, stream = _write_package(tmp_path)
+    monkeypatch.setattr(
+        cgenff_identity,
+        "review_package",
+        lambda *args: {"status": "mismatch", "confirmation": "expected"},
+    )
+    config = dict(
+        name="charmm36m",
+        lipid_names=[],
+        lipid_ff="none",
+        ligand_ff="cgenff",
+        water_model="tip3p",
+        ligand_pH=7.4,
+        cgenff_parameters={"LIG": {"mol2_path": str(mol2), "str_path": str(stream)}},
+    )
+    for wrong in [{}, {"LIG": "stale"}, {"ALT": "expected"}]:
+        with pytest.raises(ModuleConfigError, match="Confirm the uploaded state"):
+            ForceFieldSelector().run(_ligand_system(), dict(config, cgenff_confirmations=wrong))
+    result = ForceFieldSelector().run(
+        _ligand_system(), dict(config, cgenff_confirmations={"LIG": "expected"})
+    )
+    review = result.system.metadata["ligand_parameters"]["LIG"]["state_review"]
+    assert review == {"status": "mismatch", "confirmed": True}

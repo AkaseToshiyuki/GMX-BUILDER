@@ -8,22 +8,35 @@ package; coordinate-building modules are never re-run.
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import shutil
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from gmxbuilder.core.checkpoint_status import PENDING, read_status
 from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.step_metrics import compute_step_metrics as _compute_step_metrics
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.modules.export.layout import STRUCTURE_DIR, TOPOLOGY_DIR
+from gmxbuilder.modules.export.naming import (
+    GENERATION_ROOT,
+    capture_export_revision,
+    publish_export_directory,
+    published_export_directory,
+    read_authoritative_archive,
+    record_validated_archive,
+    revoke_export,
+    staged_export_directory,
+)
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
 from gmxbuilder.pipeline.progress import module_progress_scope
 from gmxbuilder.pipeline.provenance import adopt_task_context, record_step
@@ -35,15 +48,28 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, str], None]
 
 
-def _serialized_task_operation(method):
-    """Keep every checkpoint-changing operation for one task strictly serial."""
+@contextmanager
+def _checkpoint_change_lock(task_dir: Path):
+    """Coordinate checkpoint writers and the start of a build across runner processes."""
+    task_dir.mkdir(parents=True, exist_ok=True)
+    with (task_dir / ".checkpoint-change.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
-    @wraps(method)
-    def wrapped(self, *args, **kwargs):
-        with self._operation_lock:
-            return method(self, *args, **kwargs)
 
-    return wrapped
+def _serialized_task_operation(*, writes_checkpoint: bool):
+    def decorate(method):
+        @wraps(method)
+        def wrapped(self, *args, **kwargs):
+            change_lock = (
+                _checkpoint_change_lock(self.task_dir) if writes_checkpoint else nullcontext()
+            )
+            with self._operation_lock, change_lock:
+                return method(self, *args, **kwargs)
+
+        return wrapped
+
+    return decorate
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +314,8 @@ class StepRunner:
         self._operation_lock = threading.RLock()
 
     def step_dir(self, step_name: str) -> Path:
+        if step_name == "export" and (self.task_dir / GENERATION_ROOT).is_dir():
+            return published_export_directory(self.task_dir) or self.steps_dir / step_name
         return self.steps_dir / step_name
 
     def prev_step_dir(self, step_name: str) -> Path | None:
@@ -312,6 +340,8 @@ class StepRunner:
             d.exists()
             and (d / "system.npz").exists()
             and (d / "system.json").exists()
+            and not (d / PENDING).exists()
+            and (not (d / "status.json").exists() or read_status(d) is not None)
             and self.input_validation_current()
         )
 
@@ -321,7 +351,6 @@ class StepRunner:
             return True
         if not (self.step_dir("input") / "system.npz").is_file():
             return False
-        from gmxbuilder.core.checkpoint_status import read_status
         from gmxbuilder.modules.input.validation import INPUT_VALIDATION_VERSION
 
         try:
@@ -344,6 +373,10 @@ class StepRunner:
 
     def invalidate_downstream(self, step_name: str, *, include_current: bool = False) -> list[str]:
         """Remove checkpoints that were derived from an older upstream state."""
+        with _checkpoint_change_lock(self.task_dir):
+            return self._invalidate_downstream(step_name, include_current=include_current)
+
+    def _invalidate_downstream(self, step_name: str, *, include_current: bool = False) -> list[str]:
         steps = get_pipeline_steps(self.pipeline_type)
         try:
             start = steps.index(step_name) + (0 if include_current else 1)
@@ -353,7 +386,13 @@ class StepRunner:
         root = self.steps_dir.resolve()
         invalidated: list[str] = []
         for later_step in steps[start:]:
-            checkpoint = self.step_dir(later_step)
+            checkpoint = self.steps_dir / later_step
+            if later_step == "export" and (
+                checkpoint.exists()
+                or (self.task_dir / GENERATION_ROOT).is_dir()
+                or any((self.task_dir / "output").glob("*.zip"))
+            ):
+                revoke_export(self.task_dir)
             if not checkpoint.exists():
                 continue
             resolved = checkpoint.resolve()
@@ -369,7 +408,7 @@ class StepRunner:
     # Main entry point
     # ------------------------------------------------------------------
 
-    @_serialized_task_operation
+    @_serialized_task_operation(writes_checkpoint=True)
     def run_step(
         self,
         step_name: str,
@@ -427,9 +466,13 @@ class StepRunner:
                 "input_check_required": True,
             }
 
+        invalidated_cg = []
+
         def failure(message: str, log=None, validation=None) -> dict:
             # A failed recheck must revoke both this pass and dependent passes.
-            invalidated = self.invalidate_downstream(step_name, include_current=True)
+            invalidated = (
+                self._invalidate_downstream(step_name, include_current=True) + invalidated_cg
+            )
             return {
                 "status": "error",
                 "step": step_name,
@@ -501,7 +544,7 @@ class StepRunner:
             # Export paths are server-owned.  A caller may configure package
             # contents, but must never redirect service writes outside its
             # task directory.
-            config["output_dir"] = str(self.step_dir("export").resolve())
+            config["output_dir"] = str((self.steps_dir / "export").resolve())
             config.setdefault("system_name", system.metadata.get("system_name", "system"))
         # Forward seed from system metadata into config
         if "seed" not in config:
@@ -525,6 +568,13 @@ class StepRunner:
             span = MODULE_PHASE_END - MODULE_PHASE_START
             report(MODULE_PHASE_START + span * fraction, phase)
 
+        if is_martini_pipeline(self.pipeline_type) and step_name not in {"topology", "export"}:
+            # CG tools write task-relative files consumed by later stages.
+            # Revoke dependent passes before changing any such input in place.
+            out = self.step_dir(step_name)
+            out.mkdir(parents=True, exist_ok=True)
+            invalidated_cg = self._invalidate_downstream(step_name)
+            (out / PENDING).touch(mode=0o600)
         try:
             with module_progress_scope(module_report):
                 result: ModuleResult = module.execute(system, config)
@@ -547,7 +597,7 @@ class StepRunner:
         # Remove their checkpoints before saving this one so a refreshed UI
         # cannot silently reuse results derived from stale coordinates/config.
         try:
-            invalidated_steps = self.invalidate_downstream(step_name)
+            invalidated_steps = invalidated_cg + self._invalidate_downstream(step_name)
         except OSError as exc:
             logger.error("Failed to invalidate downstream checkpoints: %s", exc)
             return {
@@ -566,9 +616,7 @@ class StepRunner:
         adopt_task_context(system, self.task_dir)
         record_step(system, step_name, config, metrics, time.time() - t0)
 
-        out_dir = self.step_dir(step_name)
-        system.save_checkpoint(out_dir)
-
+        out_dir = self.steps_dir / step_name
         # Ion Check is the first point at which the final atom ordering is
         # known. Materialize the canonical index here so Simulation Parameters
         # can refer to groups that already exist on disk. Export regenerates
@@ -579,15 +627,16 @@ class StepRunner:
             try:
                 from gmxbuilder.modules.export.exporter import ExportModule
 
-                ExportModule._write_index(system, index_path)
+                system.save_checkpoint(out_dir, write_index=ExportModule._write_index)
             except Exception as exc:
                 logger.exception("Failed to write Ion Check index file")
-                shutil.rmtree(out_dir, ignore_errors=True)
                 return {
                     "status": "error",
                     "step": step_name,
                     "error": f"Could not write the validated index groups: {exc}",
                 }
+        else:
+            system.save_checkpoint(out_dir)
 
         report(0.88, "Rendering the viewer structure")
 
@@ -616,7 +665,7 @@ class StepRunner:
             "elapsed_s": round(time.time() - t0, 1),
         }
 
-    @_serialized_task_operation
+    @_serialized_task_operation(writes_checkpoint=False)
     def finalize_from_checkpoint(
         self,
         source_step: str,
@@ -625,6 +674,7 @@ class StepRunner:
         export_config: dict[str, Any] | None = None,
         simparams: dict[str, Any] | None = None,
         structure_config: dict[str, Any] | None = None,
+        validate_source: Callable[[Path], None] | None = None,
     ) -> dict:
         """Create a package from an already-confirmed coordinate checkpoint.
 
@@ -635,31 +685,38 @@ class StepRunner:
         import numpy as np
 
         t0 = time.time()
-        if not self.input_validation_current():
-            return {
-                "status": "error",
-                "step": "export",
-                "error": "Run Check Upload again before building: the input has not passed "
-                "the current structure validation policy.",
-                "input_check_required": True,
-            }
-        if source_step not in {"membrane", "ions", "cg_system"}:
-            return {
-                "status": "error",
-                "step": "export",
-                "error": f"Unsupported final coordinate checkpoint: {source_step}",
-            }
-        if not self.has_checkpoint(source_step):
-            return {
-                "status": "error",
-                "step": "export",
-                "error": (
-                    f"Required '{source_step}' Check checkpoint is missing. "
-                    "Return to that step, click Check, and confirm the system first."
-                ),
-            }
+        # A Check revokes its old export before saving the replacement source.
+        # Capture outside that window, then compare under the publication lock.
+        with _checkpoint_change_lock(self.task_dir):
+            if not self.input_validation_current():
+                return {
+                    "status": "error",
+                    "step": "export",
+                    "error": "Run Check Upload again before building: the input has not passed "
+                    "the current structure validation policy.",
+                    "input_check_required": True,
+                }
+            if source_step not in {"membrane", "ions", "cg_system"}:
+                return {
+                    "status": "error",
+                    "step": "export",
+                    "error": f"Unsupported final coordinate checkpoint: {source_step}",
+                }
+            if not self.has_checkpoint(source_step):
+                return {
+                    "status": "error",
+                    "step": "export",
+                    "error": (
+                        f"Required '{source_step}' Check checkpoint is missing. "
+                        "Return to that step, click Check, and confirm the system first."
+                    ),
+                }
 
-        source = System.load_checkpoint(self.step_dir(source_step))
+            if validate_source is not None:
+                validate_source(self.step_dir(source_step))
+            revision = capture_export_revision(self.task_dir)
+            source = System.load_checkpoint(self.step_dir(source_step))
+
         if self.pipeline_type in {"membrane-bilayer", "pure-membrane"}:
             from gmxbuilder.core.enums import ComponentKind
             from gmxbuilder.core.exceptions import ModuleConfigError
@@ -746,7 +803,6 @@ class StepRunner:
             )
 
         topology_dir = self.step_dir("topology")
-        shutil.rmtree(topology_dir, ignore_errors=True)
         adopt_task_context(system, self.task_dir)
         record_step(
             system,
@@ -755,96 +811,118 @@ class StepRunner:
             _compute_step_metrics(system, "topology"),
             time.time() - t0,
         )
-        system.save_checkpoint(topology_dir)
-
-        export_dir = self.step_dir("export").resolve()
-        shutil.rmtree(export_dir, ignore_errors=True)
-        export_cfg = dict(export_config or {})
-        export_cfg["output_dir"] = str(export_dir)
-        export_cfg.setdefault("system_name", system.metadata.get("system_name", "system"))
-        export_module = _get_module("export", self.pipeline_type)
-        export_module.validate_config(export_cfg)
-        export_result = export_module.execute(system, export_cfg)
-        if not export_result.success:
-            return {
-                "status": "error",
-                "step": "export",
-                "error": "Package export failed",
-                "log": topology_result.log + export_result.log,
-            }
-
-        from gmxbuilder.io.gro import GROReader
-
-        exported = GROReader().read(export_dir / STRUCTURE_DIR / "input.gro")
-        if exported.num_atoms != source.num_atoms:
-            raise RuntimeError(
-                "Export integrity check failed: GRO atom count differs from the "
-                "confirmed checkpoint"
-            )
-        if not np.allclose(exported.coordinates, source_coordinates, rtol=0.0, atol=5.1e-4):
-            raise RuntimeError(
-                "Export integrity check failed: GRO coordinates differ from the "
-                "confirmed checkpoint beyond GRO rounding precision"
-            )
-        if not np.allclose(exported.box_vectors, source_box, rtol=0.0, atol=5.1e-6):
-            raise RuntimeError(
-                "Export integrity check failed: GRO box differs from the confirmed "
-                "checkpoint beyond GRO rounding precision"
-            )
-
-        zip_files = list(export_dir.glob("*.zip"))
-        zip_path = max(zip_files, key=lambda path: path.stat().st_mtime_ns) if zip_files else None
-        if zip_path is None:
-            raise RuntimeError("Export completed without producing a ZIP archive")
-
-        import zipfile
-
-        with zipfile.ZipFile(zip_path) as archive:
-            members = set(archive.namelist())
-            common_required = {
-                f"{STRUCTURE_DIR}/input.gro",
-                f"{STRUCTURE_DIR}/index.ndx",
-                f"{TOPOLOGY_DIR}/topol.top",
-                "README.txt",
-                # The record of how this system was built travels with it, or
-                # the package cannot be replayed or reviewed.
-                "manifest.json",
-            }
-            missing_common = sorted(common_required - members)
-            if missing_common:
+        with _checkpoint_change_lock(self.task_dir):
+            if capture_export_revision(self.task_dir) != revision:
                 raise RuntimeError(
-                    "Export package contract failed; missing required files: "
-                    + ", ".join(missing_common)
+                    "The checked system changed during finalization; confirm and build again"
+                )
+            shutil.rmtree(topology_dir, ignore_errors=True)
+            system.save_checkpoint(topology_dir)
+
+        with staged_export_directory(self.task_dir) as export_dir:
+            export_cfg = dict(export_config or {})
+            export_cfg["output_dir"] = str(export_dir)
+            export_cfg.setdefault("system_name", system.metadata.get("system_name", "system"))
+            export_module = _get_module("export", self.pipeline_type)
+            export_module.validate_config(export_cfg)
+            export_result = export_module.execute(system, export_cfg)
+            if not export_result.success:
+                return {
+                    "status": "error",
+                    "step": "export",
+                    "error": "Package export failed",
+                    "log": topology_result.log + export_result.log,
+                }
+
+            from gmxbuilder.io.gro import GROReader
+
+            exported = GROReader().read(export_dir / STRUCTURE_DIR / "input.gro")
+            if exported.num_atoms != source.num_atoms:
+                raise RuntimeError(
+                    "Export integrity check failed: GRO atom count differs from the "
+                    "confirmed checkpoint"
+                )
+            if not np.allclose(exported.coordinates, source_coordinates, rtol=0.0, atol=5.1e-4):
+                raise RuntimeError(
+                    "Export integrity check failed: GRO coordinates differ from the "
+                    "confirmed checkpoint beyond GRO rounding precision"
+                )
+            if not np.allclose(exported.box_vectors, source_box, rtol=0.0, atol=5.1e-6):
+                raise RuntimeError(
+                    "Export integrity check failed: GRO box differs from the confirmed "
+                    "checkpoint beyond GRO rounding precision"
                 )
 
-            mdp_files = sorted(
-                name for name in members if name.startswith("mdp/") and name.endswith(".mdp")
-            )
-            write_mdp = export_cfg.get("write_mdp", True) is not False
-            has_run_script = "run_md.sh" in members
-            if write_mdp:
-                missing_simulation = []
-                if not has_run_script:
-                    missing_simulation.append("run_md.sh")
-                if "mdp/mini.mdp" not in members:
-                    missing_simulation.append("mdp/mini.mdp")
-                if not any(name.startswith("mdp/production") for name in mdp_files):
-                    missing_simulation.append("mdp/production*.mdp")
-                if missing_simulation:
+            zip_path = read_authoritative_archive(export_dir)
+            if zip_path is None:
+                raise RuntimeError("Export completed without producing a ZIP archive")
+
+            import zipfile
+
+            with zipfile.ZipFile(zip_path) as archive:
+                members = set(archive.namelist())
+                common_required = {
+                    f"{STRUCTURE_DIR}/input.gro",
+                    f"{STRUCTURE_DIR}/index.ndx",
+                    f"{TOPOLOGY_DIR}/topol.top",
+                    "README.txt",
+                    # The record of how this system was built travels with it, or
+                    # the package cannot be replayed or reviewed.
+                    "manifest.json",
+                }
+                missing_common = sorted(common_required - members)
+                if missing_common:
                     raise RuntimeError(
-                        "Simulation-ready package contract failed; missing: "
-                        + ", ".join(missing_simulation)
+                        "Export package contract failed; missing required files: "
+                        + ", ".join(missing_common)
                     )
-                run_info = archive.getinfo("run_md.sh")
-                if not ((run_info.external_attr >> 16) & 0o111):
-                    raise RuntimeError(
-                        "Simulation-ready package contract failed; run_md.sh is not executable"
-                    )
-            elif has_run_script or mdp_files:
-                raise RuntimeError(
-                    "Dry package contract failed; disabled MDP generation must "
-                    "not leave an unusable launcher or MDP files"
+
+                # Link the coordinate validation above to the actual bytes being distributed.
+                with (
+                    (export_dir / STRUCTURE_DIR / "input.gro").open("rb") as checked,
+                    archive.open(f"{STRUCTURE_DIR}/input.gro") as packaged,
+                ):
+                    while chunk := checked.read(1024 * 1024):
+                        if packaged.read(len(chunk)) != chunk:
+                            raise RuntimeError("Packaged coordinates differ from the verified GRO")
+                    if packaged.read(1):
+                        raise RuntimeError("Packaged coordinates differ from the verified GRO")
+
+                mdp_files = sorted(
+                    name for name in members if name.startswith("mdp/") and name.endswith(".mdp")
                 )
+                write_mdp = export_cfg.get("write_mdp", True) is not False
+                has_run_script = "run_md.sh" in members
+                if write_mdp:
+                    missing_simulation = []
+                    if not has_run_script:
+                        missing_simulation.append("run_md.sh")
+                    if "mdp/mini.mdp" not in members:
+                        missing_simulation.append("mdp/mini.mdp")
+                    if not any(name.startswith("mdp/production") for name in mdp_files):
+                        missing_simulation.append("mdp/production*.mdp")
+                    if missing_simulation:
+                        raise RuntimeError(
+                            "Simulation-ready package contract failed; missing: "
+                            + ", ".join(missing_simulation)
+                        )
+                    run_info = archive.getinfo("run_md.sh")
+                    if not ((run_info.external_attr >> 16) & 0o111):
+                        raise RuntimeError(
+                            "Simulation-ready package contract failed; run_md.sh is not executable"
+                        )
+                elif has_run_script or mdp_files:
+                    raise RuntimeError(
+                        "Dry package contract failed; disabled MDP generation must "
+                        "not leave an unusable launcher or MDP files"
+                    )
+
+            # Both the archive and its marker become visible only after every check.
+            record_validated_archive(zip_path, task_id=self.task_dir.name)
+            published = publish_export_directory(
+                export_dir, self.task_dir, expected_revision=revision
+            )
+            zip_path = published / zip_path.name
 
         package_contents = {
             "simulation_ready": write_mdp,

@@ -192,6 +192,36 @@ def test_ions_reject_complete_or_unrecognised_preexisting_topology():
         IonBuilder().run(unrecognised, _config(neutralize=False))
 
 
+@pytest.mark.parametrize(
+    ("resname", "neutralize", "expected_added", "final_charge"),
+    [("MG", True, {"CL": 2}, 0), ("CL", True, {"NA": 1}, 0), ("MG", False, {}, 2)],
+)
+def test_neutralization_includes_retained_ions(resname, neutralize, expected_added, final_charge):
+    water = _water_system()
+    ion = Structure(
+        coordinates=np.array([[0.2, 0.2, 0.2]]),
+        box_vectors=water.structure.box_vectors.copy(),
+        resnames=[resname],
+        atom_names=[resname],
+        resids=[1],
+    )
+    system = System(ion, components=[Component("IONS", ComponentKind.IONS, np.array([0]))])
+    system = system.merge(water)
+    system.metadata.update(force_field="amber99sb-ildn", water_model="tip3p")
+    result = IonBuilder().run(system, _config(neutralize=neutralize)).system
+    metrics = result.metadata["ions"]
+    assert metrics["retained_counts"] == {resname: 1}
+    assert metrics["neutralizing_counts"] == expected_added
+    assert metrics["final_charge_e"] == final_charge
+    expected_ions = {resname: 1, **expected_added}
+    actual = [
+        result.structure.resnames[i]
+        for c in result.component_by_kind(ComponentKind.IONS)
+        for i in c.atom_indices
+    ]
+    assert {name: actual.count(name) for name in set(actual)} == expected_ions
+
+
 @pytest.mark.parametrize("model_name", ["tip3p", "tip4p"])
 @requires_forcefield("charmm36m")
 def test_ions_replace_complete_water_and_remap_components(model_name):
@@ -475,3 +505,26 @@ def test_ion_check_uses_backend_checkpoint_and_viewer():
     assert "_checkedSteps.add('ions')" in source
     assert "_loadStepViewerPdb('ions')" in source
     assert "Math.round(getIonConc" not in source
+
+
+@pytest.mark.parametrize("exclusion", [0.0, 0.5])
+def test_eligible_sites_match_direct_periodic_distances_at_cutoff(exclusion):
+    system = _water_system(n_water=1, protein_resname="LYS")
+    system.coordinates[0] = [0, 0, 0]
+    xyz = np.vstack(
+        (
+            [
+                [0, 0, 0],
+                [0.5, 0, 0],
+                [np.nextafter(0.5, 0.0), 0, 0],
+                [np.nextafter(0.5, 1.0), 0, 0],
+                [5.75, 0, 0],
+            ],
+            np.random.default_rng(42).uniform(-6, 12, size=(300, 3)),
+        )
+    )
+    sites = [_WaterSite(i, (i,), point) for i, point in enumerate(xyz)]
+    distances = np.linalg.norm(xyz - 6 * np.rint(xyz / 6), axis=1)
+    expected = np.flatnonzero((xyz[:, 2] >= -1) & (xyz[:, 2] <= 5) & (distances >= exclusion))
+    result = IonBuilder._eligible_sites(system, sites, [(-1, 5)], exclusion)
+    assert [site.oxygen_index for site in result] == expected.tolist()

@@ -19,12 +19,9 @@ Martini 3 bilayer/protein–membrane systems and Martini 3 solvated proteins.
   behavior, generated files and scientific limitations.
 
 This release supports the combinations listed in the [support matrix](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/release-support.md).
-The other 299 registered lipid/source combinations are not distributed as accepted
-libraries. Initialization conformers do not establish membrane equilibrium,
-physical validity of a new mixture or production convergence. Protein, nucleic
-acid, ligand, custom-lipid and research-model limitations remain explicit in the
-[scientific guide](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/SCIENTIFIC_COMPATIBILITY.md). GROMACS preprocessing and software
-regression results do not replace system-specific physical validation.
+The other 299 registered lipid/source combinations are outside this release.
+For supported protein, nucleic acid, ligand and custom lipid models, see the
+[scientific guide](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/SCIENTIFIC_COMPATIBILITY.md).
 
 Use the [download and installation guide](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/RELEASE.md). Upgrades preserve newer
 valid library caches; check actual installed availability after upgrading.

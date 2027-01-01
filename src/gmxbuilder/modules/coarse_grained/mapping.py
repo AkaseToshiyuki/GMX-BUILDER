@@ -12,8 +12,8 @@ from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.io.pdb import PDBParser
 from gmxbuilder.modules.coarse_grained.common import (
+    mapped_molecules,
     martinize_executable,
-    molecule_types_from_topology,
     run_checked,
     strict_bool,
     task_root,
@@ -144,12 +144,8 @@ class CGMappingModule(CGWorkflowAdmission, BaseModule):
         structure = PDBParser().parse(cg_path)
         if structure.num_atoms == 0 or not np.isfinite(structure.coordinates).all():
             raise ModuleConfigError("Martinize2 produced an empty or non-finite structure")
-        molecule_types: list[str] = []
-        for path in sorted(work.glob("*.itp")):
-            molecule_types.extend(molecule_types_from_topology(path.read_text()))
-        if not molecule_types:
-            raise ModuleConfigError("Martinize2 output contains no protein molecule type")
         texts = topology_texts_from_dir(work)
+        molecule_types = mapped_molecules(texts, structure)
         if elastic and not any(
             re.search(r";\s*Rubber band\s*(?:\r?\n)+\s*\d", text, re.IGNORECASE)
             for text in texts.values()

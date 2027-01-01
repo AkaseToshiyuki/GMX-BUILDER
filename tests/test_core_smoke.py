@@ -607,6 +607,34 @@ def test_mdp_writer_applies_per_stage_thermostat_and_barostat(tmp_path):
     assert "compressibility         = 3.0e-5  3.0e-5" in equil
 
 
+@pytest.mark.parametrize("has_membrane", [True, False])
+def test_production_preserves_stage_coupling_and_ensemble(tmp_path, has_membrane):
+    context = {"has_membrane": has_membrane, "n_tc_groups": 2}
+    config = MDPWriter.normalize_simulation_config(
+        {
+            "schema_version": 2,
+            "prod_iters": [
+                {"ensemble": "npt", "tau_t": 2.5, "compress": 8.7e-5},
+                {"ensemble": "nvt", "tau_t": 3.25},
+            ],
+        },
+        context,
+    )
+    MDPWriter().generate_all(tmp_path, context, prod_iters=config["prod_iters"])
+    npt = (tmp_path / "production_1.mdp").read_text()
+    nvt = (tmp_path / "production_2.mdp").read_text()
+    assert "tau-t                   = 2.5 2.5" in npt
+    compress = next(
+        line.partition("=")[2].split()
+        for line in npt.splitlines()
+        if line.startswith("compressibility")
+    )
+    assert list(map(float, compress)) == [8.7e-5] * (2 if has_membrane else 1)
+    assert "tau-t                   = 3.25 3.25" in nvt
+    assert "pcoupl                  = no" in nvt
+    assert "compressibility" not in nvt
+
+
 def test_mdp_writer_honours_output_com_motion_and_advanced_overrides(tmp_path):
     schedule = [
         {
@@ -797,9 +825,8 @@ def test_run_script_discovers_the_exact_generated_stage_set(tmp_path):
     ExportModule._write_run_script(script, "custom", 42, mdps)
     content = script.read_text()
 
-    assert "EQ_MDPS=(mdp/equili_*.mdp)" in content
-    assert "PROD_MDPS=(mdp/production*.mdp)" in content
-    assert 'grompp -f "$MDP"' in content
+    assert "stages=(mini equili_1 production)" in content
+    assert 'grompp -f "$mdp"' in content
     assert '-r "$GRO"' in content
     assert "mdp/equili_6.mdp" not in content
     assert "GMX_PREC" not in content
@@ -808,11 +835,14 @@ def test_run_script_discovers_the_exact_generated_stage_set(tmp_path):
 
 def test_run_script_separates_external_mpi_from_thread_mpi(tmp_path):
     script = tmp_path / "run_md.sh"
+    mdp = tmp_path / "mdp" / "mini.mdp"
+    mdp.parent.mkdir()
+    mdp.write_text("integrator = steep\nnsteps = 100\n")
     ExportModule._write_run_script(
         script,
         "parallel",
         42,
-        [tmp_path / "mini.mdp"],
+        [mdp],
         {
             "mode": "external-mpi",
             "cpu_threads": 24,
@@ -926,3 +956,31 @@ def test_large_step_viewer_keeps_fixed_pdb_columns(tmp_path):
     assert len(atom_lines) == n_atoms
     assert all(line[17:20] == "SOL" for line in atom_lines[-3:])
     assert atom_lines[-1][6:11].strip() == "2"
+
+
+def test_structure_take_preserves_order_repeats_and_owns_selected_fields():
+    from gmxbuilder.core.structure import PER_ATOM_FIELDS
+
+    parent = Structure(
+        coordinates=np.arange(12.0).reshape(4, 3),
+        box_vectors=np.eye(3),
+        source_info={"chains": ["A"]},
+        **{
+            name: list(range(4))
+            if name in {"resids", "occupancies", "tempfactors"}
+            else [f"{name}{i}" for i in range(4)]
+            for name in PER_ATOM_FIELDS
+        },
+    )
+    child = parent.take([-1, 1, 1])
+    assert child.coordinates.tolist() == [[9, 10, 11], [3, 4, 5], [3, 4, 5]]
+    assert not np.shares_memory(parent.coordinates, child.coordinates)
+    assert not np.shares_memory(parent.box_vectors, child.box_vectors)
+    for name in PER_ATOM_FIELDS:
+        original = getattr(parent, name)
+        selected = getattr(child, name)
+        assert selected == [original[3], original[1], original[1]]
+        assert selected is not original
+    child.source_info["chains"].append("B")
+    assert parent.source_info == {"chains": ["A"]}
+    assert parent.take([]).coordinates.shape == (0, 3)

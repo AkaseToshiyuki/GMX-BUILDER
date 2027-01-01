@@ -17,6 +17,7 @@ from gmxbuilder.runtime.hardware import (
     configured_cpu_ids,
     configured_gpu_devices,
     configured_task_threads,
+    gpu_visibility_variable,
 )
 
 DEFAULT_FORCE_FIELDS = ("amber14sb", "charmm36m", "charmm36")
@@ -114,7 +115,7 @@ def _run_job(
         }
     )
     if gpu is not None:
-        environment["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        environment[gpu_visibility_variable()] = str(gpu)
 
     command = [
         executable,

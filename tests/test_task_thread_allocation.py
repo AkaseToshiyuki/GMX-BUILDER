@@ -128,18 +128,89 @@ def test_lipid_equilibration_is_bounded_by_the_task_budget(monkeypatch):
 # The server decides it once, at the start
 
 
-def test_the_budget_is_decided_when_a_build_acquires_its_slot():
-    import inspect
+@pytest.mark.parametrize("queued", [False, True], ids=["immediate", "queued"])
+@pytest.mark.parametrize("managed,expected", [(False, 24), (True, 4)])
+def test_the_budget_is_decided_when_a_build_acquires_its_slot(
+    tmp_path, monkeypatch, queued, managed, expected
+):
+    import asyncio
+    import json
+    from collections import deque
 
     from gmxbuilder.web import server
+    from gmxbuilder.web.task_manager import TaskManager
+    from gmxbuilder.web.task_types import get_task_type_detail
+    from tests.test_queue_pressure import _confirm_membrane, _empty_system, _json_request
 
-    for source in (
-        inspect.getsource(server._consume_queue),
-        inspect.getsource(server.api_build),
+    manager = TaskManager(tmp_path / "tasks")
+    monkeypatch.setattr(server, "task_manager", manager)
+    task_id = manager.create_task()["task_id"]
+    manager.update_state(
+        task_id,
+        {"task_type_id": "pure-membrane", "task_type": get_task_type_detail("pure-membrane")},
+    )
+    _empty_system().save_checkpoint(manager.get_task_dir(task_id) / "steps" / "membrane")
+    _confirm_membrane(manager, task_id)
+    payload = {
+        "task_id": task_id,
+        "task_type": "pure-membrane",
+        "system_name": "test",
+        "modules": {
+            "solvation": {"enabled": False},
+            "simparams": {},
+            "export": {"write_mdp": False},
+        },
+    }
+    monkeypatch.setenv("GMXBUILDER_RESOURCE_WORKER", "1" if managed else "0")
+    monkeypatch.setenv("GMXBUILDER_WORKER_TASK_ID", task_id)
+    if managed:
+        # The real worker binds each build status update to its queue operation.
+        monkeypatch.setenv("GMXBUILDER_OPERATION_ID", "b" * 32)
+    monkeypatch.setenv("GMXBUILDER_CPU_CORES", "48")
+    monkeypatch.setenv("GMXBUILDER_TASK_THREADS", "4")
+    monkeypatch.setenv("GMXBUILDER_TASK_SLOTS", "12")
+    monkeypatch.setattr(server, "_building_tasks", {"other"})
+    for name in (
+        "_build_started_at",
+        "_build_threads",
+        "_tasks",
+        "_build_logs",
+        "_queue_enqueued_at",
     ):
-        if "_building_tasks.add(task_id)" in source:
-            block = source[source.index("_building_tasks.add(task_id)") :][:400]
-            assert "task_thread_allocation(len(_building_tasks))" in block
+        monkeypatch.setattr(server, name, {})
+    monkeypatch.setattr(server, "_build_duration_history", deque())
+    monkeypatch.setattr(server, "_build_queue", [])
+    semaphore = threading.Semaphore(0 if queued else 1)
+    monkeypatch.setattr(server, "_build_semaphore", semaphore)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(server, "_event_loop", loop)
+        event = asyncio.Event()
+        monkeypatch.setattr(server, "_queue_event", event)
+        budget = loop.create_future()
+
+        def observe(_data, _task_id):
+            loop.call_soon_threadsafe(budget.set_result, current_task_threads())
+            return {"num_atoms": 0}
+
+        monkeypatch.setattr(server, "_run_build_body", observe)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            monkeypatch.setattr(server, "_get_executor", lambda: executor)
+            response = await server.api_build(_json_request(payload))
+            assert json.loads(response.body)["status"] == ("queued" if queued else "started")
+            if queued:
+                semaphore.release()
+                event.set()
+                consumer = asyncio.create_task(server._consume_queue())
+            try:
+                assert await asyncio.wait_for(budget, timeout=5) == expected
+            finally:
+                if queued:
+                    consumer.cancel()
+                    await asyncio.gather(consumer, return_exceptions=True)
+
+    asyncio.run(exercise())
 
 
 def test_the_build_runs_inside_its_own_budget():

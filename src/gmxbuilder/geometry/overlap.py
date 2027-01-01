@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from gmxbuilder.geometry.periodic import wrap_periodic_coordinates
 
@@ -91,6 +90,8 @@ def find_overlapping_atoms(
         fixed_for_tree = wrap_periodic_coordinates(fixed, box)
         mobile_for_tree = wrap_periodic_coordinates(mobile, box)
         tree_options["boxsize"] = box
+
+    from scipy.spatial import cKDTree
 
     # Build KD-trees for both atom sets.
     tree_fixed = cKDTree(fixed_for_tree, **tree_options)

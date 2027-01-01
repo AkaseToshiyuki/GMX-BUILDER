@@ -32,6 +32,15 @@ def exclude_membrane_water(gro, top, metadata, *, salt_molarity, seed):
     slab = membrane_slab(system)
     if slab is None:
         raise ModuleConfigError("Martini bilayer water exclusion requires membrane beads")
+    layers = metadata.get("cg_solvation_config", {})
+    if "padding_lower_nm" in layers:
+        actual = [slab[0], slab[2] - slab[1]]
+        target = [layers["padding_lower_nm"], layers["padding_upper_nm"]]
+        if not np.allclose(actual, target, atol=0.0011, rtol=0):
+            raise ModuleConfigError(
+                f"Martini water layers differ from the dry reference "
+                f"({actual[0]:.3f}, {actual[1]:.3f} nm)."
+            )
     structure = system.structure
     names = np.asarray([str(n).upper() for n in structure.resnames])
     fluid = np.isin(names, ["W", "NA", "CL"])

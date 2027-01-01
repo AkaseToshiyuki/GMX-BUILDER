@@ -5,9 +5,47 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 MAX_STATUS_BYTES = 256 * 1024
+PENDING = ".checkpoint-pending"
+RECHECK = "Checkpoint publication is incomplete or changed. Run this step's Check again."
+
+
+def require_complete(directory):
+    if (Path(directory) / PENDING).exists():
+        raise ValueError(RECHECK)
+
+
+@contextmanager
+def staged_checkpoint(directory):
+    """Publish a complete set without relying on symlinks or rename-exchange support.
+
+    The task writer lock serializes changes. Consumers reject the entire
+    directory while the journal exists, including after an interrupted rename.
+    The last unlink commits the generation at the established file paths.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".staging-") as temporary:
+        stage = Path(temporary) / directory.absolute().name
+        stage.mkdir(mode=0o700)
+        yield stage
+        status = read_status(stage)
+        if status is None:
+            raise ValueError(RECHECK)
+        pending = directory / PENDING
+        pending.touch(mode=0o600)
+        for name in ("system.npz", "system.json", "index.ndx"):
+            path = stage / name
+            if path.is_file():
+                os.replace(path, directory / name)
+        # Renames can change inode ctime. Stamp the installed files while
+        # readers still see the pending marker.
+        status["stamp"] = checkpoint_stamp(directory)
+        atomic_json(directory / "status.json", status)
+        pending.unlink()
 
 
 def file_stamp(path):
@@ -40,7 +78,7 @@ def read_json(path):
     return json.loads(data)
 
 
-def write_status(system, directory):
+def write_status(system, directory, *, stamp=None):
     from gmxbuilder.core.step_metrics import compute_step_metrics
 
     directory = Path(directory)
@@ -49,13 +87,21 @@ def write_status(system, directory):
         validation = {}
     payload = {
         "schema": 1,
-        "stamp": checkpoint_stamp(directory),
+        "stamp": stamp if stamp is not None else checkpoint_stamp(directory),
         "input_validation": {
             "policy_version": validation.get("policy_version"),
             "can_proceed": validation.get("can_proceed") is True,
             "has_errors": bool(validation.get("errors")),
         },
         "system_confirmed": bool(system.metadata.get("system_confirmed")),
+        "orientation_quality": compute_step_metrics(system, directory.name).get(
+            "orientation_quality"
+        )
+        if directory.name in {"orient", "cg_orientation"}
+        else None,
+        "solvation_metrics": compute_step_metrics(system, "solvation")
+        if directory.name == "solvation"
+        else None,
         "membrane_metrics": compute_step_metrics(system, directory.name)
         if directory.name in {"membrane", "cg_environment"}
         else None,
@@ -66,8 +112,10 @@ def write_status(system, directory):
 def read_status(directory):
     directory = Path(directory)
     try:
+        require_complete(directory)
         value = read_json(directory / "status.json")
         if value.get("schema") == 1 and value.get("stamp") == checkpoint_stamp(directory):
+            require_complete(directory)
             return value
     except (OSError, ValueError, AttributeError, TypeError):
         pass
@@ -80,5 +128,20 @@ def refresh_status(directory):
 
     directory = Path(directory)
     if all((directory / name).is_file() for name in ("system.json", "system.npz")):
-        if read_status(directory) is None:
-            write_status(System.load_checkpoint(directory), directory)
+        if (directory / PENDING).exists():
+            return
+        summary = read_status(directory)
+        # Upgrade older membrane limits once on resume, never on status polls.
+        membrane = ((summary or {}).get("membrane_metrics") or {}).get("membrane")
+        if summary is None or (
+            directory.name == "membrane"
+            and membrane is not None
+            and "z_padding_sides" not in membrane
+        ):
+            # Never bind an older System to file timestamps from a newer Check.
+            before = checkpoint_stamp(directory)
+            system = System.load_checkpoint(directory)
+            require_complete(directory)
+            if checkpoint_stamp(directory) != before:
+                raise ValueError(RECHECK)
+            write_status(system, directory, stamp=before)

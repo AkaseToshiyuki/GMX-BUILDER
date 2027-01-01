@@ -235,6 +235,7 @@ def test_pinned_entries_are_rendered_before_unpinned_ones():
     )
     assert rendered.index("first") < rendered.index("second")
     assert "announcement-pinned" in rendered
+    assert rendered.index("first") < rendered.index("<details>") < rendered.index("second")
 
 
 def test_pinning_preserves_file_order_within_each_group():

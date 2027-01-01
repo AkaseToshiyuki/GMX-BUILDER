@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import os
 import re
 import tempfile
@@ -168,9 +167,7 @@ class TaskResourceHelpers:
         )
         return str(destination)
 
-    def redact_server_paths(self, value: object) -> str:
-        """Remove host filesystem locations from browser-visible messages."""
-        redacted = str(value)
+    def _server_path_patterns(self) -> tuple[re.Pattern, ...]:
         roots = {
             self.manager.root.expanduser().resolve(strict=False),
             Path(tempfile.gettempdir()).expanduser().resolve(strict=False),
@@ -178,33 +175,65 @@ class TaskResourceHelpers:
         configured_cache = os.environ.get("GMXBUILDER_CACHE_DIR")
         if configured_cache:
             roots.add(Path(configured_cache).expanduser().resolve(strict=False))
-        for root in sorted((str(path) for path in roots), key=len, reverse=True):
-            redacted = re.sub(
-                re.escape(root) + r"(?:/[^\s,;:)\]}]+)*",
-                "<server-path>",
-                redacted,
-            )
-        return SERVER_PATH_PATTERN.sub("<server-path>", redacted)
+        return tuple(
+            re.compile(re.escape(root) + r"(?:/[^\s,;:)\]}]+)*")
+            for root in sorted(map(str, roots), key=len, reverse=True)
+        ) + (SERVER_PATH_PATTERN,)
+
+    def redact_server_paths(self, value: object) -> str:
+        """Remove host filesystem locations from browser-visible messages."""
+        text = str(value)
+        if "/" in text:
+            for pattern in self._server_path_patterns():
+                text = pattern.sub("<server-path>", text)
+        return text
 
     def sanitize_public_value(self, value: object) -> object:
-        """Recursively remove internal path fields and redact path-like strings."""
-        if isinstance(value, dict):
-            return {
-                str(key): self.sanitize_public_value(item)
-                for key, item in value.items()
-                if not str(key).lower().endswith("_path")
-            }
-        if isinstance(value, list):
-            return [self.sanitize_public_value(item) for item in value]
-        if isinstance(value, tuple):
-            return [self.sanitize_public_value(item) for item in value]
-        if isinstance(value, str):
-            return self.redact_server_paths(value)
-        return value
+        """Make a detached public tree, preparing path rules only once per response."""
+        patterns = self._server_path_patterns()
+
+        def sanitize(item):
+            if isinstance(item, dict):
+                return {
+                    str(key): sanitize(child)
+                    for key, child in item.items()
+                    if not str(key).lower().endswith("_path")
+                }
+            if isinstance(item, (list, tuple)):
+                return [sanitize(child) for child in item]
+            if isinstance(item, str) and "/" in item:
+                for pattern in patterns:
+                    item = pattern.sub("<server-path>", item)
+            return item
+
+        return sanitize(value)
+
+    def cgenff_input_paths(self, task_id, name, package):
+        """Resolve a validated upload's two files inside its ligand directory."""
+        if (
+            not isinstance(package, dict)
+            or not task_id
+            or not re.fullmatch(r"[A-Z0-9_]{1,8}", name)
+        ):
+            return None
+        root = self.manager.get_task_dir(task_id).resolve() / "cgenff" / name
+        paths = {}
+        for kind in ("mol2", "str"):
+            value = package.get(f"{kind}_file") or package.get(f"{kind}_path")
+            if not isinstance(value, str) or not value:
+                return None
+            try:
+                path = self.validate_task_resource(task_id, root / value)
+                if root not in path.parents or not path.is_file():
+                    return None
+            except (OSError, ValueError, RuntimeError):
+                return None
+            paths[f"{kind}_path"] = str(path)
+        return paths
 
     def public_task_state(self, state: dict) -> dict:
         """Return resumable task state without host filesystem paths."""
-        public = copy.deepcopy(state)
+        public = dict(state)
         chemistry = public.get("ligand_chemistry_uploads")
         if isinstance(chemistry, dict):
             public["ligand_chemistry_uploads"] = {
@@ -223,7 +252,10 @@ class TaskResourceHelpers:
                     "force_field": package.get("force_field"),
                     "cgenff_version": package.get("cgenff_version"),
                     "maximum_penalty": package.get("maximum_penalty"),
-                    "ready": True,
+                    "ready": self.cgenff_input_paths(
+                        state.get("task_id"), str(name).upper(), package
+                    )
+                    is not None,
                 }
                 for name, package in uploads.items()
                 if isinstance(package, dict)
@@ -248,26 +280,52 @@ class TaskResourceHelpers:
         return sanitized
 
     def authoritative_task_zip(self, task_id: str) -> Path | None:
-        """Return the current export ZIP, preferring it over legacy bundles.
-
-        The exporter records which archive is authoritative, so this does not
-        have to infer it. Modification time remains the fallback for tasks
-        written before the marker existed.
-        """
-        from gmxbuilder.modules.export.naming import read_authoritative_archive
+        """Resolve only published packages; legacy builds require durable completion."""
+        from gmxbuilder.modules.export.naming import (
+            ARCHIVE_MARKER_NAME,
+            GENERATION_ROOT,
+            PUBLISHED_MARKER,
+            VALIDATED_ARCHIVE_NAME,
+            legacy_package_layout,
+            published_export_directory,
+            read_authoritative_archive,
+            read_validated_archive,
+        )
 
         manager = self.manager
+        state = manager.get_state(task_id)
+        if not state:
+            return None
+        status = (state.get("build_status") or {}).get("status")
+        if status in {"queued", "running", "failed"}:
+            return None
         task_dir = manager.get_task_dir(task_id)
-        for directory in (
-            task_dir / "steps" / "export",
-            manager.get_output_dir(task_id),
-        ):
-            if not directory.is_dir():
+        if (task_dir / GENERATION_ROOT / PUBLISHED_MARKER).exists():
+            published = published_export_directory(task_dir)
+            return read_validated_archive(published) if published is not None else None
+        for directory in (task_dir / "steps" / "export", task_dir / "output"):
+            if (
+                not directory.is_dir()
+                or directory.resolve() != task_dir.resolve() / directory.relative_to(task_dir)
+            ):
                 continue
-            recorded = read_authoritative_archive(directory)
-            if recorded is not None:
-                return recorded
-            archives = list(directory.glob("*.zip"))
+            if (directory / VALIDATED_ARCHIVE_NAME).exists():
+                return read_validated_archive(directory)
+            if status != "completed":
+                continue
+            if (directory / ARCHIVE_MARKER_NAME).exists():
+                return read_authoritative_archive(directory)
+            archives = [
+                path for path in directory.glob("*.zip") if path.is_file() and not path.is_symlink()
+            ]
             if archives:
-                return max(archives, key=lambda path: path.stat().st_mtime_ns)
+                # More than one unmarked legacy artifact has no durable identity.
+                if len(archives) == 1:
+                    path = archives[0]
+                    info = path.stat()
+                    if legacy_package_layout(
+                        path, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+                    ):
+                        return path
+                return None
         return None

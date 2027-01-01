@@ -112,6 +112,33 @@ def test_propka_blank_chain_and_nonconsecutive_numbers_map_reversibly(tmp_path):
         map_predictions(predictions, residues, str(pdb))
 
 
+def test_propka_adapts_long_ligand_names_without_aliasing_or_changing_input(tmp_path):
+    structure = Structure(
+        coordinates=np.arange(12, dtype=float).reshape(4, 3) / 10,
+        box_vectors=np.eye(3) * 4,
+        atom_names=["CA", "N1", "N1", "N1"],
+        resnames=["ASP", "0AA", "LIG_B", "LIG_C"],
+        resids=[6, 1, 1, 1],
+        chain_ids=["A", "B", "C", "D"],
+        elements=["C", "N", "N", "N"],
+    )
+    pdb = tmp_path / "propka-input.pdb"
+    prepare_analysis(structure, pdb)
+    rows = json.loads(pdb.with_suffix(".identities.json").read_text())["residues"]
+    records = [line for line in pdb.read_text().splitlines() if line.startswith(("ATOM", "HETATM"))]
+    names = [line[17:20].strip() for line in records]
+    assert names == [row["analysis_resname"] for row in rows]
+    assert names[:2] == ["ASP", "0AA"] and len(set(names)) == 4
+    assert (
+        [row["resname"] for row in rows] == structure.resnames == ["ASP", "0AA", "LIG_B", "LIG_C"]
+    )
+    assert all(line.startswith("HETATM") for line in records[1:])
+    assert np.allclose(
+        [[float(line[i : i + 8]) for i in (30, 38, 46)] for line in records],
+        structure.coordinates * 10,
+    )
+
+
 def test_real_a_and_unnamed_chain_cannot_merge(tmp_path):
     structure = protein(("", "A"))
     structure.resids[:] = [6, 6]

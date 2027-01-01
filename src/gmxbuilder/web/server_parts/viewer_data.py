@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gmxbuilder.core.checkpoint_status import RECHECK, require_complete
+
 SCHEMA = 3
 
 
@@ -27,10 +29,6 @@ def _display_bonds(system, selected, membership):
     reverse[selected] = np.arange(len(selected))
     bonds = set()
     covered = set()
-    groups = {}
-    for index in selected:
-        key = (int(membership[index]), structure.chain_ids[index], structure.resids[index])
-        groups.setdefault(key, []).append(int(index))
     if system.topology is not None:
         for bond in system.topology.bonds:
             a, b = int(bond.i), int(bond.j)
@@ -49,11 +47,17 @@ def _display_bonds(system, selected, membership):
         table = Chem.GetPeriodicTable()
         organic = {"B", "C", "N", "O", "F", "Si", "P", "S", "Se", "Cl", "Br", "I"}
         radii = {symbol: table.GetRcovalent(symbol) for symbol in organic}
+        # Solvent and ions retain all explicit bonds but never use inferred geometry.
+        # The extra slot covers unassigned atoms, displayed as "Other atoms".
+        infer_geometry = np.array(
+            [c.kind.name not in {"SOLVENT", "IONS"} for c in system.components] + [True]
+        )
+        groups = {}
+        for index in selected[infer_geometry[membership[selected]]]:
+            key = (int(membership[index]), structure.chain_ids[index], structure.resids[index])
+            groups.setdefault(key, []).append(int(index))
         for key, indices in groups.items():
             if key in covered:
-                continue
-            component = system.components[key[0]] if key[0] < len(system.components) else None
-            if component is not None and component.kind.name in {"SOLVENT", "IONS"}:
                 continue
             ids = [i for i in indices if structure.elements[i].strip().title() in organic]
             if len(ids) < 2:
@@ -74,6 +78,7 @@ def _display_bonds(system, selected, membership):
 
 
 def checkpoint_stamp(directory: Path) -> list:
+    require_complete(directory)
     values = []
     for name in ("system.json", "system.npz"):
         path = directory / name
@@ -85,11 +90,14 @@ def checkpoint_stamp(directory: Path) -> list:
 
 
 def checkpoint_revision(directory: Path) -> str:
+    before = checkpoint_stamp(directory)
     digest = hashlib.sha256()
     for name in ("system.json", "system.npz"):
         with (directory / name).open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
+    if checkpoint_stamp(directory) != before:
+        raise ValueError(RECHECK)
     return digest.hexdigest()
 
 
@@ -141,7 +149,10 @@ def build_viewer(directory: Path) -> Path:
     n = system.num_atoms
     # Display one oxygen per AA water, all CG beads and all other heavy atoms.
     # Original indices and complete component counts remain explicit.
-    selected = np.flatnonzero(~np.isin(np.char.upper(structure.elements), ["H", "D"]))
+    displayed = np.fromiter(
+        (element.upper() not in {"H", "D"} for element in structure.elements), dtype=bool, count=n
+    )
+    selected = np.flatnonzero(displayed)
     membership = np.full(n, -1, dtype=np.int32)
     components = []
     for index, component in enumerate(system.components):
@@ -165,7 +176,7 @@ def build_viewer(directory: Path) -> Path:
                     + component.metadata.get("n_lipids_lower", 0)
                 )
                 or None,
-                "display_atoms": int(np.isin(selected, ids).sum()),
+                "display_atoms": int(np.count_nonzero(displayed[ids])),
             }
         )
     if np.any(membership < 0):

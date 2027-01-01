@@ -58,6 +58,6 @@ def test_managed_gzip_result_preserves_encoding_and_checkpoint_cache_headers(tmp
     assert response.json() == payload  # The HTTP client must decode it like fetch does.
     assert response.headers["content-encoding"] == "gzip"
     assert response.headers["etag"] == '"checkpoint-digest"'
-    assert response.headers["cache-control"] == "private, no-cache"
+    assert response.headers["cache-control"] == "no-store"
     assert response.headers["vary"] == "Accept-Encoding"
     assert "set-cookie" not in response.headers

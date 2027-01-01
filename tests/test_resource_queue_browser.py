@@ -36,6 +36,18 @@ def test_inline_queue_exposes_waiting_and_storage_pause(page):
     assert page.find_element(By.ID, "compute-queue-status").get_attribute("role") != "dialog"
     assert page.find_element(By.ID, "compute-queue-copy").is_enabled()
 
+    page.execute_script("""
+        showComputeQueueStatus({task_id:state.taskId, status:'queued', wait_reason:'dependency',
+          queue_position:null, queue_length:2, ahead:null, estimated_wait_seconds:null});
+    """)
+    assert "earlier step" in page.find_element(By.ID, "compute-queue-position").text
+    assert page.find_element(By.ID, "compute-queue-total").text == "2 waiting"
+    page.execute_script("""
+        showComputeQueueStatus({task_id:state.taskId, status:'queued', wait_reason:'dispatch',
+          queue_position:1, queue_length:2, ahead:0, estimated_wait_seconds:0});
+    """)
+    assert "next dispatch" in page.find_element(By.ID, "compute-queue-estimate").text
+
 
 def test_completed_operation_does_not_return_to_queued_label(page):
     from selenium.webdriver.common.by import By

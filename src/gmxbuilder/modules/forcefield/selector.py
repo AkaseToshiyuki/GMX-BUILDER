@@ -47,10 +47,12 @@ class ForceFieldSelector(BaseModule):
                 "ligand_charges",
                 "ligand_pH",
                 "cgenff_parameters",
+                "cgenff_confirmations",
                 "charmm_compat_smiles",
                 "charmm_compat_mol2",
                 "_ligand_source_path",
                 "charmm_compat_allow_research",
+                "charmm_compat_research_ligands",
                 "_task_dir",
                 "water_model",
                 "allow_unvalidated_water_model",
@@ -123,12 +125,24 @@ class ForceFieldSelector(BaseModule):
             )
         if not isinstance(config.get("charmm_compat_allow_research", False), bool):
             raise ModuleConfigError("charmm_compat_allow_research must be a boolean")
+        selections = config.get("charmm_compat_research_ligands", [])
+        if not isinstance(selections, list) or not all(
+            isinstance(v, str) and v.strip() for v in selections
+        ):
+            raise ModuleConfigError(
+                "Experimental ligand selections must be a list of residue names"
+            )
         local_mol2 = config.get("charmm_compat_mol2", {})
         if not isinstance(local_mol2, dict) or any(
             not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v
             for k, v in local_mol2.items()
         ):
             raise ModuleConfigError("charmm_compat_mol2 must map molecule names to MOL2 paths")
+        confirmations = config.get("cgenff_confirmations", {})
+        if not isinstance(confirmations, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in confirmations.items()
+        ):
+            raise ModuleConfigError("Invalid CGenFF state confirmations")
         if not isinstance(cgenff_parameters, dict):
             raise ModuleConfigError("cgenff_parameters must be an object")
         for ligand, package in cgenff_parameters.items():
@@ -273,6 +287,8 @@ class ForceFieldSelector(BaseModule):
                 system,
                 charges,
                 ligand_pH,
+                smiles=config.get("charmm_compat_smiles", {}),
+                mol2=config.get("charmm_compat_mol2", {}),
             )
         elif ligand_ff == "rtp":
             system, ligand_parameters = self._prepare_rtp_ligands(system, requested_ff)
@@ -296,6 +312,7 @@ class ForceFieldSelector(BaseModule):
                 },
                 source_path=config.get("_ligand_source_path") or system.metadata.get("pdb_path"),
                 allow_research=config.get("charmm_compat_allow_research", False),
+                approved=config.get("charmm_compat_research_ligands"),
                 environment_pH=float(config.get("ligand_pH", 7.0)),
                 output_dir=output_dir,
             )
@@ -314,6 +331,8 @@ class ForceFieldSelector(BaseModule):
                 system,
                 packages,
                 requested_ff,
+                environment_pH=float(config.get("ligand_pH", 7.0)),
+                confirmations=config.get("cgenff_confirmations", {}),
             )
             unknown_penalty = [
                 name
@@ -395,14 +414,16 @@ class ForceFieldSelector(BaseModule):
         if ligand_names:
             system.metadata["ligand_environment_pH"] = float(config.get("ligand_pH", 7.0))
             system.metadata["ligand_protonation_policy"] = (
-                "pH-dependent GAFF2 preparation"
+                "GAFF2 solution pH for automatic states only. See each assignment report."
                 if ligand_ff == "gaff2"
                 else "automatic solution-pH model or explicit override; see ligand identity report"
                 if ligand_ff == "charmm_compat"
                 else "explicit molecular state; pH does not rewrite supplied hydrogens or charges"
             )
         system.metadata.pop("ligand_protonation_pH", None)
-        if ligand_ff == "gaff2":
+        if ligand_ff == "gaff2" and any(
+            item.get("state_source") == "coordinate_pH" for item in ligand_parameters.values()
+        ):
             system.metadata["ligand_protonation_pH"] = float(config.get("ligand_pH", 7.0))
         system.metadata["water_model"] = water_model
         system.metadata["ff_water_model"] = water_model
@@ -472,19 +493,6 @@ class ForceFieldSelector(BaseModule):
         )
 
     @staticmethod
-    def _kabsch_transform(
-        source: np.ndarray, target: np.ndarray, coordinates: np.ndarray
-    ) -> np.ndarray:
-        source_center = source.mean(axis=0)
-        target_center = target.mean(axis=0)
-        u, _singular, vt = np.linalg.svd((source - source_center).T @ (target - target_center))
-        rotation = u @ vt
-        if np.linalg.det(rotation) < 0:
-            u[:, -1] *= -1
-            rotation = u @ vt
-        return (coordinates - source_center) @ rotation + target_center
-
-    @staticmethod
     def _ligand_phase(jobs, pending, charge_label, charge_cost) -> str:
         """Say what is about to happen, in the terms the wait deserves.
 
@@ -507,6 +515,9 @@ class ForceFieldSelector(BaseModule):
         system: System,
         charges: dict[str, int],
         target_pH: float,
+        *,
+        smiles=None,
+        mol2=None,
     ):
         from gmxbuilder.core.component import Component
         from gmxbuilder.core.structure import Structure
@@ -517,6 +528,7 @@ class ForceFieldSelector(BaseModule):
             gaff_molecule_is_cached,
             parameterize_molecules,
         )
+        from gmxbuilder.modules.forcefield.gaff_state import prepare_state
         from gmxbuilder.pipeline.progress import report_progress
 
         groups = molecule_groups(system)
@@ -527,8 +539,38 @@ class ForceFieldSelector(BaseModule):
         # hang, so the phase names the molecule, names the method actually in
         # use, and says whether the wait is real work or a cache lookup.
         charge_label, charge_cost = describe_gaff_charge_method()
+
+        if (set(smiles or {}) | set(mol2 or {})) - groups.keys():
+            raise ModuleConfigError("Explicit GAFF2 state refers to an unknown molecule")
+        states = {}
+        for name, instances in groups.items():
+            if name in (smiles or {}) and not smiles[name].strip():
+                raise ModuleConfigError(
+                    f"Enter a SMILES for {name}, or select automatic identification"
+                )
+            report_progress(
+                cls._LIGAND_PROGRESS_START, f"Checking GAFF2 molecular state for {name}"
+            )
+            for indices in instances:
+                state = prepare_state(
+                    name,
+                    system.structure,
+                    indices,
+                    target_pH,
+                    smiles=(smiles or {}).get(name, ""),
+                    mol2_path=(mol2 or {}).get(name),
+                )
+                states[indices[0]] = state
+                ref = states[instances[0][0]]
+                if state.mapped_smiles != ref.mapped_smiles or state.bonds != ref.bonds:
+                    raise ModuleConfigError(
+                        f"GAFF2 copies of {name} differ in connectivity, protonation, "
+                        "stereochemistry or atom order; use separate residue names"
+                    )
         jobs = [
-            MoleculeJob(name, system.structure, instances[0], charges[name])
+            MoleculeJob(
+                name, system.structure, instances[0], charges[name], states[instances[0][0]]
+            )
             for name, instances in groups.items()
         ]
         pending = [
@@ -539,6 +581,7 @@ class ForceFieldSelector(BaseModule):
                 job.structure,
                 job.atom_indices,
                 job.net_charge,
+                state=job.state,
                 target_pH=target_pH,
             )
         ]
@@ -593,11 +636,9 @@ class ForceFieldSelector(BaseModule):
                 != template.atom_names[: len(indices)]
             ):
                 raise ModuleConfigError(f"GAFF2 atom order mismatch for {name}")
-            transformed = cls._kabsch_transform(
-                template.coordinates[: len(indices)],
-                system.structure.coordinates[indices],
-                template.coordinates,
-            )
+            state = states[index]
+            state.check_topology(name, template.itp_path, template.atom_names)
+            transformed = state.coordinates
             start = len(coords)
             for old_index in indices:
                 append_old(old_index)
@@ -653,6 +694,8 @@ class ForceFieldSelector(BaseModule):
         parameters = {
             name: {
                 "source": "gaff2",
+                "mapped_smiles": states[groups[name][0][0]].mapped_smiles,
+                "state_source": states[groups[name][0][0]].source,
                 "net_charge": int(charges[name]),
                 "charge_method": templates[name].charge_method,
                 "molecule_type": templates[name].name,
@@ -707,7 +750,9 @@ class ForceFieldSelector(BaseModule):
         local_mol2: dict[str, str] | None = None,
         source_path: str | None = None,
         allow_research: bool = False,
+        approved: list[str] | None = None,
         environment_pH: float | None = None,
+        confirmations: dict[str, str] | None = None,
         output_dir: Path | None = None,
     ):
         """Place imported or local CHARMM models in their fixed ITP atom order.
@@ -723,6 +768,7 @@ class ForceFieldSelector(BaseModule):
 
         groups = molecule_groups(system)
         local_instances = {}
+        reviews = {}
         if local_smiles is not None:
             from gmxbuilder.modules.forcefield.charmm_compat import prepare_local_molecule
             from gmxbuilder.modules.forcefield.ligand_identity import resolve_identity
@@ -749,7 +795,7 @@ class ForceFieldSelector(BaseModule):
                         identity["mapped_smiles"],
                         force_field,
                         output_dir,
-                        allow_research=allow_research,
+                        allow_research=allow_research and (approved is None or name in approved),
                         environment_pH=environment_pH,
                         chemical_identity_report=identity,
                     )
@@ -776,6 +822,26 @@ class ForceFieldSelector(BaseModule):
                 )
                 for name in groups
             }
+            from gmxbuilder.modules.forcefield.cgenff_identity import review_package
+
+            for name, template in templates.items():
+                review = review_package(
+                    template,
+                    system.structure,
+                    groups[name],
+                    packages[name]["mol2_path"],
+                    packages[name]["str_path"],
+                    force_field,
+                    environment_pH,
+                )
+                token = review.pop("confirmation", None)
+                acknowledged = (confirmations or {}).get(name)
+                if token != acknowledged:
+                    raise ModuleConfigError(
+                        f"Review the CGenFF state for {name} at pH {environment_pH:g}. "
+                        "Confirm the uploaded state or replace the MOL2 and STR together."
+                    )
+                reviews[name] = dict(review, confirmed=bool(token))
         instance_by_first = {
             indices[0]: (name, indices)
             for name, instances in groups.items()
@@ -821,17 +887,18 @@ class ForceFieldSelector(BaseModule):
             heavy_positions = [
                 index for index, element in enumerate(template.elements) if element != "H"
             ]
-            source = template.coordinates[heavy_positions]
             target = np.asarray(
                 [
                     system.coordinates[observed[template.atom_names[index]]]
                     for index in heavy_positions
                 ]
             )
+            from gmxbuilder.modules.forcefield.ligand_geometry import external_pose
+
             transformed = (
                 template.coordinates
                 if local_smiles is not None
-                else cls._kabsch_transform(source, target, template.coordinates)
+                else external_pose(template, heavy_positions, target)
             )
             start = len(coordinates)
             for template_index, (atom, element) in enumerate(
@@ -840,7 +907,6 @@ class ForceFieldSelector(BaseModule):
                 if atom in observed:
                     old_index = observed[atom]
                     append_old(old_index, atom_name=atom)
-                    coordinates[-1] = transformed[template_index]
                     fields["elements"][-1] = element.title()
                 else:
                     if element != "H":
@@ -903,6 +969,9 @@ class ForceFieldSelector(BaseModule):
             }
             for name, template in templates.items()
         }
+        for name, review in reviews.items():
+            parameters[name]["state_review"] = review
+            parameters[name]["review_terms"] = list(templates[name].review_terms)
         if local_smiles is not None:
             import json
 

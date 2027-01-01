@@ -133,7 +133,7 @@ def test_gromacs_bootstrap_is_official_pinned_and_noninteractive():
     assert len(helper.split('SOURCE_SHA256 = "', 1)[1].split('"', 1)[0]) == 64
     assert "GMX_BUILD_OWN_FFTW=ON" in helper
     assert "GMX_THREAD_MPI=ON" in helper
-    assert "GMX_GPU={'CUDA' if cuda else 'OFF'}" in helper
+    assert "GMX_GPU={backend}" in helper
     assert "scripts/install_gromacs.py" in installer
     assert "GMXBUILDER_GROMACS_FORCE_CPU" in installer
     assert "scripts/install_gaff_runtime.py" in installer
@@ -206,3 +206,19 @@ def test_installer_rejects_a_malformed_unsafe_deployment_flag():
     )
     assert completed.returncode != 0
     assert "GMXBUILDER_ALLOW_UNSAFE_DEPLOYMENT must be" in (completed.stdout + completed.stderr)
+
+
+def test_hip_installer_records_explicit_rocm_compiler_and_architecture(tmp_path, monkeypatch):
+    import runpy
+
+    choose = runpy.run_path(str(ROOT / "scripts/install_gromacs.py"))["gpu_build_options"]
+    compiler = tmp_path / "bin/amdclang++"
+    compiler.parent.mkdir()
+    compiler.touch(mode=0o755)
+    monkeypatch.setenv("ROCM_PATH", str(tmp_path))
+    monkeypatch.setenv("GMXBUILDER_GROMACS_GPU_BACKEND", "HIP")
+    monkeypatch.setenv("GMXBUILDER_HIP_TARGET_ARCH", "gfx1100,gfx942")
+    backend, flags = choose(False)
+    assert backend == "HIP" and f"-DCMAKE_HIP_COMPILER={compiler}" in flags
+    assert "-DGMX_HIP_TARGET_ARCH=gfx1100,gfx942" in flags
+    assert choose(True) == ("OFF", [])

@@ -115,6 +115,7 @@ def start(task_id: str, task_dir: str | Path, executor: Executor) -> bool:
 
 
 def _prewarm(task_id: str, task_dir: Path) -> None:
+    from gmxbuilder.core.exceptions import ModuleConfigError
     from gmxbuilder.core.system import System
     from gmxbuilder.modules.forcefield.compatibility import molecule_groups
     from gmxbuilder.modules.forcefield.gaff_backend import (
@@ -147,17 +148,21 @@ def _prewarm(task_id: str, task_dir: Path) -> None:
                 with _guard:
                     if task_id in _cancelled:
                         return
-                estimates = [
-                    estimate_gaff_net_charge(name, system.structure, indices, PREWARM_PH)
-                    for indices in instances
-                ]
-                charges = {estimate.net_charge for estimate in estimates}
+                try:
+                    estimates = [
+                        estimate_gaff_net_charge(name, system.structure, indices, PREWARM_PH)
+                        for indices in instances
+                    ]
+                except ModuleConfigError:
+                    _set_molecule(task_id, name, "ambiguous")
+                    continue
+                charges = {(e.net_charge, e.mapped_smiles) for e in estimates}
                 if len(charges) != 1:
                     # The panel will ask the user; parameterizing at a charge
                     # they have not chosen would be a guess, not a head start.
                     _set_molecule(task_id, name, "ambiguous")
                     continue
-                net_charge = charges.pop()
+                net_charge = charges.pop()[0]
                 if gaff_molecule_is_cached(
                     name,
                     system.structure,

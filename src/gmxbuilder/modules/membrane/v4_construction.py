@@ -7,10 +7,10 @@ import math
 from gmxbuilder.modules.membrane.area_observable import AUTOCORRELATION_METHOD
 from gmxbuilder.modules.membrane.local_relaxation import (
     MAXIMUM_NS,
-    assess_local,
     compare_local_replicas,
     construction_policy,
 )
+from gmxbuilder.modules.membrane.v4_budget import policy_compatible, protocol_compatible
 from gmxbuilder.modules.membrane.v4_platform import assess_platform
 
 # The assembler stores only replica-specific fields here. Molecular identity is
@@ -105,7 +105,7 @@ def qualify_construction(metadatas, protocol):
     """
     from gmxbuilder.modules.membrane.equilibrated_library import topology_signature
     from gmxbuilder.modules.membrane.v4_comparison import comparison_policy
-    from gmxbuilder.modules.membrane.v4_evidence import replica_evidence_failures
+    from gmxbuilder.modules.membrane.v4_evidence import assess_replica_evidence
     from gmxbuilder.modules.membrane.v4_sampling import replica_agreement, sampling_failures
 
     result = {
@@ -118,17 +118,22 @@ def qualify_construction(metadatas, protocol):
         "platforms": [],
     }
     try:
-        if len(metadatas) < 2 or protocol.get("construction_policy") != construction_policy():
+        if len(metadatas) < 2 or not policy_compatible(
+            protocol.get("construction_policy"), construction_policy()
+        ):
             raise ValueError("Two replicas and the reviewed construction policy are required")
         for field in IDENTITY_FIELDS:
+            if field == "v4_protocol":
+                if any(not protocol_compatible(m.get(field), protocol) for m in metadatas):
+                    raise ValueError("Replica protocol differs from reviewed conditions")
+                continue
             if field not in metadatas[0] or any(
                 m.get(field) != metadatas[0][field] for m in metadatas
             ):
                 raise ValueError(f"Replica identity differs or is missing: {field}")
         first = metadatas[0]
         if (
-            first["v4_protocol"] != protocol
-            or first["lipid_name"] != protocol["lipid"]
+            first["lipid_name"] != protocol["lipid"]
             or first["parameter_family"] != protocol["family"]
             or first["canonical_smiles"] != protocol["smiles"]
             or first["temperature_K"] != protocol["temperature_K"]
@@ -165,16 +170,16 @@ def qualify_construction(metadatas, protocol):
                 raise ValueError(f"replica {index}: no structurally valid production candidate")
             _validate_structure(metadata, protocol)
             ns = float(metadata["npt_ps"]) / 1000
-            if not math.isfinite(ns) or not 0 < ns <= MAXIMUM_NS:
-                raise ValueError("Replica duration is outside the 200 ns production budget")
+            recorded_limit = metadata["v4_protocol"]["construction_policy"]["maximum_npt_ns"]
+            if not math.isfinite(ns) or not 0 < ns <= min(MAXIMUM_NS, recorded_limit):
+                raise ValueError("Replica duration is outside its recorded production budget")
             lengths.append(ns)
             analysis = metadata["trajectory_analysis"]
             # These functions rebuild their decisions from stored numeric
             # evidence. A ready flag is never a construction admission token.
-            source_deficits = replica_evidence_failures(metadata, protocol)
+            source_deficits, local = assess_replica_evidence(metadata, protocol)
             platform = assess_platform(analysis)
             result["platforms"].append(platform)
-            local = assess_local(analysis["local_conformations"])
             definition = analysis["local_conformations"]["definition"]
             from gmxbuilder.modules.membrane.local_conformations import descriptor_definition
 

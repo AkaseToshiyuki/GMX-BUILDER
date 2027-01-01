@@ -44,6 +44,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from gmxbuilder.modules.membrane.replica_publication import (  # noqa: E402
+    conformers_readable as _conformers_readable,
+)
+from gmxbuilder.modules.membrane.replica_publication import recover_for_queue  # noqa: E402
+from gmxbuilder.modules.membrane.v4_budget import (  # noqa: E402
+    MAXIMUM_NS,
+    protocol_compatible,
+)
+
 DEFAULT_V3_ROOT = Path.home() / ".cache" / "gmxbuilder" / "lipid_equilibrated"
 DEFAULT_V4_ROOT = Path.home() / ".cache" / "gmxbuilder" / "lipid_equilibrated_v4"
 
@@ -61,9 +70,6 @@ INITIAL_NS = 30.0
 # acceptance or the resource cap. More frequent analysis does not guarantee
 # new independent samples, and failed physical/identity evidence is not waived.
 EXTENSION_NS = 10.0
-
-#: A resource limit, not evidence of a phase or convergence.
-MAXIMUM_NS = 200.0
 
 # Maintainer policy: ten independent samples per replica is a minimum; V4
 # additionally requires physical gates and late-window practical equivalence.
@@ -458,7 +464,9 @@ def entry_assessment(v4_root: Path, entry: dict, replicas: int) -> dict:
                 **result,
                 "reason": f"replica {replica} identity does not match the queue entry",
             }
-        if entry.get("v4_protocol") and metadata.get("v4_protocol") != entry["v4_protocol"]:
+        if entry.get("v4_protocol") and not protocol_compatible(
+            metadata.get("v4_protocol"), entry["v4_protocol"]
+        ):
             return {**result, "reason": "Entry predates or differs from the reviewed V4 protocol"}
         metadatas.append(metadata)
     if any(m.get("v4_protocol") for m in metadatas):
@@ -504,7 +512,7 @@ def v4_entry_assessment(entry, metadatas):
     result = {"built": False, "queue_complete": False, "area_converged": False, "reason": None}
     try:
         protocol = resolve_protocol(entry["lipid"], entry["family"])
-        if any(m.get("v4_protocol") != protocol for m in metadatas):
+        if any(not protocol_compatible(m.get("v4_protocol"), protocol) for m in metadatas):
             raise ValueError("Replica protocol identity differs from reviewed conditions")
         for field in (
             "canonical_smiles",
@@ -674,39 +682,6 @@ def _replica_complete(directory: Path) -> bool:
     if metadata.get("topology_sha256") != topology_signature(names, force_field, lipid_ff):
         return False
     return _conformers_readable(directory, metadata)
-
-
-def _conformers_readable(directory: Path, metadata: dict) -> bool:
-    """Whether the entry's conformers are on disk and can actually be read."""
-    import numpy as np
-
-    from gmxbuilder.modules.membrane.v4_reuse import reused_coordinates_valid
-
-    if not reused_coordinates_valid(directory, metadata):
-        return False
-
-    files = sorted(directory.glob("conf_*.npz"))
-    if not files:
-        return False
-    declared = metadata.get("n_conformations")
-    if isinstance(declared, int) and declared != len(files):
-        return False
-    for conformer in files:
-        try:
-            with np.load(conformer) as stored:
-                coordinates = np.asarray(stored["coords"], dtype=float)
-                names = [str(name) for name in stored["atom_names"]]
-        except (OSError, ValueError, KeyError, EOFError):
-            return False
-        if coordinates.ndim != 2 or coordinates.shape[1] != 3:
-            return False
-        if metadata.get("atom_names") and names != metadata["atom_names"]:
-            return False
-        if len(names) != len(coordinates) or not names:
-            return False
-        if not np.isfinite(coordinates).all():
-            return False
-    return True
 
 
 def launch(
@@ -990,7 +965,10 @@ def main() -> int:
         "--maximum-ns",
         type=float,
         default=MAXIMUM_NS,
-        help="NPT budget per replica, at most 200 ns; unresolved entries remain needs_review",
+        help=(
+            f"NPT budget per replica, at most {MAXIMUM_NS:g} ns; "
+            "unresolved entries remain needs_review"
+        ),
     )
     parser.add_argument("--replicas", type=int, default=2)
     parser.add_argument("--gpus", default="0,1")
@@ -1027,7 +1005,7 @@ def main() -> int:
         and math.isfinite(arguments.maximum_ns)
         and 0 < arguments.ns <= arguments.maximum_ns <= MAXIMUM_NS
     ):
-        parser.error("require 0 < ns <= maximum-ns <= 200 with finite durations")
+        parser.error(f"require 0 < ns <= maximum-ns <= {MAXIMUM_NS:g} with finite durations")
     if not arguments.gpus.strip():
         parser.error("at least one GPU identifier is required")
     if arguments.dry_run:
@@ -1107,6 +1085,10 @@ def run_queue(arguments) -> int:
         entries = order_pending(entries, getattr(arguments, "priority_lipids", ""))
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    if not arguments.dry_run:
+        for entry in entries:
+            for replica in range(1, arguments.replicas + 1):
+                recover_for_queue(replica_root(arguments.v4_root, replica), entry)
     pending = [e for e in entries if not entry_done(arguments.v4_root, e, arguments.replicas)]
     total_ns = len(pending) * arguments.replicas * arguments.ns
     print(f"{len(entries)} entries, {len(pending)} still to build")
@@ -1128,12 +1110,30 @@ def run_queue(arguments) -> int:
     }
     (arguments.v4_root / "protocol-selection.json").write_text(json.dumps(selection, indent=2))
     progress = arguments.v4_root / "queue-progress.jsonl"
+    delivered = set()
+
+    def confirm_publication(entry):
+        publication = assemble_completed(arguments.v4_root, entry, arguments.replicas)
+        if not isinstance(publication, dict) or publication.get("status") not in {
+            "present",
+            "assembled",
+        }:
+            raise RuntimeError("Assembly did not confirm publication")
+        delivered.add((entry["family"], entry["lipid"]))
+        return publication
+
     # Acceptance and assembly are separate durable writes. Resume completes
     # publication after an interrupted scheduler without rerunning its MD.
     for entry in entries:
         if entry not in pending and entry.get("v4_protocol"):
             verify_launch_source(arguments)
-            assemble_completed(arguments.v4_root, entry, arguments.replicas)
+            try:
+                confirm_publication(entry)
+            except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                print(
+                    f"    {entry['family']}/{entry['lipid']} assembly needs review: {exc}",
+                    flush=True,
+                )
 
     started_at = time.time()
     for index, entry in enumerate(pending, start=1):
@@ -1146,6 +1146,8 @@ def run_queue(arguments) -> int:
         if source is not None and publish_reuse(
             arguments.v4_root, entry, source, arguments.replicas
         ):
+            # V4 reuse validates and installs the assembled library along with its replicas.
+            delivered.add((entry["family"], entry["lipid"]))
             print("    reused approved CHARMM36m conformers under audited conditions", flush=True)
             with progress.open("a") as handle:
                 handle.write(
@@ -1226,9 +1228,9 @@ def run_queue(arguments) -> int:
             failure = str(exc)
         verify_launch_source(arguments)
         assessment = entry_assessment(arguments.v4_root, entry, arguments.replicas)
-        ok = (
-            failure is None and all(c == 0 for c in codes.values()) and assessment["queue_complete"]
-        )
+        if not failure and any(code != 0 for code in codes.values()):
+            failure = f"Replica process failure: {codes}"
+        ok = failure is None and assessment["queue_complete"]
         publication = None
         samples = None
         sampling = []
@@ -1238,7 +1240,7 @@ def run_queue(arguments) -> int:
                 samples = effective_samples(arguments.v4_root, entry, arguments.replicas)
                 sampling = sampling_summary(arguments.v4_root, entry, arguments.replicas)
             if ok and entry.get("v4_protocol"):
-                publication = assemble_completed(arguments.v4_root, entry, arguments.replicas)
+                publication = confirm_publication(entry)
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             ok = False
             postprocessing_failure = f"Completed evidence needs review: {exc}"
@@ -1249,6 +1251,8 @@ def run_queue(arguments) -> int:
             "lipid": entry["lipid"],
             "ok": ok,
             "returncodes": codes,
+            "process_error": failure,
+            "evidence_accepted": assessment["queue_complete"],
             "effective_samples": samples,
             "sampling": sampling,
             "ns_per_replica": assessment.get("ns_per_replica"),
@@ -1288,7 +1292,12 @@ def run_queue(arguments) -> int:
             print("queue stopped at entry boundary", flush=True)
             break
 
-    unresolved = [e for e in entries if not entry_done(arguments.v4_root, e, arguments.replicas)]
+    unresolved = [
+        e
+        for e in entries
+        if (e["family"], e["lipid"]) not in delivered
+        or not entry_done(arguments.v4_root, e, arguments.replicas)
+    ]
     print(f"queue finished: {len(unresolved)} entries remain incomplete under the queue policy")
     return 1 if unresolved else 0
 

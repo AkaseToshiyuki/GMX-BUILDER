@@ -82,6 +82,7 @@ def filter_pdb_file(
     destination: Path,
     include_chains: Collection[str] | None,
     exclude_resnames: Collection[str],
+    exclude_ion_ids=None,
 ) -> tuple[int, int]:
     """Publish a nonempty canonical selection and its separate display adapter.
 
@@ -101,6 +102,12 @@ def filter_pdb_file(
     from gmxbuilder.modules.input.reconstruction import normalize_chain_ids
 
     normalize_chain_ids(structure)
+    from gmxbuilder.modules.ions.structural import checked_ids, input_ions
+
+    excluded = checked_ids([] if exclude_ion_ids is None else exclude_ion_ids)
+    removed = {i for i, uid in input_ions(structure) if uid in excluded} if excluded else set()
+    if len(removed) != len(excluded):
+        raise ValueError("An excluded ion is missing or ambiguous in this upload")
     found_chains = set(structure.chain_ids)
     unknown = set(include_chains or ()) - found_chains
     if unknown:
@@ -110,6 +117,7 @@ def filter_pdb_file(
         for i in range(structure.num_atoms)
         if (include_chains is None or structure.chain_ids[i] in include_chains)
         and structure.resnames[i] not in exclude_resnames
+        and i not in removed
     ]
     if not indices:
         raise ValueError("Selection contains no atoms; retain at least one solute")

@@ -6,10 +6,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import tarfile
 import tempfile
+from pathlib import Path
 
 from gmxbuilder import __version__
 from gmxbuilder.modules.forcefield.gaff_backend import (
@@ -20,10 +20,11 @@ from gmxbuilder.modules.forcefield.gaff_backend import (
 from gmxbuilder.modules.forcefield.lipid_policy import gaff_lipid_capability
 from gmxbuilder.modules.membrane.equilibrated_library import (
     SCHEMA_VERSION as LIBRARY_SCHEMA_VERSION,
+)
+from gmxbuilder.modules.membrane.equilibrated_library import (
     EquilibratedLipidLibrary,
 )
 from gmxbuilder.modules.membrane.lipids import LipidRegistry
-
 
 ASSET_VERSION = 3
 FORCE_FIELDS = ("amber14sb", "charmm36m", "charmm36")

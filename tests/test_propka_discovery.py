@@ -44,38 +44,19 @@ def test_propka_returns_environment_sensitive_shifts(tmp_path):
     This asserts the output is genuinely environment-sensitive, which is the
     entire reason for preferring PROPKA over the fallback.
     """
-    import numpy as np
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
 
-    from gmxbuilder.core.structure import Structure
-    from gmxbuilder.io.pdb import PDBWriter
-
-    # A short helix with one buried and one exposed acidic residue is enough
-    # for PROPKA to produce a non-zero shift somewhere.
-    names, resnames, resids, elements, coords = [], [], [], [], []
-    backbone = (("N", "N"), ("CA", "C"), ("C", "C"), ("O", "O"), ("CB", "C"))
-    sequence = ["ASP", "ALA", "GLU", "ALA", "ASP", "ALA", "GLU", "ALA"]
-    for index, residue in enumerate(sequence):
-        for offset, (atom, element) in enumerate(backbone):
-            names.append(atom)
-            resnames.append(residue)
-            resids.append(index + 1)
-            elements.append(element)
-            coords.append([0.15 * offset + 0.38 * index, 0.05 * offset, 0.1 * index])
-    structure = Structure(
-        coordinates=np.array(coords) * 10.0,
-        box_vectors=np.eye(3) * 80.0,
-        atom_names=names,
-        resnames=resnames,
-        resids=resids,
-        chain_ids=["A"] * len(names),
-        elements=elements,
-    )
+    # Complete acidic side chains and peptide bond lengths in angstroms.
+    # A backbone/CB-only probe contains no Asp/Glu carboxylates to titrate.
+    peptide = Chem.AddHs(Chem.MolFromSequence("ADAEKH"))
+    assert AllChem.EmbedMolecule(peptide, randomSeed=12) == 0
     path = tmp_path / "probe.pdb"
-    PDBWriter.write(structure, path)
-
+    Chem.MolToPDBFile(Chem.RemoveHs(peptide), str(path))
     predictions = protonation.predict_pka_from_pdb(str(path))
-    if not predictions:
-        pytest.skip("PROPKA produced no summary for this synthetic probe")
+    assert {("ASP", 2), ("GLU", 4)} <= {
+        (entry["residue_name"], entry["resid"]) for entry in predictions
+    }
     for entry in predictions:
         assert {"residue_name", "chain", "resid", "model_pKa", "predicted_pKa", "shift"} <= set(
             entry

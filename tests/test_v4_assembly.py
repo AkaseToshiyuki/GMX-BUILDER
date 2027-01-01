@@ -252,7 +252,7 @@ def test_identity_mismatch_accepts_a_matched_pair():
     assert identity_mismatch(matched) is None
 
 
-def test_the_queue_does_not_skip_the_entries_it_exists_to_rebuild():
+def test_the_queue_does_not_skip_the_entries_it_exists_to_rebuild(tmp_path, monkeypatch):
     """The build queue must not refuse a lipid for needing a rebuild.
 
     `policy_refusal` filters out pairings the project has quarantined. A lipid
@@ -265,16 +265,18 @@ def test_the_queue_does_not_skip_the_entries_it_exists_to_rebuild():
     from build_v4_library import policy_refusal
 
     from gmxbuilder.modules.forcefield.lipid_policy import library_entry_superseded
+    from gmxbuilder.modules.membrane import equilibrated_library
 
-    superseded = [
-        name
-        for name in ("DAPC", "DOPC", "POPC", "TOCL")
-        if library_entry_superseded(name, "amber14sb", "gaff2")
-    ]
-    if not superseded:
-        pytest.skip("no superseded entries installed; nothing to guard against here")
-    for name in superseded:
-        assert policy_refusal("amber-gaff2", name, "amber14sb") is None
+    library = equilibrated_library.EquilibratedLipidLibrary(roots=[tmp_path])
+    directory = library.entry_dir("POPC", "amber14sb", "gaff2")
+    directory.mkdir(parents=True)
+    (directory / "metadata.json").write_text(
+        json.dumps({"status": "ready", "canonical_smiles": "CC", "atom_names": ["C1", "C2"]})
+    )
+    monkeypatch.setattr(equilibrated_library, "get_equilibrated_lipid_library", lambda: library)
+    assert library_entry_superseded("POPC", "amber14sb", "gaff2")
+    assert policy_refusal("amber-gaff2", "POPC", "amber14sb") is None
+    assert library_entry_superseded("POPC", "amber14sb", "gaff2")
 
 
 def test_legacy_analysis_cannot_replace_runtime_library(replicas):

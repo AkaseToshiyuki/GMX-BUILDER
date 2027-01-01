@@ -18,7 +18,7 @@ from gmxbuilder.web import server
 from gmxbuilder.web.server import app
 from gmxbuilder.web.task_manager import TaskManager
 from gmxbuilder.web.task_types import get_task_type_detail
-from tests.prerequisites import requires_lfs_assets
+from tests.prerequisites import requires_martini_assets
 
 PDB_TEXT = (
     "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N\n"
@@ -144,7 +144,7 @@ def test_upload_accepts_mmcif_and_preserves_original_for_input_step(tmp_path, mo
     assert manager.get_pdb_path(payload["task_id"]).name == "converted.pdb"
 
 
-@requires_lfs_assets
+@requires_martini_assets
 def test_coarse_grained_mmcif_check_writes_canonical_mapping_pdb(tmp_path, monkeypatch):
     manager = TaskManager(tmp_path / "tasks")
     monkeypatch.setattr(server, "task_manager", manager)
@@ -256,7 +256,11 @@ def test_completed_task_resume_exposes_existing_package_and_result(
     source.save_checkpoint(manager.get_task_dir(task_id) / "steps" / "ions")
     export = manager.get_task_dir(task_id) / "steps" / "export"
     export.mkdir(parents=True)
-    (export / "complete.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    import zipfile
+
+    with zipfile.ZipFile(export / "complete.zip", "w") as bundle:
+        bundle.writestr("structure/input.gro", "coordinates")
+        bundle.writestr("topology/topol.top", "topology")
     monkeypatch.setattr(server, "task_manager", manager)
     server._step_runners.pop(task_id, None)
 

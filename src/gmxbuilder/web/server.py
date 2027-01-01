@@ -20,10 +20,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+import anyio
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.middleware.cors import CORSMiddleware
 
@@ -33,11 +34,13 @@ from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.io.mdp import MDPWriter
 from gmxbuilder.io.pdb import PDBValidator
-from gmxbuilder.modules.export.naming import read_authoritative_archive
+from gmxbuilder.modules.export.delivery import portable_legacy_download
+from gmxbuilder.modules.export.naming import VALIDATED_ARCHIVE_NAME
 from gmxbuilder.modules.membrane.lipids import LipidRegistry
 from gmxbuilder.runtime.hardware import (
     configured_task_slots,
     configured_task_threads,
+    current_task_threads,
     hardware_capabilities,
     task_thread_allocation,
     task_thread_scope,
@@ -50,9 +53,11 @@ from gmxbuilder.web.custom_lipids import (
 from gmxbuilder.web.resource_policy import is_worker, managed_root
 from gmxbuilder.web.security import (
     DurableRateLimiter,
+    RateLimitBusy,
     SecurityConfig,
     apply_security_headers,
     client_identity,
+    private_api_request,
     request_authenticated,
     request_host_allowed,
     request_is_direct_lan,
@@ -70,6 +75,7 @@ from gmxbuilder.web.server_parts.admission import (
     TaskAdmission,
     WorkQueueFull,
 )
+from gmxbuilder.web.server_parts.archive_download import ArchiveDownload
 from gmxbuilder.web.server_parts.input_limits import (
     StructureInputLimitError,
     StructureInputLimits,
@@ -83,6 +89,7 @@ from gmxbuilder.web.server_parts.task_security import (
 from gmxbuilder.web.server_parts.task_security import (
     validate_task_id as _validate_task_id,
 )
+from gmxbuilder.web.server_parts.user_manual import manual_router
 from gmxbuilder.web.task_manager import task_manager
 
 # Compatibility aliases keep server.py's legacy private helper surface intact
@@ -174,7 +181,10 @@ async def _app_lifespan(_application: FastAPI):
         await shutdown_event()
 
 
-app = FastAPI(title="GMXBUILDER", version=VERSION, lifespan=_app_lifespan)
+app = FastAPI(
+    title="GMXBUILDER", version=VERSION, lifespan=_app_lifespan, docs_url=None, redoc_url=None
+)
+app.include_router(manual_router)
 app.add_middleware(CatalogCompression)
 app.add_middleware(
     CORSMiddleware,
@@ -238,6 +248,14 @@ def _rate_limiter() -> DurableRateLimiter:
         return limiter
 
 
+def _control_busy_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "Server is busy. Retry shortly."},
+        status_code=503,
+        headers={"Retry-After": "1"},
+    )
+
+
 def _rate_policy(path: str, method: str) -> tuple[str, int, float] | None:
     if method == "GET" and (path.startswith("/api/") or path == "/health"):
         if path in {"/api/health", "/health"}:
@@ -272,7 +290,11 @@ async def security_middleware(request: Request, call_next):
     live_probe = request.url.path in {"/health/live", "/health/ready"}
 
     def secured(response):
-        return apply_security_headers(response, public_mode=public_mode)
+        return apply_security_headers(
+            response,
+            public_mode=public_mode,
+            private_data=private_api_request(request.method, request.url.path),
+        )
 
     if not request_host_allowed(request, security):
         return secured(JSONResponse({"error": "Request Host is not allowed"}, status_code=400))
@@ -302,15 +324,40 @@ async def security_middleware(request: Request, call_next):
         )
 
     authentication_required = security.mode == "public" or security.authentication_enabled
-    if not live_probe and authentication_required and not request_authenticated(request, security):
-        headers = {
-            "WWW-Authenticate": (
+    identity = client_identity(request, security)
+    if not live_probe and authentication_required:
+        authenticated = request_authenticated(request, security)
+        if request.headers.get("Authorization") or request.headers.get("X-GMXBUILDER-Token"):
+            try:
+                allowed, retry_after = await _run_control(
+                    _rate_limiter().allow,
+                    identity,
+                    "auth-failure",
+                    20,
+                    60,
+                    record=not authenticated,
+                )
+            except WorkQueueFull:
+                return secured(_control_busy_response())
+            if not allowed:
+                return secured(
+                    JSONResponse(
+                        {"error": "Too many failed authentication attempts. Retry later."},
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                )
+        if not authenticated:
+            challenge = (
                 'Basic realm="GMXBUILDER", charset="UTF-8"' if security.auth_user else "Bearer"
             )
-        }
-        return secured(
-            JSONResponse({"error": "Authentication is required"}, status_code=401, headers=headers)
-        )
+            return secured(
+                JSONResponse(
+                    {"error": "Authentication is required"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": challenge},
+                )
+            )
 
     # Enforced in every mode. Authentication is not what makes a cross-site
     # write dangerous; reachability is, and a loopback listener is reachable
@@ -322,7 +369,7 @@ async def security_middleware(request: Request, call_next):
         _http_limits.validate_body_media(request.scope)
     except _http_limits.BodyLimitError as exc:
         return secured(JSONResponse({"error": str(exc)}, status_code=exc.status))
-    request.state.gmxbuilder_client_identity = client_identity(request, security)
+    request.state.gmxbuilder_client_identity = identity
 
     policy = _rate_policy(request.url.path, request.method)
     if policy is not None:
@@ -330,15 +377,13 @@ async def security_middleware(request: Request, call_next):
         try:
             allowed, retry_after = await _run_control(
                 _rate_limiter().allow,
-                client_identity(request, security),
+                identity,
                 bucket_name,
                 limit,
                 window,
             )
         except WorkQueueFull:
-            return secured(
-                JSONResponse({"error": "Server is busy; retry shortly"}, status_code=503)
-            )
+            return secured(_control_busy_response())
         if not allowed:
             return secured(
                 JSONResponse(
@@ -372,7 +417,7 @@ _resources = None
 
 
 async def _managed_request(request, call_next):
-    from gmxbuilder.web.resource_coordinator import expensive_request, task_from_path
+    from gmxbuilder.web.resource_coordinator import managed_route, task_from_path
 
     cached_display = False
     if request.method == "GET" and request.url.path.endswith("/viewer.json"):
@@ -386,28 +431,25 @@ async def _managed_request(request, call_next):
                 cached_display = cached_viewer(directory) is not None
             except (ValueError, OSError):
                 pass
-    if expensive_request(request.method, request.url.path) and not cached_display:
-        return await _resources.enqueue_request(request)
+    if not cached_display:
+        route = managed_route(request.method, request.url.path, request.app.routes)
+        if route is not None:
+            return await _resources.enqueue_request(request, route)
     task_id = task_from_path(request.url.path)
     if request.url.path.startswith("/api/operations/"):
         parts = request.url.path.strip("/").split("/")
-        operation = _resources.queue.get(parts[2])
-        task_id = operation["task_id"] if operation else None
-        # Status remains readable after pressure cleanup so the reason is visible.
-        if not request.url.path.endswith("/result"):
-            task_id = None
-        elif operation and operation["status"] in {"failed", "cancelled"}:
-            return _resources.operation_response(parts[2], result=True)
+        # Only result transfers acquire a task lease. Status stays readable
+        # after expiry cleanup and the status endpoint reads its own snapshot.
+        task_id = None
+        if request.url.path.endswith("/result"):
+            operation = _resources.queue.get(parts[2])
+            if operation:
+                if operation["status"] in {"failed", "cancelled"}:
+                    return _resources.operation_response(parts[2], result=True)
+                task_id = operation["task_id"]
     leased_state = task_manager.get_state(task_id) if task_id else None
     if task_id and leased_state is None:
-        return JSONResponse(
-            {"error": "Task expired or was removed to release storage."}, status_code=410
-        )
-    if request.method == "POST" and request.url.path in {"/api/tasks"}:
-        if not _resources.make_room(65536):
-            return JSONResponse(
-                {"error": "Storage is full; new writes are paused."}, status_code=507
-            )
+        return JSONResponse({"error": "Task expired or was removed."}, status_code=410)
     if not task_id:
         return await call_next(request)
     lease = task_manager.active_task(task_id)
@@ -439,10 +481,16 @@ async def _managed_request(request, call_next):
 
 
 @app.get("/api/operations/{operation_id}")
-async def api_operation_status(operation_id: str):
+async def api_operation_status(operation_id: str, request: Request):
     if _resources is None:
         return JSONResponse({"error": "Managed resource service is not enabled"}, status_code=404)
-    return _resources.operation_response(operation_id)
+    waited = request.headers.get("prefer") == "wait=1" and await _resources.wait_for_worker(
+        operation_id
+    )
+    response = _resources.operation_response(operation_id)
+    if waited:
+        response.headers["Preference-Applied"] = "wait=1"
+    return response
 
 
 @app.get("/api/operations/{operation_id}/result")
@@ -525,6 +573,7 @@ _interactive_executor_lock = threading.Lock()
 _control_executor: ThreadPoolExecutor | None = None
 _control_executor_lock = threading.Lock()
 _control_admission = BoundedAdmission(32)
+_CONTROL_TIMEOUT = 1.25
 _event_loop: asyncio.AbstractEventLoop | None = None
 _lifespan_tasks: list[asyncio.Task] = []
 _pka_cache: dict[str, list[dict]] = {}  # task_id → pKa predictions
@@ -558,12 +607,6 @@ _CUSTOM_GPU_CONCURRENCY = min(
     max(1, len(_CUSTOM_GPU_IDS)),
 )
 
-# Cleanup expired tasks on startup
-_startup_removed = [] if managed_root() else task_manager.cleanup_expired()
-if _startup_removed:
-    logger.info("Cleaned up %d expired task(s)", len(_startup_removed))
-
-
 # ---------------------------------------------------------------------------
 # Lifespan: periodic cleanup + graceful shutdown
 
@@ -572,12 +615,20 @@ async def startup_background_tasks():
     """Start background tasks: periodic cleanup + build-queue consumer."""
     global _queue_event, _event_loop
     global _resources
+    task_manager.prepare_root()
+    if not managed_root():
+        removed = task_manager.cleanup_expired()
+        if removed:
+            logger.info("Cleaned up %d expired task(s)", len(removed))
     if managed_root() and not is_worker():
         from gmxbuilder.web.resource_coordinator import ResourceCoordinator
 
         _resources = ResourceCoordinator(managed_root(), task_manager)
         await _resources.start()
         _resources.confine_web_writes()
+        from gmxbuilder.web.server_parts.option_catalog import get_catalog
+
+        get_catalog().start()
         return
     _get_executor()
     _get_step_executor()
@@ -717,7 +768,12 @@ async def shutdown_event():
     with _control_executor_lock:
         control_executor, _control_executor = _control_executor, None
     if control_executor is not None:
-        control_executor.shutdown(wait=True, cancel_futures=True)
+        await asyncio.to_thread(control_executor.shutdown, wait=True, cancel_futures=True)
+    with _RATE_LIMITERS_LOCK:
+        limiters = list(_RATE_LIMITERS.values())
+        _RATE_LIMITERS.clear()
+    for limiter in limiters:
+        await asyncio.to_thread(limiter.close)
     _event_loop = None
     logger.info("Shutdown complete")
 
@@ -807,7 +863,13 @@ async def _run_control(function, /, *args, **kwargs):
         admission.release()
         raise
     future.add_done_callback(lambda _finished: admission.release())
-    return await asyncio.wrap_future(future)
+    try:
+        # Include queue time. Cancellation removes pending work; a running
+        # transaction keeps its admission slot until the callback above fires.
+        async with asyncio.timeout(_CONTROL_TIMEOUT):
+            return await asyncio.wrap_future(future)
+    except (TimeoutError, RateLimitBusy) as exc:
+        raise WorkQueueFull("control database is busy") from exc
 
 
 async def _run_interactive(function, /, *args, **kwargs):
@@ -838,6 +900,9 @@ def _wizard_html() -> HTMLResponse:
     if not template_path.is_file():
         return HTMLResponse("<h1>GMXBUILDER Web</h1><p>Template not found.</p>")
     html = template_path.read_text(encoding="utf-8")
+    from gmxbuilder.runtime.hardware import default_simulation_threads
+
+    html = html.replace("{{ default_threads }}", str(default_simulation_threads()))
     html = html.replace("{{ version }}", VERSION)
     # Optional deployment extensions. A build with none -- every public build --
     # substitutes an empty string, so the region collapses rather than leaving
@@ -977,6 +1042,8 @@ async def api_create_task(request: Request):
         return JSONResponse(
             {"error": f"{detail['title']} requires a structure upload"}, status_code=400
         )
+    if _resources is not None and not _resources.make_room(65536):
+        return JSONResponse({"error": "Storage is full; new writes are paused."}, status_code=507)
     task = task_manager.create_task(f"{task_type_id}_system")
     task_manager.update_state(
         task["task_id"],
@@ -1078,23 +1145,26 @@ async def api_orient_preview(task_id: str, request: Request):
     return JSONResponse(payload)
 
 
-_cg_orientation_preview_cache: dict[tuple[str, int, float], tuple[System, list[str]]] = {}
+class _PosePreview(NamedTuple):
+    system: System
+    log: list[str]
+    reference: str
+    validated: bool
+
+
+_cg_orientation_preview_cache: dict[tuple[str, str, float], _PosePreview] = {}
 _cg_orientation_preview_lock = threading.Lock()
 
 
-def _cg_orientation_cache_key(task_id: str, half_thickness: float) -> tuple[str, int, float]:
-    mapping = task_manager.get_task_dir(task_id) / "steps" / "cg_mapping" / "system.npz"
-    if not mapping.is_file():
-        raise FileNotFoundError("Martini mapping checkpoint is missing; run Map Protein first.")
-    return task_id, mapping.stat().st_mtime_ns, round(float(half_thickness), 6)
-
-
-def _cache_cg_automatic_pose(key: tuple[str, int, float], system: System, log: list[str]) -> None:
+def _cache_cg_automatic_pose(
+    key: tuple[str, str, float], system: System, log: list[str], reference: str, *, validated: bool
+) -> None:
+    entry = _PosePreview(system.copy(), list(log), reference, validated)
     with _cg_orientation_preview_lock:
         for old_key in list(_cg_orientation_preview_cache):
             if old_key[0] == key[0] and old_key != key:
                 _cg_orientation_preview_cache.pop(old_key, None)
-        _cg_orientation_preview_cache[key] = (system.copy(), list(log))
+        _cg_orientation_preview_cache[key] = entry
         while len(_cg_orientation_preview_cache) > 16:
             _cg_orientation_preview_cache.pop(next(iter(_cg_orientation_preview_cache)))
 
@@ -1103,8 +1173,8 @@ def _generate_cg_orientation_preview(task_id: str, config: dict) -> dict:
     """Preview the exact independent Martini orientation implementation.
 
     The expensive deterministic PPM-like base pose is cached per mapping
-    checkpoint. Manual slider requests then apply only their inexpensive
-    adjustment, while the Check module recomputes the same deterministic base.
+    checkpoint. The client requests the zero pose once, then moves the membrane
+    locally. Check recomputes the same deterministic pose.
     """
     from gmxbuilder.modules.martini3_bilayer.orientation import (
         CGOrientationModule,
@@ -1112,71 +1182,72 @@ def _generate_cg_orientation_preview(task_id: str, config: dict) -> dict:
     )
 
     half_thickness = float(config.get("half_thickness", 1.4))
-    key = _cg_orientation_cache_key(task_id, half_thickness)
     runner = _get_step_runner(task_id, "martini3-bilayer")
-    mapped = runner.load_system("cg_mapping")
-    if mapped is None:
-        raise FileNotFoundError("Martini mapping checkpoint is missing; run Map Protein first.")
-    module = CGOrientationModule()
-    module.validate_config(config)
-    method = str(config.get("method", "ppm")).lower()
+    from gmxbuilder.web.server_parts.viewer_data import checkpoint_stamp
 
-    with tempfile.TemporaryDirectory(prefix="gmxbuilder-cg-orient-preview-") as tmp:
-        root = Path(tmp)
-        if method == "ppm":
-            preview_config = dict(config)
-            preview_config.update(
-                {
-                    "_task_dir": str(root),
-                    "_step_dir": str(root / "steps" / "cg_orientation"),
-                }
+    module = CGOrientationModule()
+    method = str(config.get("method", "ppm")).lower()
+    module.optimizing = True
+    module.validate_config({**config, "method": "ppm"} if method == "tm_reference" else config)
+    directory = runner.step_dir("cg_mapping")
+    try:
+        stamp = checkpoint_stamp(directory)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            "Martini mapping checkpoint is missing; run Map Protein first."
+        ) from None
+    key = (task_id, json.dumps(stamp), half_thickness)
+    with _cg_orientation_preview_lock:
+        cached = _cg_orientation_preview_cache.get(key)
+    # A manual starting pose may have failed the automatic quality gate.
+    if cached and (method == "manual" or (method == "ppm" and cached.validated)):
+        reference = cached.reference
+        oriented, log = cached.system.copy(), list(cached.log)
+    else:
+        mapped = runner.load_system("cg_mapping")
+        if mapped is None:
+            raise FileNotFoundError("Martini mapping checkpoint is missing; run Map Protein first.")
+        reference = _orientation_preview.reference_id(mapped, half_thickness, True)
+        if method == "tm_reference":
+            oriented, log = mapped, []
+        elif method == "manual":
+            from gmxbuilder.modules.martini3_bilayer.orientation import apply_automatic_pose
+
+            oriented, log = mapped, []
+            oriented.metadata["cg_orientation"] = apply_automatic_pose(
+                oriented, half_thickness, manual_base=True
             )
-            result = module.execute(mapped, preview_config)
+            _cache_cg_automatic_pose(key, oriented, log, reference, validated=False)
+        else:
+            result = module.execute(mapped, dict(config))
             if not result.success:
                 raise RuntimeError("Martini orientation module reported failure")
-            oriented = result.system
-            log = list(result.log)
-            _cache_cg_automatic_pose(key, oriented, log)
-        else:
-            with _cg_orientation_preview_lock:
-                cached = _cg_orientation_preview_cache.get(key)
-                cached = (cached[0].copy(), list(cached[1])) if cached else None
-            if cached is None:
-                automatic_config = {
-                    "method": "ppm",
-                    "half_thickness": half_thickness,
-                    "_task_dir": str(root),
-                    "_step_dir": str(root / "steps" / "cg_orientation"),
-                }
-                automatic = module.execute(mapped, automatic_config)
-                if not automatic.success:
-                    raise RuntimeError("Martini orientation module reported failure")
-                oriented = automatic.system
-                log = list(automatic.log)
-                _cache_cg_automatic_pose(key, oriented, log)
-            else:
-                oriented, log = cached
-            base_metrics = dict(oriented.metadata.get("cg_orientation") or {})
-            metrics = apply_manual_adjustment(oriented, config, base_metrics)
-            oriented.metadata["cg_orientation"] = metrics
-            oriented.metadata["cg_orientation_method"] = "manual"
-            log.extend(
-                [
-                    "Applied interactive manual Martini orientation adjustment",
-                    f"Protein Z adjustment: {metrics['z_adjustment_nm']:.2f} nm",
-                    f"Protein tilt adjustment: {metrics['tilt_degrees']:.1f} degrees",
-                ]
+            oriented, log = result.system, list(result.log)
+            if method == "ppm":
+                _cache_cg_automatic_pose(key, oriented, log, reference, validated=True)
+
+    if method == "manual":
+        if "reference_id" in config and reference != config["reference_id"]:
+            raise ModuleConfigError(
+                "The structure or membrane thickness changed. Reload the preview."
             )
+        oriented.metadata["cg_orientation"] = apply_manual_adjustment(
+            oriented, config, oriented.metadata["cg_orientation"]
+        )
 
-        from gmxbuilder.modules.coarse_grained.common import write_cg_viewer_pdb
+    from gmxbuilder.modules.coarse_grained.common import write_cg_viewer_pdb
 
-        preview_path = root / "viewer.pdb"
+    with tempfile.TemporaryDirectory(prefix="gmxbuilder-cg-orient-preview-") as tmp:
+        preview_path = Path(tmp) / "viewer.pdb"
         write_cg_viewer_pdb(oriented, preview_path, task_dir=runner.task_dir)
         pdb = preview_path.read_text(encoding="utf-8")
+    if checkpoint_stamp(directory) != stamp:
+        raise ModuleConfigError("Mapping changed during preview. Reload the preview.")
 
     return {
         "status": "ok",
         "method": method,
+        "frame": _orientation_preview.frame_data(oriented, reference, True),
         "orientation": dict(oriented.metadata.get("cg_orientation") or {}),
         "oriented_pdb": pdb,
         "log": log,
@@ -1355,16 +1426,21 @@ def _filter_task_structure(task_id: str, data: dict) -> dict | JSONResponse:
             filtered_path,
             include_chains,
             exclude_resnames,
+            data.get("exclude_ion_ids", []),
         )
     except (ValueError, ParseError) as exc:
         return JSONResponse({"error": _redact_server_paths(exc)}, status_code=400)
 
-    if filtered_path.read_bytes() != previous:
+    if filtered_path.read_bytes() != previous or (
+        (task_manager.get_state(task_id) or {}).get("input_selection") or {}
+    ).get("exclude_ion_ids", []) != data.get("exclude_ion_ids", []):
         state = task_manager.get_state(task_id) or {}
         pipeline = (state.get("task_type") or {}).get("id") or state.get("task_type_id")
         runner = _get_step_runner(task_id, pipeline or "membrane-bilayer")
         runner.invalidate_downstream("input", include_current=True)
-        task_manager.update_state(task_id, {"steps_completed": [], "current_step": "input"})
+        task_manager.update_state(
+            task_id, {"steps_completed": [], "current_step": "input", "ion_restraints": []}
+        )
 
     task_manager.update_state(
         task_id,
@@ -1375,6 +1451,7 @@ def _filter_task_structure(task_id: str, data: dict) -> dict | JSONResponse:
             "input_selection": {
                 "include_chains": include_chains,
                 "exclude_resnames": sorted(exclude_resnames),
+                "exclude_ion_ids": data.get("exclude_ion_ids", []),
                 "source_name": src.name,
             },
         },
@@ -1455,9 +1532,14 @@ async def api_task_save_step(task_id: str, request: Request):
 
 
 @app.get("/api/task/{task_id}/resume")
-async def api_task_resume(task_id: str):
+async def api_task_resume(task_id: str, request: Request = None):
     """Return resumable state with a cached or bounded structure summary."""
     from gmxbuilder.modules.input.validation import INPUT_VALIDATION_VERSION
+    from gmxbuilder.web.server_parts.resume_summary import (
+        COMPACT_MEDIA_TYPE,
+        cached_summary,
+        compact_public_summary,
+    )
 
     task_id = _validate_task_id(task_id)
     state = task_manager.get_state(task_id)
@@ -1473,10 +1555,22 @@ async def api_task_resume(task_id: str):
 
     # Resume is already an admitted managed operation. Upgrade legacy summaries
     # here so subsequent status polls never deserialize scientific systems.
-    from gmxbuilder.core.checkpoint_status import refresh_status
+    from gmxbuilder.core.checkpoint_status import PENDING, RECHECK, refresh_status
 
+    recheck = []
     for step in get_pipeline_steps(task_type_id):
-        await _run_interactive(refresh_status, task_manager.get_task_dir(task_id) / "steps" / step)
+        directory = task_manager.get_task_dir(task_id) / "steps" / step
+        if (directory / PENDING).exists():
+            recheck.append(step)
+            continue
+        try:
+            await _run_interactive(refresh_status, directory)
+        except (ValueError, FileNotFoundError, zipfile.BadZipFile):
+            recheck.append(step)
+    if recheck:
+        state["checkpoint_error"] = RECHECK
+        state["checkpoint_recheck_steps"] = recheck
+        state["final_review"] = None
 
     # Reuse the immutable upload summary where possible.  Changed input-step
     # checkpoints and legacy tasks are parsed only in the bounded interactive
@@ -1485,6 +1579,7 @@ async def api_task_resume(task_id: str):
     input_viewer = task_manager.get_task_dir(task_id) / "steps" / "input" / "viewer.pdb"
     using_checkpoint = bool(
         not protein_free_cg
+        and "input" not in recheck
         and (input_viewer.parent / "system.npz").is_file()
         and (input_viewer.parent / "system.json").is_file()
         and not input_viewer.is_symlink()
@@ -1505,7 +1600,7 @@ async def api_task_resume(task_id: str):
                 not using_checkpoint
                 and isinstance(cached, dict)
                 and cached.get("source_name") == pdb_path.name
-                and cached.get("chain_identity_version") == 4
+                and cached.get("chain_identity_version") == 5
                 and (
                     (
                         _is_martini_task_type(task_type_id)
@@ -1535,6 +1630,10 @@ async def api_task_resume(task_id: str):
                         task_id, uploaded_name
                     )
                 summary = await _run_interactive(
+                    cached_summary,
+                    task_manager.get_task_dir(task_id),
+                    "checked",
+                    state.get("input_selection"),
                     summarize_resume_structure,
                     pdb_path,
                     limits,
@@ -1549,6 +1648,10 @@ async def api_task_resume(task_id: str):
             selection_source = task_manager.get_filter_source(task_id)
             if using_checkpoint and selection_source:
                 selection_summary = await _run_interactive(
+                    cached_summary,
+                    task_manager.get_task_dir(task_id),
+                    "selection",
+                    state.get("input_selection"),
                     summarize_resume_structure,
                     selection_source,
                     limits,
@@ -1616,11 +1719,10 @@ async def api_task_resume(task_id: str):
         state["input_check_required"] = True
     else:
         state["input_check_required"] = not runner.input_validation_current()
+    checkpoint_steps.difference_update(recheck)
     state["steps_completed"] = [name for name in visible_steps if name in checkpoint_steps]
     existing_zip = _authoritative_task_zip(task_id)
-    build_status = state.get("build_status")
-    if not isinstance(build_status, dict):
-        build_status = {}
+    build_status = _persisted_build_status(task_id, state)
     if existing_zip is not None and build_status.get("status") not in {
         "queued",
         "running",
@@ -1666,70 +1768,80 @@ async def api_task_resume(task_id: str):
     state["resume_step"] = resume_step
     state["resume_step_number"] = resume_index + 1
     state["resume_url"] = f"/{route_slug}/Step{resume_index + 1}"
-    return _public_task_state(state)
+    public = _public_task_state(state)
+    if request is not None and request.headers.get("accept") == COMPACT_MEDIA_TYPE:
+        compact_public_summary(public)
+    return public
 
 
 @app.get("/api/task/{task_id}/download")
 async def api_task_download(task_id: str):
-    """Download the build output ZIP for a task (works post-restart too)."""
+    """Serve the same verified package through every supported download alias."""
     task_id = _validate_task_id(task_id)
     if task_manager.get_state(task_id) is None:
         return JSONResponse({"error": "Task not found or expired"}, status_code=404)
-    output_dir = task_manager.get_output_dir(task_id)
-
-    # The checked build is authoritative. Never let a larger legacy archive
-    # shadow the current steps/export package.
-    zip_path = _authoritative_task_zip(task_id)
-    if zip_path is not None:
-        filename = f"gmxbuilder_{task_id}.zip"
-        return FileResponse(str(zip_path), media_type="application/zip", filename=filename)
-
-    # Fallback: create ZIP from output files recursively
-    files = list(output_dir.rglob("*"))
-    if not files:
-        return JSONResponse({"error": "No output files available"}, status_code=404)
-    fallback = output_dir / "gmxbuilder_output.zip"
-    with zipfile.ZipFile(fallback, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in files:
-            if f.is_file() and f.suffix != ".zip":
-                z.write(f, f.relative_to(output_dir))
-    return FileResponse(
-        str(fallback), media_type="application/zip", filename=f"gmxbuilder_{task_id}.zip"
-    )
+    path = _authoritative_task_zip(task_id)
+    if path is None:
+        return JSONResponse({"error": "No completed package is available"}, status_code=404)
+    if not (path.parent / VALIDATED_ARCHIVE_NAME).is_file():
+        try:
+            path = await _run_interactive(
+                portable_legacy_download, path, task_manager.get_task_dir(task_id)
+            )
+        except (OSError, ValueError, zipfile.BadZipFile):
+            return JSONResponse(
+                {"error": "The retained package needs review before download"}, status_code=409
+            )
+    try:
+        return ArchiveDownload(path)
+    except FileNotFoundError:
+        return JSONResponse({"error": "Package changed; reload the task"}, status_code=409)
 
 
 @app.get("/api/build/{task_id}/log")
 async def api_build_log(task_id: str, since: int = 0):
     """Return build log lines since the given index (for polling)."""
     task_id = _validate_task_id(task_id)
+    state = task_manager.get_state(task_id)
+    if state is None:
+        return JSONResponse({"error": "Task not found or expired"}, status_code=404)
+    build = _build_status(task_id, state)
     with _build_logs_lock:
         lines = list(_build_logs.get(task_id, []))
+    if not lines:
+        lines = (build.get("result") or {}).get("log") or []
+        if not lines and build.get("error"):
+            lines = [build["error"]]
     new_lines = [_redact_server_paths(line) for line in lines[since:]]
-    with _tasks_lock:
-        task_status = _tasks.get(task_id, {}).get("status")
-    return {"lines": new_lines, "total": len(lines), "done": task_status in ("completed", "failed")}
+    return {
+        "lines": new_lines,
+        "total": len(lines),
+        "done": build["status"] in ("completed", "failed"),
+    }
+
+
+_list_capacity = anyio.CapacityLimiter(2)
+
+
+def _task_list_response(offset, limit):
+    rows, next_offset = task_manager.list_summaries(offset, limit)
+    headers = {"X-Next-Offset": str(next_offset)} if next_offset is not None else {}
+    return JSONResponse(rows, headers=headers)
 
 
 @app.get("/api/tasks")
-async def api_task_list(request: Request):
-    """List active tasks (protected — requires X-Admin-Token header)."""
+async def api_task_list(
+    request: Request,
+    offset: int = Query(0, ge=0),
+    limit: int | None = Query(None, ge=1, le=500),
+):
+    """List active tasks. Use limit and X-Next-Offset to bound each page."""
     if not _is_admin_request(request):
         return JSONResponse({"error": "Forbidden"}, status_code=403)
-    tasks = []
-    for d in sorted(task_manager.root.iterdir()):
-        if d.is_dir() and not d.name.startswith("_"):
-            state = task_manager.get_state(d.name)
-            if state:
-                tasks.append(
-                    {
-                        "task_id": state["task_id"],
-                        "filename": state.get("filename", ""),
-                        "current_step": state.get("current_step", ""),
-                        "created_at": state.get("created_at", ""),
-                        "expires_at": state.get("expires_at", ""),
-                    }
-                )
-    return tasks
+    # Directory I/O and full-response encoding both belong off the event loop.
+    return await anyio.to_thread.run_sync(
+        _task_list_response, offset, limit, limiter=_list_capacity
+    )
 
 
 def _offline_lipid_request_response() -> JSONResponse:
@@ -1755,10 +1867,10 @@ async def api_build_lipid_library(request: Request):
 
 
 @app.get("/api/lipid-library-list")
-async def api_lipid_library_list():
+async def api_lipid_library_list(request: Request):
     from gmxbuilder.web.server_parts.option_catalog import get_catalog
 
-    return JSONResponse(get_catalog().read(), headers={"Cache-Control": "no-store"})
+    return get_catalog().read(http=True, validator=request.headers.get("if-none-match"))
 
 
 @app.get("/api/lipid-library-status")
@@ -2316,11 +2428,13 @@ async def api_apply_modifications(request: Request):
 
 
 @app.get("/api/options")
-async def api_options():
+async def api_options(request: Request):
     """Return all available choices for the UI dropdowns."""
     from gmxbuilder.web.server_parts.option_catalog import get_catalog
 
-    return get_catalog().read(options=True)
+    return get_catalog().read(
+        options=True, http=True, validator=request.headers.get("if-none-match")
+    )
 
 
 @app.post("/api/forcefield-compatibility/{task_id}")
@@ -2418,23 +2532,40 @@ async def api_ligand_charge_suggestions(task_id: str, request: Request):
     try:
         from gmxbuilder.modules.forcefield.compatibility import molecule_groups
         from gmxbuilder.modules.forcefield.gaff_backend import estimate_gaff_net_charge
+        from gmxbuilder.web.server_parts.ligand_chemistry import trusted_config
 
-        system = System.load_checkpoint(checkpoint)
-        groups = molecule_groups(system)
+        selections = trusted_config(task_id, data, task_manager, _validate_task_resource)
+        smiles = selections.get("charmm_compat_smiles", {})
+        if not isinstance(smiles, dict) or any(
+            not isinstance(v, str) or len(v) > 4096 for v in smiles.values()
+        ):
+            raise ValueError("Invalid SMILES inputs")
 
         def compute() -> dict:
+            system = System.load_checkpoint(checkpoint)
+            groups = molecule_groups(system)
             suggestions = {}
             for name, instances in groups.items():
-                estimates = [
-                    estimate_gaff_net_charge(name, system.structure, indices, target_pH)
-                    for indices in instances
-                ]
-                charges = {estimate.net_charge for estimate in estimates}
-                if len(charges) != 1:
-                    suggestions[name] = {
-                        "status": "ambiguous",
-                        "error": "Molecule instances produced different charge estimates",
-                    }
+                try:
+                    if name in smiles and not smiles[name].strip():
+                        raise ValueError(
+                            f"Enter a SMILES for {name}, or select automatic identification"
+                        )
+                    estimates = [
+                        estimate_gaff_net_charge(
+                            name,
+                            system.structure,
+                            indices,
+                            target_pH,
+                            smiles=smiles.get(name, "").strip(),
+                            mol2_path=selections["charmm_compat_mol2"].get(name),
+                        )
+                        for indices in instances
+                    ]
+                    if len({(e.mapped_smiles, e.net_charge) for e in estimates}) != 1:
+                        raise ValueError("Conflicting states or maps. Use separate residue names.")
+                except (ValueError, ModuleConfigError, RuntimeError, OSError) as exc:
+                    suggestions[name] = {"status": "needs_input", "error": str(exc)}
                     continue
                 estimate = estimates[0]
                 suggestions[name] = {
@@ -2445,7 +2576,9 @@ async def api_ligand_charge_suggestions(task_id: str, request: Request):
                     "atom_count": estimate.atom_count,
                     "method": estimate.method,
                     "warning": (
-                        "Coordinate-derived bond orders and protonation are a suggestion; "
+                        "Explicit ligand state selected. pH does not modify it."
+                        if name in smiles or name in selections["charmm_compat_mol2"]
+                        else "Coordinate-derived bond orders and protonation are a suggestion; "
                         "verify unusual chemistry, metals, and covalent cofactors manually."
                     ),
                 }
@@ -2472,10 +2605,40 @@ async def api_ligand_chemistry(task_id: str, request: Request):
         data = await _json_object(request)
         if not isinstance(data, dict):
             raise ValueError("Request must be a JSON object")
+        if data.get("backend") == "cgenff_prepare":
+            from gmxbuilder.web.server_parts.ligand_chemistry import download_cgenff
+
+            config = trusted_config(
+                task_id,
+                {"ligand_pH": data.get("ligand_pH", 7.0)},
+                task_manager,
+                _validate_task_resource,
+            )
+            return await _run_interactive(
+                download_cgenff, checkpoint, str(data.get("ligand_name", "")).upper(), config
+            )
+        if data.get("backend") == "cgenff":
+            from gmxbuilder.web.server_parts.ligand_chemistry import review_cgenff
+
+            name = str(data.get("ligand_name", "")).upper()
+            uploads = (task_manager.get_state(task_id) or {}).get("cgenff_uploads") or {}
+            package = uploads.get(name)
+            paths = _task_resource_helpers.cgenff_input_paths(task_id, name, package)
+            if not paths or package.get("force_field") != data.get("force_field"):
+                raise ValueError("Upload a matching CGenFF package first")
+            review = await _run_interactive(
+                review_cgenff,
+                checkpoint,
+                name,
+                package["force_field"],
+                paths,
+                data.get("ligand_pH", 7.0),
+            )
+            return {"review": review}
         config = trusted_config(task_id, data, task_manager, _validate_task_resource)
         records = await _run_interactive(preview, checkpoint, config)
         return {"ligands": records, "pH": config.get("ligand_pH", 7.0)}
-    except (ValueError, OSError, KeyError) as exc:
+    except (ValueError, OSError, KeyError, ModuleConfigError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
@@ -2527,10 +2690,13 @@ async def api_ligand_chemistry_upload(
         if not record or record["status"] != "ok":
             raise ValueError((record or {}).get("error", "No retained ligand with that name"))
         temporary.replace(path)
-        state = task_manager.get_state(task_id) or {}
-        uploads = dict(state.get("ligand_chemistry_uploads") or {})
-        uploads[name] = {"file": path.name, "sha256": digest, "smiles": record["smiles"]}
-        task_manager.update_state(task_id, {"ligand_chemistry_uploads": uploads})
+        if not task_manager.save_ligand_upload(
+            task_id,
+            "ligand_chemistry_uploads",
+            name,
+            {"file": path.name, "sha256": digest, "smiles": record["smiles"]},
+        ):
+            return JSONResponse({"error": "Task not found or expired"}, status_code=404)
         return {"ready": True, "smiles": record["smiles"], "sha256": digest}
     except (ValueError, OSError, KeyError, ModuleConfigError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -2555,6 +2721,7 @@ async def api_cgenff_upload(
     force_field: str = Form(...),
     mol2_file: UploadFile = File(...),
     str_file: UploadFile = File(...),
+    ligand_pH: float = Form(7.0),
 ):
     """Validate and persist one matching ParamChem MOL2/STR package."""
     task_id = _validate_task_id(task_id)
@@ -2595,40 +2762,23 @@ async def api_cgenff_upload(
     str_content = await str_file.read(maximum + 1)
     if len(mol2_content) > maximum or len(str_content) > maximum:
         return JSONResponse({"error": "Each CGenFF file must be 10 MB or smaller"}, status_code=413)
-    package_dir = task_manager.get_task_dir(task_id) / "cgenff" / name
-    package_dir.mkdir(parents=True, exist_ok=True)
-    mol2_path = package_dir / f"{name}.mol2"
-    stream_path = package_dir / f"{name}.str"
-    mol2_path.write_bytes(mol2_content)
-    stream_path.write_bytes(str_content)
-    try:
-        from gmxbuilder.modules.forcefield.cgenff_import import prepare_cgenff_molecule
+    from gmxbuilder.web.server_parts.ligand_chemistry import store_cgenff_upload
 
-        template = await _run_interactive(
-            prepare_cgenff_molecule,
+    try:
+        template, review = await _run_interactive(
+            store_cgenff_upload,
+            task_manager,
+            task_id,
             name,
-            mol2_path,
-            stream_path,
             selected_ff,
-            package_dir / "generated",
+            mol2_content,
+            str_content,
+            ligand_pH,
         )
     except WorkQueueFull:
-        mol2_path.unlink(missing_ok=True)
-        stream_path.unlink(missing_ok=True)
         raise
     except (ModuleConfigError, OSError, ValueError) as exc:
-        mol2_path.unlink(missing_ok=True)
-        stream_path.unlink(missing_ok=True)
         return JSONResponse({"error": str(exc)}, status_code=400)
-    uploads = dict(state.get("cgenff_uploads", {}))
-    uploads[name] = {
-        "mol2_file": mol2_path.name,
-        "str_file": stream_path.name,
-        "force_field": selected_ff,
-        "cgenff_version": template.cgenff_version,
-        "maximum_penalty": template.maximum_penalty,
-    }
-    task_manager.update_state(task_id, {"cgenff_uploads": uploads})
     warning = None
     if template.maximum_penalty is not None:
         if template.maximum_penalty >= 50:
@@ -2646,6 +2796,7 @@ async def api_cgenff_upload(
         "ligand_name": name,
         "force_field": selected_ff,
         "ready": True,
+        "review": review,
         "cgenff_version": template.cgenff_version,
         "maximum_penalty": template.maximum_penalty,
         "warning": warning,
@@ -2747,74 +2898,90 @@ async def api_upload_pdb(
     else:
         task = task_manager.create_task(original_filename)
         task_id = task["task_id"]
-    uploaded_path = task_manager.save_uploaded_pdb(task_id, stored_name, content)
-    try:
-        summary = await _run_interactive(
-            process_uploaded_structure,
-            uploaded_path,
-            task_manager.get_task_dir(task_id),
-            structure_format,
-            format_warnings,
-            limits,
-            _filter_pdb_for_display,
-            _extract_sequences,
-            PDBInputModule._PROTEIN_RESNAMES,
-            not _is_martini_task_type(task_type),
-        )
-        validation = summary["validation"]
-        if not validation["valid"]:
-            return JSONResponse(
+
+    def publish():
+        directory = task_manager.get_task_dir(task_id)
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".upload-") as temporary:
+            staging = Path(temporary)
+            uploaded_path = task_manager.write_upload(staging, stored_name, content)
+            summary = process_uploaded_structure(
+                uploaded_path,
+                staging,
+                structure_format,
+                format_warnings,
+                limits,
+                _filter_pdb_for_display,
+                _extract_sequences,
+                PDBInputModule._PROTEIN_RESNAMES,
+                not _is_martini_task_type(task_type),
+            )
+            validation = summary["validation"]
+            if not validation["valid"]:
+                return JSONResponse(
+                    {
+                        "error": "PDB validation failed",
+                        "validation_errors": validation["errors"],
+                        "validation_warnings": validation["warnings"],
+                    },
+                    status_code=400,
+                )
+
+            cached_summary = {
+                key: summary[key]
+                for key in (
+                    "chain_identity_version",
+                    "input_status",
+                    "cell_info",
+                    "atom_counts_by_resname",
+                    "residue_counts_by_resname",
+                    "chain_mapping",
+                    "num_atoms",
+                    "residues",
+                    "protein_residues",
+                    "chains",
+                    "box_nm",
+                    "sequences",
+                    "small_molecules",
+                    "input_source_metadata",
+                    "input_validation",
+                )
+            }
+            cached_summary["source_name"] = uploaded_path.name
+            cached_summary["validation"] = validation
+
+            task_manager.publish_structure_upload(
+                task_id,
+                staging,
                 {
-                    "error": "PDB validation failed",
-                    "validation_errors": validation["errors"],
-                    "validation_warnings": validation["warnings"],
-                },
-                status_code=400,
-            )
-
-        cached_summary = {
-            key: summary[key]
-            for key in (
-                "chain_identity_version",
-                "input_status",
-                "cell_info",
-                "atom_counts_by_resname",
-                "residue_counts_by_resname",
-                "chain_mapping",
-                "num_atoms",
-                "residues",
-                "protein_residues",
-                "chains",
-                "box_nm",
-                "sequences",
-                "small_molecules",
-                "input_source_metadata",
-                "input_validation",
-            )
-        }
-        cached_summary["source_name"] = uploaded_path.name
-        cached_summary["validation"] = validation
-
-        task_manager.update_state(
-            task_id,
-            {
-                "task_type": task_type_detail,
-                "task_type_id": task_type,
-                "uploaded_structure_name": uploaded_path.name,
-                "uploaded_structure_format": structure_format,
-                "pdb_info": {
                     "filename": original_filename,
-                    "num_atoms": summary["num_atoms"],
-                    "chains": summary["chains"],
-                    "box_nm": summary["box_nm"],
-                    "small_molecules": summary["small_molecules"],
+                    "task_type": task_type_detail,
+                    "task_type_id": task_type,
+                    "uploaded_structure_name": uploaded_path.name,
+                    "uploaded_structure_format": structure_format,
+                    "pdb_info": {
+                        "filename": original_filename,
+                        "num_atoms": summary["num_atoms"],
+                        "chains": summary["chains"],
+                        "box_nm": summary["box_nm"],
+                        "small_molecules": summary["small_molecules"],
+                    },
+                    "structure_summary": cached_summary,
+                    "input_source_metadata": summary["input_source_metadata"],
+                    "current_step": "input",
                 },
-                "structure_summary": cached_summary,
-                "input_source_metadata": summary["input_source_metadata"],
-                "current_step": "input",
-            },
-        )
+            )
 
+            return summary
+
+    try:
+        summary = await _run_task_write(task_id, publish)
+        if isinstance(summary, JSONResponse):
+            return summary
+        validation = summary["validation"]
+        with _tasks_lock:
+            _tasks.pop(task_id, None)
+        with _build_logs_lock:
+            _build_logs.pop(task_id, None)
         if not _is_martini_task_type(task_type):
             try:
                 analysis_path = _resolve_propka_pdb_path(task_id)
@@ -2926,6 +3093,14 @@ def _typical_build_seconds(threads: int | None = None) -> float:
     return _median([duration for duration, _used in samples])
 
 
+def _build_thread_grant(running_tasks: int) -> int:
+    if is_worker():
+        # Each managed process serves one operation. Its local task count
+        # cannot describe the other workers sharing this installation.
+        return current_task_threads()
+    return task_thread_allocation(running_tasks)
+
+
 def _queue_estimate(position: int) -> dict[str, object]:
     """Estimate when a one-based queued position can acquire a task slot."""
     now = time.time()
@@ -2975,6 +3150,12 @@ def _persist_build_status(task_id: str, status: str, **details: object) -> None:
         "updated_at": datetime.now(timezone.utc).isoformat(),
         **details,
     }
+    if is_worker():
+        payload["operation_id"] = os.environ["GMXBUILDER_OPERATION_ID"]
+    elif _resources is not None:
+        operation = _resources.queue.latest_build(task_id)
+        if operation and operation["status"] == "running":
+            payload["operation_id"] = operation["id"]
     task_manager.update_state(task_id, {"build_status": payload})
 
 
@@ -3019,7 +3200,7 @@ async def _consume_queue():
                         continue
                     _building_tasks.add(task_id)
                     _build_started_at[task_id] = time.time()
-                    _build_threads[task_id] = task_thread_allocation(len(_building_tasks))
+                    _build_threads[task_id] = _build_thread_grant(len(_building_tasks))
                     active_count = len(_building_tasks)
             waited_seconds = max(0, int(time.time() - enqueued_at))
             _persist_build_status(
@@ -3080,10 +3261,85 @@ def _update_queue_positions():
         )
 
 
+def _build_progress_sink(task_id: str, started_at: str | None):
+    """Publish small atomic snapshots for the coordinator and in-process clients."""
+    from gmxbuilder.core.checkpoint_status import atomic_json
+
+    def publish(fraction: float, phase: str) -> None:
+        snapshot = {"progress": 20 + round(74 * fraction), "phase": phase}
+        with _tasks_lock:
+            current = _tasks.get(task_id)
+            if not current or current.get("status") != "running":
+                return
+            current.update(snapshot)
+        if started_at:
+            atomic_json(
+                task_manager.get_task_dir(task_id) / ".build-progress.json",
+                {"started_at": started_at, **snapshot},
+            )
+
+    return publish
+
+
+def _running_build_progress(task_id: str, started_at: str | None) -> dict:
+    """An isolated worker owns the build. Ignore previous attempts and partial reads."""
+    from gmxbuilder.core.checkpoint_status import read_json
+
+    if started_at:
+        try:
+            data = read_json(task_manager.get_task_dir(task_id) / ".build-progress.json")
+            if isinstance(data, dict) and data.get("started_at") == started_at:
+                return {"progress": data["progress"], "phase": data["phase"]}
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return {}
+
+
 @app.get("/api/build/{task_id}/queue-status")
 async def api_build_queue_status(task_id: str):
     """Return the queue position for a waiting build (or null if not queued)."""
     task_id = _validate_task_id(task_id)
+    state = task_manager.get_state(task_id)
+    if state is None:
+        return JSONResponse({"error": "Task not found or expired"}, status_code=404)
+    return _build_status(task_id, state)
+
+
+def _persisted_build_status(task_id, state):
+    persisted = state.get("build_status")
+    if not isinstance(persisted, dict):
+        persisted = {}
+    operation_id = persisted.get("operation_id")
+    if not persisted or persisted.get("status") in {"queued", "running"}:
+        queue = _resources.queue if _resources else None
+        if queue is None and is_worker() and managed_root():
+            from gmxbuilder.web.resource_queue import ResourceQueue
+
+            queue = ResourceQueue(managed_root() / ".control" / "queue.sqlite3")
+        if queue is None:
+            return dict(persisted)
+        if operation_id:
+            operation = queue.get(operation_id)
+        elif not persisted:
+            operation = queue.latest_build(task_id)
+        else:
+            # A legacy unbound attempt must not inherit a later attempt's failure.
+            return dict(persisted)
+        if (
+            operation
+            and operation["task_id"] == task_id
+            and operation["kind"] == "build"
+            and operation["status"] in {"failed", "cancelled"}
+        ):
+            return {
+                "status": "failed",
+                "operation_id": operation["id"],
+                "error": _redact_server_paths(operation["error"]),
+            }
+    return dict(persisted)
+
+
+def _build_status(task_id, state):
     queue_position = None
     with _queue_lock:
         for pos, (tid, _) in enumerate(_build_queue):
@@ -3108,11 +3364,16 @@ async def api_build_queue_status(task_id: str):
             return {
                 "status": "running",
                 "progress": t.get("progress"),
+                "phase": t.get("phase"),
                 "task_id": task_id,
             }
-    state = task_manager.get_state(task_id) or {}
-    persisted = state.get("build_status") or {}
-    if persisted.get("status") in {"queued", "running", "completed", "failed"}:
+    persisted = _persisted_build_status(task_id, state)
+    if persisted.get("status") == "failed":
+        persisted["error"] = _redact_server_paths(persisted.get("error") or "Build failed.")
+    if persisted.get("status") == "running":
+        snapshot = _running_build_progress(task_id, persisted.get("started_at"))
+        return {"task_id": task_id, **persisted, **snapshot}
+    if persisted.get("status") in {"queued", "completed", "failed"}:
         return {"task_id": task_id, **persisted}
     return {"status": "not_queued"}
 
@@ -3178,9 +3439,19 @@ async def api_build(request: Request):
             status_code=409,
         )
     try:
+        from gmxbuilder.modules.export.replicas import replica_count
         from gmxbuilder.runtime.hardware import normalize_simulation_hardware
 
-        execution = normalize_simulation_hardware(execution)
+        export_config = modules.setdefault("export", {})
+        if not isinstance(export_config, dict):
+            raise ValueError("export settings must be an object")
+        count = replica_count(export_config)
+        from gmxbuilder.modules.ions.structural import checked_ids
+
+        restraints = checked_ids(export_config.get("ion_restraints", []))
+        if restraints and _is_martini_task_type(persisted_task_type):
+            raise ValueError("Individual ion restraints require an all-atom system")
+        execution = normalize_simulation_hardware(execution, replicas=count > 1)
         if _is_martini_task_type(persisted_task_type):
             from gmxbuilder.modules.coarse_grained.protocol import normalize_protocol
 
@@ -3189,14 +3460,15 @@ async def api_build(request: Request):
                 raise ValueError("Final CG System Check is missing")
             has_membrane = checked.metadata.get("cg_environment") == "bilayer"
             simparams = normalize_protocol(simparams, has_membrane=has_membrane)
+            if export_config.get("replica_equilibration") == "shared" and not (
+                simparams["equilibration_1"] or simparams["equilibration_2"]
+            ):
+                raise ValueError("Enable an equilibration stage before branching into production")
             include_solvent = bool(
                 (checked.metadata.get("cg_solvation_config") or {}).get("include_solvent", True)
             )
-            export_config = modules.setdefault("export", {})
-            if not isinstance(export_config, dict):
-                raise ValueError("export settings must be an object")
             export_config["write_mdp"] = include_solvent
-            export_config["execution_hardware"] = execution
+            replica_count(export_config)
         else:
             forcefield_config = modules.get("forcefield", {})
             if not isinstance(forcefield_config, dict):
@@ -3219,10 +3491,11 @@ async def api_build(request: Request):
                 "has_membrane": persisted_task_type in {"membrane-bilayer", "pure-membrane"},
             }
             simparams = MDPWriter.normalize_simulation_config(simparams, simulation_context)
-            export_config = modules.setdefault("export", {})
-            if not isinstance(export_config, dict):
-                raise ValueError("export settings must be an object")
-            export_config["execution_hardware"] = execution
+            if restraints and sum(st.get("enabled", True) for st in simparams["eq_stages"]) < 2:
+                raise ValueError(
+                    "Enable at least two equilibration stages for ion restraint release"
+                )
+        export_config["execution_hardware"] = execution
     except (ModuleConfigError, TypeError, ValueError) as exc:
         return JSONResponse({"error": f"Invalid simulation parameters: {exc}"}, status_code=400)
     modules["simparams"] = simparams
@@ -3237,6 +3510,11 @@ async def api_build(request: Request):
         )
         if "solvation" not in modules:
             include_solvent = False
+        if count > 1 and not include_solvent:
+            return JSONResponse(
+                {"error": "Independent replicas require a solvated simulation package"},
+                status_code=400,
+            )
         source_step = "ions" if include_solvent else "membrane"
     if not runner.has_checkpoint(source_step):
         return JSONResponse(
@@ -3259,16 +3537,22 @@ async def api_build(request: Request):
     data["task_type"] = persisted_task_type
     data["source_step"] = source_step
     data["confirmed_revision"] = state["final_review"]["revision"]
-    task_manager.update_state(
-        task_id,
-        {
-            "simparams": simparams,
-            "step_simparams_config": simparams,
-            "execution": execution,
-            "step_execution_config": execution,
-            "current_step": "simparams",
-        },
-    )
+
+    def save_request():
+        task_manager.save_build_request(task_id, data)
+        task_manager.update_state(
+            task_id,
+            {
+                "simparams": simparams,
+                "step_simparams_config": simparams,
+                "execution": execution,
+                "step_execution_config": execution,
+                "replica_count": count,
+                "ion_restraints": sorted(restraints),
+                "replica_equilibration": export_config.get("replica_equilibration", "independent"),
+                "current_step": "simparams",
+            },
+        )
 
     queue_pos = None
     already_queued = False
@@ -3296,11 +3580,11 @@ async def api_build(request: Request):
             acquired = _build_semaphore.acquire(blocking=False)
             if acquired:
                 try:
-                    task_manager.save_build_request(task_id, data)
+                    save_request()
                     with _tasks_lock:
                         _building_tasks.add(task_id)
                         _build_started_at[task_id] = time.time()
-                        _build_threads[task_id] = task_thread_allocation(len(_building_tasks))
+                        _build_threads[task_id] = _build_thread_grant(len(_building_tasks))
                         _tasks[task_id] = {
                             "status": "running",
                             "progress": 0,
@@ -3316,7 +3600,7 @@ async def api_build(request: Request):
                     if len(_build_queue) >= _MAX_QUEUED_BUILDS:
                         queue_full = True
                     else:
-                        task_manager.save_build_request(task_id, data)
+                        save_request()
                         _build_queue.append((task_id, data))
                         _queue_enqueued_at[task_id] = time.time()
                         queue_pos = len(_build_queue)
@@ -3398,7 +3682,7 @@ async def api_build(request: Request):
         {
             "status": "started",
             "task_id": task_id,
-            "message": "Build started. Poll /api/build/{task_id}/log for progress.",
+            "message": f"Build started. Poll /api/build/{task_id}/queue-status for progress.",
         }
     )
 
@@ -3506,26 +3790,32 @@ def _run_build_body(data: dict[str, Any], task_id: str) -> dict:
             else task_custom_lipid_scope(task_manager.get_task_dir(task_id))
         )
         with task_manager.active_task(task_id), lipid_scope:
+            from gmxbuilder.pipeline.progress import module_progress_scope
             from gmxbuilder.web.server_parts.viewer_data import require_final_review
 
-            require_final_review(
-                task_manager.get_state(task_id) or {},
-                runner.step_dir(source_step),
-                data.get("confirmed_revision"),
-            )
-            result = runner.finalize_from_checkpoint(
-                source_step,
-                topology_config=dict(modules_config.get("topology") or {}),
-                structure_config=modules_config.get("structure"),
-                export_config=export_config,
-                simparams=simparams,
-            )
+            state = task_manager.get_state(task_id) or {}
+
+            def validate_source(directory):
+                require_final_review(
+                    task_manager.get_state(task_id) or {}, directory, data.get("confirmed_revision")
+                )
+
+            started_at = (state.get("build_status") or {}).get("started_at")
+            with module_progress_scope(_build_progress_sink(task_id, started_at)):
+                result = runner.finalize_from_checkpoint(
+                    source_step,
+                    validate_source=validate_source,
+                    topology_config=dict(modules_config.get("topology") or {}),
+                    structure_config=modules_config.get("structure"),
+                    export_config=export_config,
+                    simparams=simparams,
+                )
         if result["status"] != "ok":
             raise RuntimeError(result.get("error", "Finalization failed"))
         system = result.pop("system")
 
         with _tasks_lock:
-            _tasks[task_id]["progress"] = 95
+            _tasks[task_id].update(progress=95, phase="Verifying the package")
         with _build_logs_lock:
             _build_logs[task_id].extend(result["log"])
             _build_logs[task_id].append(f"✓ Package complete: {system.num_atoms:,} atoms")
@@ -3562,14 +3852,17 @@ def _run_build_body(data: dict[str, Any], task_id: str) -> dict:
 @app.get("/api/status/{task_id}")
 async def api_status(task_id: str):
     task_id = _validate_task_id(task_id)
-    t = _tasks.get(task_id)
-    if t is None:
+    state = task_manager.get_state(task_id)
+    if state is None:
+        return JSONResponse({"error": "Task not found or expired"}, status_code=404)
+    t = _build_status(task_id, state)
+    if t["status"] == "not_queued":
         return JSONResponse({"error": "Task not found"}, status_code=404)
     return JSONResponse(
         {
             "task_id": task_id,
             "status": t["status"],
-            "progress": t["progress"],
+            "progress": t.get("progress", 100 if t["status"] == "completed" else 0),
             "error": (_redact_server_paths(t.get("error")) if t.get("error") is not None else None),
         }
     )
@@ -3577,23 +3870,7 @@ async def api_status(task_id: str):
 
 @app.get("/api/download/{task_id}")
 async def api_download(task_id: str):
-    task_id = _validate_task_id(task_id)
-    state = task_manager.get_state(task_id)
-    if state is None:
-        return JSONResponse({"error": "Task not found or expired"}, status_code=404)
-    t = _tasks.get(task_id)
-    ready = t is not None and t.get("status") == "completed"
-    if not ready:
-        persisted = state.get("build_status") or {}
-        ready = isinstance(persisted, dict) and persisted.get("status") == "completed"
-    if not ready:
-        return JSONResponse({"error": "Task not ready or not found"}, status_code=404)
-    zip_path = _authoritative_task_zip(task_id)
-    if zip_path is None or not zip_path.exists():
-        return JSONResponse({"error": "ZIP file not found on disk"}, status_code=404)
-    return FileResponse(
-        str(zip_path), media_type="application/zip", filename=f"gmxbuilder_{task_id}.zip"
-    )
+    return await api_task_download(task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -3716,6 +3993,12 @@ async def api_steps_status(task_id: str):
                 "preview_available": preview_available,
                 "confirmed": confirmed,
                 "membrane_metrics": membrane_metrics,
+                "orientation_quality": summary.get("orientation_quality")
+                if summary and s in {"orient", "cg_orientation"}
+                else None,
+                "solvation_metrics": summary.get("solvation_metrics")
+                if s == "solvation" and summary
+                else None,
                 "summary_pending": has_checkpoint and summary is None,
             }
         )
@@ -3835,7 +4118,7 @@ async def api_run_step(task_id: str, step_name: str, request: Request):
 
         config = dict(config)
         config.pop("_ligand_source_path", None)
-        if str(config.get("ligand_ff", "")).lower() == "charmm_compat":
+        if str(config.get("ligand_ff", "")).lower() in {"charmm_compat", "gaff2"}:
             try:
                 config = trusted_config(task_id, config, task_manager, _validate_task_resource)
             except (ValueError, OSError) as exc:
@@ -3848,31 +4131,13 @@ async def api_run_step(task_id: str, step_name: str, request: Request):
     if step_name == "forcefield" and str(config.get("ligand_ff", "")).lower() == "cgenff":
         selected_ff = str(config.get("name", "")).lower()
         trusted_packages = {}
-        expected_root = (task_manager.get_task_dir(task_id) / "cgenff").resolve()
         for name, package in (task_state.get("cgenff_uploads", {}) or {}).items():
             if not isinstance(package, dict) or package.get("force_field") != selected_ff:
                 continue
-            package_root = (expected_root / str(name).upper()).resolve()
-            mol2_value = package.get("mol2_file") or package.get("mol2_path", "")
-            str_value = package.get("str_file") or package.get("str_path", "")
-            mol2_candidate = Path(str(mol2_value))
-            str_candidate = Path(str(str_value))
-            if not mol2_candidate.is_absolute():
-                mol2_candidate = package_root / mol2_candidate.name
-            if not str_candidate.is_absolute():
-                str_candidate = package_root / str_candidate.name
-            try:
-                mol2_path = _validate_task_resource(task_id, mol2_candidate)
-                str_path = _validate_task_resource(task_id, str_candidate)
-            except ValueError:
-                continue
-            if package_root not in mol2_path.parents or package_root not in str_path.parents:
-                continue
-            if mol2_path.is_file() and str_path.is_file():
-                trusted_packages[str(name).upper()] = {
-                    "mol2_path": str(mol2_path),
-                    "str_path": str(str_path),
-                }
+            name = str(name).upper()
+            paths = _task_resource_helpers.cgenff_input_paths(task_id, name, package)
+            if paths is not None:
+                trusted_packages[name] = paths
         config = dict(config)
         config["cgenff_parameters"] = trusted_packages
 
@@ -3984,6 +4249,45 @@ async def api_run_step(task_id: str, step_name: str, request: Request):
                 os.environ["GMXBUILDER_OPERATION_ID"], progress=published
             )
 
+    def _commit_step(result):
+        # A cancelled request may leave its running thread intact. Publish
+        # configuration and revoke stale review before releasing admission.
+        state_update = {
+            "current_step": step_name,
+            f"step_{step_name}_config": config,
+        }
+        if step_name == "input":
+            state_update["input_fragment_choices"] = list(
+                (result.get("metrics", {}).get("input_summary") or {}).get("fragment_choices", [])
+            )
+            state_update["input_modifications"] = dict(
+                (result.get("metrics") or {}).get("input_modifications") or {}
+            )
+            state_update["input_sequences"] = list(
+                (result.get("metrics") or {}).get("input_sequences") or []
+            )
+        if step_name == "structure":
+            state_update["modification_geometry"] = list(
+                (result.get("metrics") or {}).get("modification_geometry") or []
+            )
+        if step_name == "orient":
+            saved_orientation = dict((result.get("metrics") or {}).get("orientation") or {})
+            saved_orientation["method"] = config.get("method", "ppm")
+            state_update["orient"] = saved_orientation
+        if step_name == "cg_system":
+            state_update["cg_system_confirmed"] = False
+        state_update["final_review"] = None
+        task_manager.update_state(task_id, state_update)
+        if step_name == "input":
+            # Ligand parameterization is the slowest thing a Check does and
+            # depends on nothing the user has yet to choose. Starting it here
+            # overlaps it with the Force Field panel instead of making the
+            # user wait through it. Speculative, so it runs on the custom
+            # lipid pool and never takes a build slot.
+            ligand_prep.start(
+                task_id, task_manager.get_task_dir(task_id), _get_custom_lipid_executor()
+            )
+
     def _run_scoped_step():
         try:
             with (
@@ -4039,6 +4343,8 @@ async def api_run_step(task_id: str, step_name: str, request: Request):
                         "fragment_choices": fragment_choices,
                         "small_molecules": PDBValidator.detect_small_molecules(checked),
                     }
+                if step_result.get("status") == "ok":
+                    _commit_step(step_result)
                 return step_result
         finally:
             _step_admission.release(task_id)
@@ -4066,43 +4372,6 @@ async def api_run_step(task_id: str, step_name: str, request: Request):
     # a running worker's finally block owns its release.
     result = await asyncio.wrap_future(step_future, loop=loop)
 
-    if result["status"] == "ok":
-        # Update task state
-        state_update = {
-            "current_step": step_name,
-            f"step_{step_name}_config": config,
-        }
-        if step_name == "input":
-            state_update["input_fragment_choices"] = list(
-                (result.get("metrics", {}).get("input_summary") or {}).get("fragment_choices", [])
-            )
-            state_update["input_modifications"] = dict(
-                (result.get("metrics") or {}).get("input_modifications") or {}
-            )
-            state_update["input_sequences"] = list(
-                (result.get("metrics") or {}).get("input_sequences") or []
-            )
-            # Ligand parameterization is the slowest thing a Check does and
-            # depends on nothing the user has yet to choose. Starting it here
-            # overlaps it with the Force Field panel instead of making the
-            # user wait through it. Speculative, so it runs on the custom
-            # lipid pool and never takes a build slot.
-            ligand_prep.start(
-                task_id, task_manager.get_task_dir(task_id), _get_custom_lipid_executor()
-            )
-        if step_name == "structure":
-            state_update["modification_geometry"] = list(
-                (result.get("metrics") or {}).get("modification_geometry") or []
-            )
-        if step_name == "orient":
-            saved_orientation = dict((result.get("metrics") or {}).get("orientation") or {})
-            saved_orientation["method"] = config.get("method", "ppm")
-            state_update["orient"] = saved_orientation
-        if step_name == "cg_system":
-            state_update["cg_system_confirmed"] = False
-        state_update["final_review"] = None
-        task_manager.update_state(task_id, state_update)
-
     return JSONResponse(_public_step_result(task_id, result))
 
 
@@ -4129,7 +4398,7 @@ async def api_step_viewer_data(task_id: str, step_name: str, request: Request):
     from gmxbuilder.web.server_parts.viewer_data import SCHEMA
 
     etag = f'"viewer-{SCHEMA}-{path.name}"'
-    headers = {"Content-Encoding": "gzip", "Cache-Control": "private, no-cache", "ETag": etag}
+    headers = {"Content-Encoding": "gzip", "Cache-Control": "no-store", "ETag": etag}
     previous = {
         value.strip().removeprefix("W/")
         for value in request.headers.get("if-none-match", "").split(",")
@@ -4149,6 +4418,11 @@ async def api_confirm_final_review(task_id: str, request: Request):
         return JSONResponse({"error": "Task not found or expired"}, status_code=404)
     data = await _json_object(request)
     source = data.get("source_step")
+    if _resources is not None and isinstance(source, str) and _resources.queue.task_active(task_id):
+        await _resources.finish_viewer_handoff(task_id, source)
+        task_state = task_manager.get_state(task_id)
+        if task_state is None:
+            return JSONResponse({"error": "Task not found or expired"}, status_code=404)
     task_type = (task_state.get("task_type") or {}).get("id") or task_state.get("task_type_id")
     permitted = {final_source(task_state)}
     if task_type == "pure-membrane":
@@ -4159,21 +4433,20 @@ async def api_confirm_final_review(task_id: str, request: Request):
         return JSONResponse(
             {"error": "Wait for the current operation before confirming"}, status_code=409
         )
-    with _build_admission_lock:
-        with _queue_lock:
-            queued = any(tid == task_id for tid, _data in _build_queue)
-        if (
-            queued
-            or task_id in _building_tasks
-            or _step_admission.try_acquire(task_id) != "accepted"
-        ):
-            return JSONResponse({"error": "Task has work in progress"}, status_code=409)
-    try:
+
+    def confirm():
+        # The task may have waited behind a Check in another process.
+        task_state = task_manager.get_state(task_id)
+        if task_state is None:
+            return JSONResponse({"error": "Task not found or expired"}, status_code=404)
         directory = _validate_task_resource(task_id, Path("steps") / source)
         try:
-            revision = await _run_interactive(checkpoint_revision, directory)
-        except FileNotFoundError:
-            return JSONResponse({"error": "Final checkpoint is missing"}, status_code=409)
+            revision = checkpoint_revision(directory)
+        except (FileNotFoundError, ValueError):
+            return JSONResponse(
+                {"error": "Final checkpoint is incomplete or missing. Repeat Check."},
+                status_code=409,
+            )
         if data.get("revision") != revision:
             return JSONResponse(
                 {"error": "The checkpoint changed. Reload and inspect the current system."},
@@ -4181,7 +4454,12 @@ async def api_confirm_final_review(task_id: str, request: Request):
             )
         rendered_revision = revision
         if source == "cg_system":
-            checked = await _run_interactive(System.load_checkpoint, directory)
+            try:
+                checked = System.load_checkpoint(directory)
+            except (ValueError, FileNotFoundError, zipfile.BadZipFile):
+                return JSONResponse(
+                    {"error": "Invalid CG checkpoint. Repeat Check."}, status_code=409
+                )
             if (checked.metadata.get("cg_scientific_check") or {}).get("passed") is not True:
                 return JSONResponse(
                     {"error": "The final CG scientific quality gate has not passed"},
@@ -4191,8 +4469,8 @@ async def api_confirm_final_review(task_id: str, request: Request):
             # digests; confirmation changes metadata only, never viewed coordinates.
             if checked.metadata.get("system_confirmed") is not True:
                 checked.metadata["system_confirmed"] = True
-                await _run_interactive(checked.save_checkpoint, directory)
-                revision = await _run_interactive(checkpoint_revision, directory)
+                checked.save_checkpoint(directory)
+                revision = checkpoint_revision(directory)
         record = {
             "confirmed": True,
             "source_step": source,
@@ -4205,10 +4483,38 @@ async def api_confirm_final_review(task_id: str, request: Request):
                 **(task_state.get("step_solvation_config") or {}),
                 "enabled": source == "ions",
             }
-        task_manager.update_state(task_id, updates)
+        if task_manager.update_state(task_id, updates) is None:
+            return JSONResponse({"error": "Task not found or expired"}, status_code=404)
         return {"status": "ok", **record}
-    finally:
-        _step_admission.release(task_id)
+
+    return await _run_task_write(task_id, confirm)
+
+
+async def _run_task_write(task_id, function):
+    """Hold admission through thread completion and share the Check writer lock."""
+    from gmxbuilder.pipeline.step_executor import _checkpoint_change_lock
+
+    admission = _step_admission
+    with _build_admission_lock:
+        with _queue_lock:
+            queued = any(tid == task_id for tid, _data in _build_queue)
+        if queued or task_id in _building_tasks or admission.try_acquire(task_id) != "accepted":
+            return JSONResponse({"error": "Task has work in progress"}, status_code=409)
+
+    def write():
+        with (
+            task_manager.active_task(task_id),
+            _checkpoint_change_lock(task_manager.get_task_dir(task_id)),
+        ):
+            return function()
+
+    try:
+        future = _submit_interactive(write)
+    except BaseException:
+        admission.release(task_id)
+        raise
+    future.add_done_callback(lambda _finished: admission.release(task_id))
+    return await asyncio.wrap_future(future)
 
 
 @app.post("/api/step/{task_id}/cg_system/confirm")
@@ -4246,7 +4552,11 @@ async def api_step_viewer_pdb(task_id: str, step_name: str):
     pipeline_type = "membrane-bilayer"  # default
     task_state = task_manager.get_state(task_id)
     if task_state:
-        pipeline_type = (task_state.get("task_type") or {}).get("id") or "membrane-bilayer"
+        pipeline_type = (
+            (task_state.get("task_type") or {}).get("id")
+            or task_state.get("task_type_id")
+            or "membrane-bilayer"
+        )
 
     try:
         allowed_steps = get_pipeline_steps(pipeline_type)
@@ -4306,35 +4616,7 @@ async def api_step_viewer_pdb(task_id: str, step_name: str):
 
 @app.get("/api/step/{task_id}/export/download")
 async def api_step_export_download(task_id: str):
-    """Download the final system ZIP after the export step."""
-    task_id = _validate_task_id(task_id)
-    pipeline_type = "membrane-bilayer"
-    task_state = task_manager.get_state(task_id)
-    if task_state:
-        pipeline_type = (task_state.get("task_type") or {}).get("id") or "membrane-bilayer"
-
-    runner = _get_step_runner(task_id, pipeline_type)
-    export_dir = runner.step_dir("export")
-    if not export_dir.exists():
-        return JSONResponse({"error": "Export step not yet run"}, status_code=404)
-
-    # Find ZIP file
-    zip_files = list(export_dir.glob("*.zip"))
-    if not zip_files:
-        for d in export_dir.rglob("*.zip"):
-            zip_files.append(d)
-
-    if not zip_files:
-        return JSONResponse({"error": "No ZIP file in export directory"}, status_code=404)
-
-    # Prefer the archive the exporter marked; fall back to the timestamp only
-    # for tasks written before that marker existed.
-    zip_path = read_authoritative_archive(export_dir) or max(
-        zip_files, key=lambda p: p.stat().st_mtime_ns
-    )
-    return FileResponse(
-        str(zip_path), media_type="application/zip", filename=f"gmxbuilder_{task_id}.zip"
-    )
+    return await api_task_download(task_id)
 
 
 # Imported at the end of the module on purpose: the step runner and the PDB

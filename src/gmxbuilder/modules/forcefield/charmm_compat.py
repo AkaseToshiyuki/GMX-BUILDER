@@ -678,6 +678,13 @@ def prepare_local_molecule(
             "source_manifest": manifest,
             "atom_mapping": name_map,
             "parameter_completeness": "complete",
+            "parameter_completeness_scope": "Numerical parameters for emitted terms only",
+            "chemical_coverage": "not_independently_verified" if research else "matched_template",
+            "improper_policy": "not_assigned" if research else "template_defined",
+            "validation_scope": (
+                "Conversion consistency only. No independent validation of "
+                "charges, torsional profiles or interaction energies."
+            ),
             "charge_method": "complete_template",
             "numerical_validation": numerical,
             "physical_validation": "not_evaluated",

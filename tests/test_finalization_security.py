@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -179,6 +180,33 @@ def test_wet_finalization_contract_includes_launcher_and_mdp_without_path_leaks(
     assert "/tmp/" not in public_log
 
 
+@requires_forcefield("amber99sb-ildn")
+def test_checkpoint_manifest_replays_production_mdp(tmp_path, monkeypatch):
+    runner = StepRunner(tmp_path, pipeline_type="membrane-bilayer")
+    monkeypatch.setattr(runner, "input_validation_current", lambda: True)
+    _checkpoint_system().save_checkpoint(runner.step_dir("ions"))
+    settings = {
+        "schema_version": 2,
+        "prod_iters": [{"nsteps": 10000, "dt": 0.002, "dt_unit": "ps", "nstxout_compressed": 1234}],
+    }
+
+    def export(parameters):
+        result = runner.finalize_from_checkpoint("ions", simparams=parameters)
+        assert result["status"] == "ok", result
+        with zipfile.ZipFile(result["zip_path"]) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            mdps = {p: archive.read(p) for p in archive.namelist() if p.endswith(".mdp")}
+        hashes = {
+            e["path"]: e["sha256"] for e in manifest["provenance"]["files"] if e["path"] in mdps
+        }
+        assert hashes == {p: hashlib.sha256(data).hexdigest() for p, data in mdps.items()}
+        return mdps, manifest["modules"]["simparams"]
+
+    mdps, replay = export(settings)
+    assert [p for p in mdps if "/production" in p] == ["mdp/production.mdp"]
+    assert export(replay)[0] == mdps
+
+
 def test_task_download_prefers_current_export_over_larger_legacy_zip(
     tmp_path,
     monkeypatch,
@@ -191,9 +219,13 @@ def test_task_download_prefers_current_export_over_larger_legacy_zip(
     export_dir = manager.get_task_dir(task_id) / "steps" / "export"
     export_dir.mkdir(parents=True)
     current = export_dir / "current.zip"
-    current.write_bytes(b"current")
+    with zipfile.ZipFile(current, "w") as bundle:
+        bundle.writestr("input.gro", "coordinates")
+        bundle.writestr("topol.top", "topology")
     monkeypatch.setattr(server, "task_manager", manager)
 
+    assert server._authoritative_task_zip(task_id) is None
+    manager.update_state(task_id, {"build_status": {"status": "completed"}})
     assert server._authoritative_task_zip(task_id) == current
 
 
@@ -204,7 +236,9 @@ def test_legacy_download_route_survives_process_restart(tmp_path, monkeypatch):
     export_dir = manager.get_task_dir(task_id) / "steps" / "export"
     export_dir.mkdir(parents=True)
     archive = export_dir / "current.zip"
-    archive.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("input.gro", "coordinates")
+        bundle.writestr("topol.top", "topology")
     manager.update_state(task_id, {"build_status": {"status": "completed"}})
     monkeypatch.setattr(server, "task_manager", manager)
     monkeypatch.setattr(server, "_tasks", {})
@@ -319,3 +353,95 @@ def test_retired_lipid_build_route_rejects_unauthenticated_requests():
         )
     assert response.status_code == 403
     assert "administrator" in response.json()["error"].lower()
+
+
+@requires_forcefield("amber99sb-ildn")
+def test_failed_final_gro_verification_keeps_the_previous_published_package(tmp_path, monkeypatch):
+    from gmxbuilder.modules.export.naming import published_export_directory
+
+    runner = StepRunner(tmp_path, pipeline_type="pure-membrane")
+    source = _checkpoint_system()
+    source.save_checkpoint(runner.step_dir("membrane"))
+    config = {"system_name": "example", "write_mdp": False}
+    result = runner.finalize_from_checkpoint("membrane", export_config=config)
+    first = Path(result["zip_path"])
+    original = first.read_bytes()
+
+    read = GROReader.read
+
+    def inconsistent(self, path):
+        structure = read(self, path)
+        if path.name == "input.gro" and "candidate" in path.parts:
+            structure.coordinates[0, 0] += 0.1
+        return structure
+
+    monkeypatch.setattr(GROReader, "read", inconsistent)
+    with pytest.raises(RuntimeError, match="Export integrity check failed"):
+        runner.finalize_from_checkpoint("membrane", export_config=config)
+    assert published_export_directory(tmp_path) == first.parent
+    assert first.read_bytes() == original
+    assert not list((tmp_path / "steps").glob(".export-*"))
+
+
+@requires_forcefield("amber99sb-ildn")
+@pytest.mark.parametrize("pause_phase", ["topology", "publish"])
+def test_revocation_during_first_build_rejects_late_candidate_and_allows_fresh_build(
+    tmp_path, monkeypatch, pause_phase
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import gmxbuilder.pipeline.step_executor as executor
+    from gmxbuilder.modules.export.naming import capture_export_revision, published_export_directory
+
+    building = StepRunner(tmp_path, pipeline_type="pure-membrane")
+    changing = StepRunner(tmp_path, pipeline_type="pure-membrane")
+    config = {"system_name": "concurrent", "write_mdp": False}
+    old = _checkpoint_system()
+    old.save_checkpoint(building.step_dir("membrane"))
+    ready = Event()
+    resume = Event()
+    publish = executor.publish_export_directory
+
+    def paused(candidate, task_dir, *, expected_revision):
+        ready.set()
+        assert resume.wait(10)
+        return publish(candidate, task_dir, expected_revision=expected_revision)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        if pause_phase == "publish":
+            patch.setattr(executor, "publish_export_directory", paused)
+        else:
+            get_module = executor._get_module
+
+            def pause_before_topology(step_name, pipeline_type):
+                if step_name == "topology":
+                    ready.set()
+                    assert resume.wait(10)
+                return get_module(step_name, pipeline_type)
+
+            patch.setattr(executor, "_get_module", pause_before_topology)
+        previous = pool.submit(building.finalize_from_checkpoint, "membrane", export_config=config)
+        try:
+            assert ready.wait(10)
+            original_revision = capture_export_revision(tmp_path)
+            changing.invalidate_downstream("membrane")
+            after_revoke = capture_export_revision(tmp_path)
+            assert original_revision != after_revoke
+            changing.invalidate_downstream("membrane")
+            assert after_revoke != capture_export_revision(tmp_path)
+            updated = _checkpoint_system()
+            updated.structure.coordinates[0, 0] += 0.2
+            updated.save_checkpoint(changing.step_dir("membrane"))
+        finally:
+            resume.set()
+        with pytest.raises(RuntimeError, match="checked system changed"):
+            previous.result(timeout=10)
+    assert published_export_directory(tmp_path) is None
+    assert not changing.step_dir("topology").exists()
+    current = changing.finalize_from_checkpoint("membrane", export_config=config)
+    assert current["status"] == "ok"
+    public = published_export_directory(tmp_path)
+    assert public == Path(current["zip_path"]).parent
+    coordinates = GROReader().read(public / STRUCTURE_DIR / "input.gro").coordinates
+    np.testing.assert_allclose(coordinates, updated.coordinates, rtol=0, atol=5.1e-4)

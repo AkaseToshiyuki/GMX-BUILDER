@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 
@@ -20,6 +22,7 @@ from gmxbuilder.modules.ions.catalog import (
     KNOWN_CATIONS,
     ion_charge,
     supported_ions,
+    validate_ion_identities,
 )
 from gmxbuilder.modules.ions.neutralize import compute_net_charge
 from gmxbuilder.modules.solvation.water_models import WaterRegistry
@@ -138,9 +141,13 @@ class IonBuilder(BaseModule):
 
     def run(self, system: System, config: dict) -> ModuleResult:
         from gmxbuilder.modules.solvation.membrane_exclusion import assert_membrane_water_free
-
-        assert_membrane_water_free(system)
         from gmxbuilder.pipeline.progress import report_progress
+
+        # Older hydration checkpoints could pass with an unsafe Z clearance.
+        warning = system.metadata.get("solvation", {}).get("clearance_warning")
+        if warning:
+            raise ModuleConfigError(str(warning))
+        assert_membrane_water_free(system)
 
         self.validate_config(config)
         cations, anions, concentrations, neutralize, neut_cat, neut_ani = self._parse(config)
@@ -155,6 +162,21 @@ class IonBuilder(BaseModule):
                 "review protonation and ligand formal charges before adding ions"
             )
         available = supported_ions(force_field, water_model_name)
+        retained_indices = [
+            int(i)
+            for component in system.component_by_kind(ComponentKind.IONS)
+            for i in component.atom_indices
+        ]
+        validate_ion_identities(system.structure, retained_indices)
+        retained = Counter(system.structure.resnames[i].strip().upper() for i in retained_indices)
+        unsupported = sorted(retained.keys() - available)
+        if unsupported:
+            raise ModuleConfigError(
+                f"Retained ion(s) {', '.join(unsupported)} lack a supported charge and topology "
+                f"for {force_field} with {water_model_name.upper()} water"
+            )
+        retained_charge = sum(count * ion_charge(name) for name, count in retained.items())
+        rounded_charge += retained_charge
         requested = set(cations + anions)
         if neutralize and rounded_charge > 0:
             requested.add(neut_ani)
@@ -174,11 +196,11 @@ class IonBuilder(BaseModule):
             )
         n_water = len(sites)
         water_volume = n_water * WATER_VOLUME_NM3
-        salt_counts = {
-            name: round(concentrations[name] * _AVOGADRO_NM3 * water_volume)
-            for name in cations + anions
+        expected = {
+            name: concentrations[name] * _AVOGADRO_NM3 * water_volume for name in cations + anions
         }
-        self._balance_rounded_salt(salt_counts, cations, anions)
+        salt_counts = {k: round(v) for k, v in expected.items()}
+        self._balance_rounded_salt(salt_counts, cations, anions, expected)
 
         neutralizing_counts: dict[str, int] = {}
         if neutralize and rounded_charge:
@@ -187,7 +209,7 @@ class IonBuilder(BaseModule):
             if abs(rounded_charge) % valence:
                 raise ModuleConfigError(
                     f"{counterion} ({ion_charge(counterion):+d}) cannot exactly neutralize "
-                    f"a {rounded_charge:+d} e solute; choose a monovalent counterion"
+                    f"a {rounded_charge:+d} e system; choose a monovalent counterion"
                 )
             neutralizing_counts[counterion] = abs(rounded_charge) // valence
 
@@ -203,6 +225,7 @@ class IonBuilder(BaseModule):
                 counts,
                 concentrations,
                 solute_charge,
+                retained,
                 0,
                 0,
                 {**config, "_solvent_volume_nm3": water_volume},
@@ -259,6 +282,7 @@ class IonBuilder(BaseModule):
             counts,
             concentrations,
             solute_charge,
+            retained,
             len(chosen),
             len(remove_indices),
             {**config, "_solvent_volume_nm3": water_volume},
@@ -272,11 +296,11 @@ class IonBuilder(BaseModule):
             )
         )
         merged.metadata["ions"] = metrics
-        ion_charge_total = sum(count * ion_charge(name) for name, count in counts.items())
-        if neutralize and abs(solute_charge + ion_charge_total) > 1e-6:
+        if neutralize and abs(metrics["final_charge_e"]) > 1e-6:
             raise ModuleConfigError("Internal ion-count error: final system is not neutral")
         log = pre_topology_log + [
             f"Solute formal charge: {solute_charge:+.0f} e",
+            *([f"Retained ion counts: {dict(retained)}"] if retained else []),
             f"Salt ion counts: {salt_counts}",
             f"Neutralizing ion counts: {neutralizing_counts}",
             (
@@ -284,7 +308,7 @@ class IonBuilder(BaseModule):
                 f"waters with {len(chosen)} "
                 f"ions"
             ),
-            f"Final formal charge: {solute_charge + ion_charge_total:+.0f} e",
+            f"Final formal charge: {metrics['final_charge_e']:+.0f} e",
         ]
         return ModuleResult(True, merged, log)
 
@@ -370,20 +394,39 @@ class IonBuilder(BaseModule):
 
     @staticmethod
     def _balance_rounded_salt(
-        counts: dict[str, int], cations: list[str], anions: list[str]
+        counts: dict[str, int],
+        cations: list[str],
+        anions: list[str],
+        expected: dict[str, float] | None = None,
     ) -> None:
-        charge = sum(count * ion_charge(name) for name, count in counts.items())
-        if charge > 0:
-            counts[anions[0]] += charge  # supported anions are monovalent
-        elif charge < 0:
-            remove = min(counts[anions[0]], -charge)
-            counts[anions[0]] -= remove
-            charge += remove
-            if charge < 0:
-                counts[cations[0]] += math.ceil(-charge / ion_charge(cations[0]))
-        final = sum(count * ion_charge(name) for name, count in counts.items())
-        if final != 0:
-            raise ModuleConfigError("Rounded salt counts cannot be made charge-neutral")
+        """Minimize squared count errors at zero net charge, independently of ion order.
+
+        Keep nearest-even rounding if already feasible. Otherwise break ties by
+        the lexicographically smallest count vector in sorted species order.
+        """
+        names = sorted(set(cations + anions))
+        if not sum(counts[k] * ion_charge(k) for k in names):
+            return
+        targets = expected or counts
+        radius = 1
+        while True:
+            states = {0: (0.0, ())}
+            for name in names:
+                z = ion_charge(name)
+                nearest = counts[name]
+                nxt = {}
+                for net, (cost, vec) in states.items():
+                    for n in range(max(0, nearest - radius), nearest + radius + 1):
+                        key = net + z * n
+                        option = (cost + (n - targets[name]) ** 2, vec + (n,))
+                        if key not in nxt or option < nxt[key]:
+                            nxt[key] = option
+                states = nxt
+            # Every excluded count would contribute at least this much alone.
+            if 0 in states and states[0][0] < (radius + 0.5) ** 2:
+                counts.update(zip(names, states[0][1], strict=True))
+                return
+            radius *= 2
 
     @staticmethod
     def _water_sites(system: System, water_model_name: str) -> tuple[list[_WaterSite], object]:
@@ -441,7 +484,7 @@ class IonBuilder(BaseModule):
 
         solute_indices: list[int] = []
         for comp in system.components:
-            if comp.kind not in (ComponentKind.SOLVENT, ComponentKind.IONS):
+            if comp.kind != ComponentKind.SOLVENT:
                 solute_indices.extend(int(item) for item in comp.atom_indices)
         box = np.asarray(system.structure.dimensions(), dtype=float)
         if not np.isfinite(box).all() or np.any(box <= 0.0):
@@ -469,6 +512,9 @@ class IonBuilder(BaseModule):
             distances = tree.query(
                 wrap_periodic_coordinates(coordinates[indices], box),
                 k=1,
+                # Only a nearer solute disqualifies a site. Keep the final
+                # comparison at the original (inclusive) acceptance boundary.
+                distance_upper_bound=np.nextafter(exclusion, np.inf),
                 workers=query_workers(len(indices)),
             )[0]
             indices = indices[distances >= exclusion]
@@ -509,30 +555,46 @@ class IonBuilder(BaseModule):
         chosen_indices: list[int] = []
         box = np.asarray(system.structure.dimensions(), dtype=float)
 
-        def distances_to_chosen(index: int, ignored_position: int | None = None) -> np.ndarray:
-            retained = [
-                chosen
-                for position, chosen in enumerate(chosen_indices)
-                if position != ignored_position
-            ]
-            if not retained:
-                return np.empty(0, dtype=float)
-            delta = (
-                np.asarray([sites[item].coordinate for item in retained]) - sites[index].coordinate
-            )
+        coords = np.asarray([site.coordinate for site in sites])
+        used: set[int] = set()
+        cells: dict[tuple[int, ...], set[int]] = {}
+        dims = (
+            np.maximum(1, np.floor(box / exclusion)).astype(int)
+            if exclusion > 0
+            else np.ones(3, dtype=int)
+        )
+        keys = np.floor((coords % box) / (box / dims)).astype(int) % dims
+        offsets = np.array(list(product((-1, 0, 1), repeat=3)))
+
+        def change_site(index, add):
+            bucket = cells.setdefault(tuple(keys[index]), set())
+            if add:
+                bucket.add(index)
+                used.add(index)
+            else:
+                bucket.remove(index)
+                used.remove(index)
+
+        def clashes(index, ignore=None):
+            neighbors = []
+            for key in (keys[index] + offsets) % dims:
+                neighbors.extend(cells.get(tuple(key), ()))
+            if ignore is not None:
+                neighbors = [i for i in neighbors if i != ignore]
+            if not neighbors:
+                return False
+            delta = coords[neighbors] - coords[index]
             delta -= box * np.round(delta / box)
-            return np.linalg.norm(delta, axis=1)
+            return float(np.linalg.norm(delta, axis=1).min()) < exclusion
 
         def take(candidate_order: list[int], needed: int) -> None:
             if needed <= 0:
                 return
             target = len(chosen_indices) + needed
             for index in candidate_order:
-                if index in chosen_indices:
+                if index in used or clashes(index):
                     continue
-                distances = distances_to_chosen(index)
-                if len(distances) and float(distances.min()) < exclusion:
-                    continue
+                change_site(index, True)
                 chosen_indices.append(index)
                 if len(chosen_indices) == target:
                     return
@@ -553,7 +615,6 @@ class IonBuilder(BaseModule):
             if potential_scale < 1e-8:
                 potential_scale = 1.0
             scaled_potential = (potentials - float(np.median(potentials))) / potential_scale
-            used = set(chosen_indices)
             n_steps = max(2000, min(20000, len(chosen_indices) * 50))
 
             def local_energy(position: int, site_index: int) -> float:
@@ -564,10 +625,7 @@ class IonBuilder(BaseModule):
                 ]
                 if other_positions:
                     other_indices = [chosen_indices[other] for other in other_positions]
-                    delta = (
-                        np.asarray([sites[item].coordinate for item in other_indices])
-                        - sites[site_index].coordinate
-                    )
+                    delta = coords[other_indices] - sites[site_index].coordinate
                     delta -= box * np.round(delta / box)
                     distances = np.maximum(np.linalg.norm(delta, axis=1), exclusion)
                     other_charges = np.asarray(
@@ -583,14 +641,13 @@ class IonBuilder(BaseModule):
                 candidate = int(rng.integers(len(sites)))
                 if candidate in used:
                     continue
-                distances = distances_to_chosen(candidate, ignored_position=position)
-                if len(distances) and float(distances.min()) < exclusion:
+                if clashes(candidate, chosen_indices[position]):
                     continue
                 current = chosen_indices[position]
                 delta_energy = local_energy(position, candidate) - local_energy(position, current)
                 if delta_energy <= 0.0 or float(rng.random()) < math.exp(-delta_energy):
-                    used.remove(current)
-                    used.add(candidate)
+                    change_site(current, False)
+                    change_site(candidate, True)
                     chosen_indices[position] = candidate
 
         return [sites[index] for index in chosen_indices]
@@ -603,34 +660,57 @@ class IonBuilder(BaseModule):
         charges: list[float] = []
         for comp in system.components:
             if comp.kind == ComponentKind.PROTEIN:
-                seen: set[tuple[str, int, str]] = set()
-                for index in comp.atom_indices:
-                    i = int(index)
+                # Approximate each residue by its net charge at the first CA
+                # (first atom for caps). Use the same termini as neutralization.
+                for indices, charge in system.protein_residue_charges(comp):
+                    if charge:
+                        ca = next(
+                            (i for i in indices if system.structure.atom_names[i].strip() == "CA"),
+                            indices[0],
+                        )
+                        centers.append(system.coordinates[ca])
+                        charges.append(charge)
+            elif comp.kind == ComponentKind.IONS:
+                for i in comp.atom_indices:
+                    centers.append(system.coordinates[i])
+                    charges.append(ion_charge(system.structure.resnames[i].strip().upper()))
+            elif comp.kind == ComponentKind.LIGAND:
+                mapping = comp.metadata.get("molecule_charges")
+                instances = {}
+                for i in comp.atom_indices:
                     key = (
-                        system.structure.resnames[i],
+                        system.structure.resnames[i].strip().upper(),
                         system.structure.resids[i],
                         system.structure.chain_ids[i],
                     )
-                    if key in seen:
+                    instances.setdefault(key, []).append(i)
+                for (name, _, _), indices in instances.items():
+                    if not isinstance(mapping, dict):
+                        for i in indices:
+                            if (
+                                not system.topology
+                                or i >= len(system.topology.atom_types)
+                                or not np.isfinite(system.topology.atom_types[i].charge)
+                            ):
+                                raise ModuleConfigError(
+                                    f"Missing validated ligand charge for {name}"
+                                )
+                            centers.append(system.coordinates[i])
+                            charges.append(system.topology.atom_types[i].charge)
                         continue
-                    seen.add(key)
-                    atom_indices = [
-                        int(j)
-                        for j in comp.atom_indices
-                        if (
-                            system.structure.resnames[int(j)],
-                            system.structure.resids[int(j)],
-                            system.structure.chain_ids[int(j)],
-                        )
-                        == key
-                    ]
-                    ca = next(
-                        (j for j in atom_indices if system.structure.atom_names[j].strip() == "CA"),
-                        atom_indices[0],
-                    )
-                    charge = system.residue_formal_charge(key[0])
+                    charge = mapping.get(name)
+                    if (
+                        isinstance(charge, bool)
+                        or not isinstance(charge, (float, int))
+                        or not np.isfinite(charge)
+                        or charge != round(charge)
+                    ):
+                        raise ModuleConfigError(f"Missing validated ligand charge for {name}")
                     if charge:
-                        centers.append(system.coordinates[ca])
+                        box = np.asarray(system.structure.dimensions())
+                        xyz = system.coordinates[indices]
+                        d = xyz - xyz[0]
+                        centers.append(xyz[0] + (d - box * np.round(d / box)).mean(axis=0))
                         charges.append(charge)
             elif comp.kind == ComponentKind.MEMBRANE:
                 grouped: dict[tuple[str, int, str], list[int]] = {}
@@ -756,11 +836,14 @@ class IonBuilder(BaseModule):
         total_counts: dict[str, int],
         concentrations: dict[str, float],
         solute_charge: float,
+        retained: dict[str, int],
         waters_replaced: int,
         water_atoms_removed: int,
         config: dict,
     ) -> dict:
-        ion_charge_total = sum(count * ion_charge(name) for name, count in total_counts.items())
+        retained_charge = sum(count * ion_charge(name) for name, count in retained.items())
+        added_charge = sum(count * ion_charge(name) for name, count in total_counts.items())
+        ion_charge_total = retained_charge + added_charge
         return {
             "salt_counts": dict(salt_counts),
             "neutralizing_counts": dict(neutralizing_counts),
@@ -777,6 +860,9 @@ class IonBuilder(BaseModule):
                 "initial replaceable water count times 0.0299 nm^3; includes neutralization ions"
             ),
             "water_volume_per_molecule_nm3": WATER_VOLUME_NM3,
+            "retained_counts": dict(retained),
+            "retained_ion_charge_e": float(retained_charge),
+            "added_ion_charge_e": float(added_charge),
             "solute_charge_e": float(solute_charge),
             "ion_charge_e": float(ion_charge_total),
             "final_charge_e": float(solute_charge + ion_charge_total),

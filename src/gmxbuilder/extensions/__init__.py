@@ -221,12 +221,16 @@ def render_announcements_html(announcements: Sequence[Announcement] | None = Non
         if item.pinned:
             classes += " announcement-pinned"
         parts.append(f'  <article class="{classes}">')
+        compact = not item.pinned and item.title and item.body and level in {"info", "notice"}
+        if compact:
+            parts.append("    <details>")
         if item.title:
             pin = (
                 '<span class="announcement-pin" aria-hidden="true">*</span> ' if item.pinned else ""
             )
             label = ' <span class="visually-hidden">(pinned)</span>' if item.pinned else ""
-            parts.append(f"    <h3>{pin}{html.escape(item.title)}{label}</h3>")
+            heading = f"<h3>{pin}{html.escape(item.title)}{label}</h3>"
+            parts.append(f"    <summary>{heading}</summary>" if compact else f"    {heading}")
         if item.body:
             parts.append(f"    <p>{html.escape(item.body)}</p>")
         link = safe_link(item.link)
@@ -236,6 +240,8 @@ def render_announcements_html(announcements: Sequence[Announcement] | None = Non
                 f'    <p class="announcement-link">'
                 f'<a href="{html.escape(link, quote=True)}">{html.escape(text)}</a></p>'
             )
+        if compact:
+            parts.append("    </details>")
         parts.append("  </article>")
     parts.append("</section>")
     return "\n".join(parts)

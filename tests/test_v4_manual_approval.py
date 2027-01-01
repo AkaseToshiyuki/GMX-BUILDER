@@ -18,7 +18,7 @@ def denied(request, monkeypatch):
         if key.startswith("shape:"):
             series[key] = [v * 1.15 for v in values]
     automatic = qualify_construction(records, protocol)
-    assert automatic["status"] == "capped_unaccepted"
+    assert automatic["status"] == "extendable"
     record = {
         "id": "old-review",
         "lipid": "POPC",
@@ -96,6 +96,15 @@ def approved_hydration(request, monkeypatch):
     import numpy as np
 
     records, protocol = request.getfixturevalue("pair")
+    from gmxbuilder.modules.membrane.v4_reanalysis import _digest
+
+    for record in records:
+        previous = copy.deepcopy(protocol)
+        previous["construction_policy"]["maximum_npt_ns"] = 200.0
+        previous["sha256"] = _digest(previous)
+        record["v4_protocol"] = previous
+        for field in ("local_conformations", "construction_platform"):
+            record["trajectory_analysis"][field]["policy"]["maximum_npt_ns"] = 200.0
     series = records[0]["trajectory_analysis"]["local_conformations"]["series"]
     series["hydration:contacts:upper"] = (
         2 + 0.001 * np.sin(np.linspace(0, 5.6 * np.pi, len(series["hydration:contacts:upper"])))
@@ -108,7 +117,7 @@ def approved_hydration(request, monkeypatch):
         item["time_ps"] = local["analysis_window_ps"][0] + (index // 2) * spacing
         item["molecule_index"] = index % 2
     automatic = qualify_construction(records, protocol)
-    assert automatic["status"] == "capped_unaccepted", automatic["failures"]
+    assert automatic["status"] == "extendable", automatic["failures"]
     assert automatic["failures"] == [
         "replica 1: hydration:contacts:upper: fewer than ten effective time samples"
     ]
@@ -132,10 +141,20 @@ def test_explicit_hydration_approval_preserves_automatic_failure(approved_hydrat
     records, protocol, automatic, approval = approved_hydration
     result = qualify_construction(records, protocol)
     assert result["accepted"] and result["status"] == "manually_accepted"
-    assert result["automatic_status"] == "capped_unaccepted"
+    assert result["automatic_status"] == "extendable"
     assert result["automatic_accepted"] is False
     assert result["failures"] == automatic["failures"]
     assert result["manual_approval"] == approval
+
+
+def test_previous_cap_approval_cannot_apply_to_a_new_budget_record(approved_hydration):
+    records, protocol, _, approval = approved_hydration
+    for record in records:
+        record["v4_protocol"] = copy.deepcopy(protocol)
+    approval["replica_evidence_sha256"] = [v4_approval.evidence_digest(m) for m in records]
+    result = qualify_construction(records, protocol)
+    assert not result["accepted"]
+    assert "manual_approval" not in result
 
 
 @pytest.mark.parametrize("change", ["evidence", "scope", "authority", "area", "extra_failure"])

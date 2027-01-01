@@ -30,9 +30,14 @@ def file_digest(path):
 @lru_cache(maxsize=16)
 def _hashes_match(root, expected, stamp, compatibility=()):
     # The stat key invalidates cached hashes after any installed-file edit.
-    from gmxbuilder.modules.membrane.parameter_provenance import _ADMISSION_ONLY_POLICY_HASHES
+    from gmxbuilder.modules.membrane.parameter_provenance import (
+        _ADMISSION_ONLY_POLICY_HASHES,
+        sampling_writer_hash,
+    )
 
     def canonical(name, value):
+        if name == "io/top.py":
+            return sampling_writer_hash(value)
         for compatible_name, current, prior in compatibility:
             if name == compatible_name and value == current:
                 value = prior
@@ -96,19 +101,25 @@ def matching_conditions(protocol, expected):
     if digest(conditions) == expected:
         return True
     from gmxbuilder.modules.membrane.local_relaxation import construction_policy
+    from gmxbuilder.modules.membrane.v4_budget import compatible_policies, policy_compatible
     from gmxbuilder.modules.membrane.v4_platform import construction_policy as legacy_policy
 
     # The audit binds physical conditions and exporter/parameter bytes. The one
     # named analysis-only transition cannot change those physical conditions.
-    if conditions.get("construction_policy") != construction_policy():
+    if not policy_compatible(conditions.get("construction_policy"), construction_policy()):
         return False
-    return digest({**conditions, "construction_policy": legacy_policy()}) == expected
+    return any(
+        digest({**conditions, "construction_policy": policy}) == expected
+        for current in (construction_policy(), legacy_policy())
+        for policy in compatible_policies(current)
+    )
 
 
 def reuse_evidence(entry):
     """Fail closed on changed chemistry, protocols, installed files or MDP output."""
     from gmxbuilder.modules.forcefield.catalog import force_field_directory
     from gmxbuilder.modules.membrane.lipid_equilibration import LipidEquilibrationBuilder
+    from gmxbuilder.modules.membrane.v4_budget import protocol_compatible
     from gmxbuilder.modules.membrane.v4_protocol import resolve_protocol
 
     registry = audit_registry()
@@ -126,7 +137,7 @@ def reuse_evidence(entry):
     audited = registry["entries"][name]
     source = resolve_protocol(name, SOURCE_FAMILY)
     target = resolve_protocol(name, TARGET_FAMILY)
-    if entry.get("v4_protocol") != target or not all(
+    if not protocol_compatible(entry.get("v4_protocol"), target) or not all(
         matching_conditions(protocol, audited["conditions_sha256"]) for protocol in (source, target)
     ):
         raise ValueError("Source or target conditions differ from the CHARMM reuse audit")
@@ -197,6 +208,7 @@ def validate_reused_metadata(metadata):
     including an exact maintainer approval, without granting a new waiver.
     """
     from gmxbuilder.modules.membrane.equilibrated_library import topology_signature
+    from gmxbuilder.modules.membrane.v4_budget import protocol_compatible
     from gmxbuilder.modules.membrane.v4_construction import IDENTITY_FIELDS, REPLICA_FIELDS
 
     proof = metadata["reused_from"]
@@ -217,8 +229,8 @@ def validate_reused_metadata(metadata):
         or source["parameter_family"] != SOURCE_FAMILY
         or source["force_field"] != "charmm36m"
         or source["lipid_ff"] != "charmm36m"
-        or source["v4_protocol"] != evidence["source_protocol"]
-        or metadata["v4_protocol"] != evidence["target_protocol"]
+        or not protocol_compatible(source["v4_protocol"], evidence["source_protocol"])
+        or not protocol_compatible(metadata["v4_protocol"], evidence["target_protocol"])
         or proof["simulation"]["gmx_sha256"] != evidence["gmx_sha256"]
         or proof["simulation"]["itp_sha256"] != evidence["itp_sha256"]
     ):

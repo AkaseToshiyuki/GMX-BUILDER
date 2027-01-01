@@ -18,6 +18,7 @@ do not change while the suite runs.
 
 from __future__ import annotations
 
+import json
 from functools import cache
 from pathlib import Path
 
@@ -66,34 +67,17 @@ def water_topology_available(force_field: str, water_model: str) -> bool:
 
 #: Assets stored through Git LFS. A clone made without LFS, or one whose
 #: objects were never fetched, holds a small text pointer in their place.
-_LFS_ASSETS = (
-    "src/gmxbuilder/data/martini3/v3.0.0/martini_v3.0.0.itp",
-    "src/gmxbuilder/data/prebuilt_assets/gmxbuilder-lipid-assets-v7.tar.xz",
-)
-
-_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+_DATA = _FORCEFIELD_ROOT.parent
+_MARTINI_ITP = _DATA / "martini3/v3.0.0/martini_v3.0.0.itp"
+_PREBUILT = _DATA / "prebuilt_assets"
 
 
-@cache
-def lfs_assets_materialized() -> bool:
-    """Return whether the Git LFS assets hold content rather than pointers.
-
-    These are repository content, not an external prerequisite, but fetching
-    them costs bandwidth against a monthly LFS quota -- hundreds of MB per checkout,
-    across three jobs per push. A gate that exhausts that quota starts failing
-    unpredictably part-way through a month, which teaches people to ignore it,
-    so CI checks out without LFS and the tests that need the real files skip
-    with a reason rather than failing on a pointer.
-    """
-    root = Path(__file__).resolve().parents[1]
-    for relative in _LFS_ASSETS:
-        path = root / relative
-        if not path.is_file():
-            return False
-        with path.open("rb") as handle:
-            if handle.read(len(_LFS_POINTER_PREFIX)) == _LFS_POINTER_PREFIX:
-                return False
-    return True
+def _materialized(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    prefix = b"version https://git-lfs.github.com/spec/v1"
+    with path.open("rb") as handle:
+        return handle.read(len(prefix)) != prefix
 
 
 @cache
@@ -138,12 +122,14 @@ requires_gaff_runtime = pytest.mark.skipif(
     ),
 )
 
+requires_martini_assets = pytest.mark.skipif(
+    not _materialized(_MARTINI_ITP), reason="the Martini 3 ITP is not materialized"
+)
+
+_manifest = json.loads((_PREBUILT / "manifest.json").read_text())
 requires_lfs_assets = pytest.mark.skipif(
-    not lfs_assets_materialized(),
-    reason=(
-        "Git LFS assets are unfetched pointers; run `git lfs pull` to "
-        "materialize the Martini 3 and prebuilt lipid archives"
-    ),
+    not _materialized(_PREBUILT / _manifest["archive"]),
+    reason="the prebuilt all-atom lipid archive is not materialized",
 )
 
 requires_gromacs = pytest.mark.skipif(
@@ -161,7 +147,6 @@ def skip_without_forcefield(name: str) -> None:
 def require_v4_entries(names, force_field, lipid_ff=None):
     """Integration probes need accepted assets, never generated production fallbacks."""
     from gmxbuilder.modules.membrane.equilibrated_library import get_equilibrated_lipid_library
-    from gmxbuilder.modules.membrane.v4_availability import accepted_entry
 
     try:
         library = get_equilibrated_lipid_library()
@@ -170,8 +155,24 @@ def require_v4_entries(names, force_field, lipid_ff=None):
             pytest.skip(str(exc))
         raise
     selected = lipid_ff or force_field
-    missing = [
-        name for name in names if accepted_entry(library, name, force_field, selected) is None
-    ]
+    from gmxbuilder.runtime.prebuilt_assets import prebuilt_asset_status
+
+    shipped = json.loads((_PREBUILT / "support-matrix.json").read_text())["entries"]
+    missing = []
+    for name in names:
+        entry = library.inspect(name, force_field, selected)
+        if entry is not None and entry.metadata.get("v4_protocol"):
+            continue
+        directory = library.entry_dir(name, force_field, selected)
+        expected = any(
+            row["lipid_name"] == name and row["parameter_family"] == directory.parent.name
+            for row in shipped
+        )
+        if directory.exists() or (
+            expected
+            and prebuilt_asset_status(lipid_root=directory.parent.parent)["lipid_cache_ready"]
+        ):
+            pytest.fail(f"Installed V4 entry failed scientific readback: {directory}")
+        missing.append(name)
     if missing:
-        pytest.skip(f"V4 assets not accepted for {force_field}/{selected}: {', '.join(missing)}")
+        pytest.skip(f"V4 assets not installed for {force_field}/{selected}: {', '.join(missing)}")

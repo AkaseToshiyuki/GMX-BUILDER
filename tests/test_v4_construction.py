@@ -32,13 +32,15 @@ from assemble_v4_library import assemble_entry  # noqa: E402
 
 
 @pytest.fixture
-def pair(parameter_sources):
+def pair(parameter_sources, request):
     protocol = resolve_protocol("POPC", "charmm36m-lipid")
+    duration_ns = getattr(request, "param", 200)
+    frames = int(duration_ns * 10) + 1
     result = []
     for seed in (6401, 6402):
         rng = np.random.default_rng(seed)
         series = {
-            key: mean + rng.normal(0, mean * 0.001, 2001)
+            key: mean + rng.normal(0, mean * 0.001, frames)
             for key, mean in {
                 "area_per_lipid_nm2": 0.65,
                 "head_to_head_nm": 3.8,
@@ -48,15 +50,17 @@ def pair(parameter_sources):
                 "POPC_lower_axis_P2": 0.7,
             }.items()
         }
-        analysis = assess_series(np.arange(2001) * 100.0, series)
+        analysis = assess_series(np.arange(frames) * 100.0, series)
         from gmxbuilder.modules.membrane.local_relaxation import assess_local
 
         selection, _ = molecule_definition(protocol["smiles"], "POPC")
-        analysis["local_conformations"] = local_fixture(protocol["smiles"], "POPC", seed=seed)
+        analysis["local_conformations"] = local_fixture(
+            protocol["smiles"], "POPC", seed=seed, frames=frames
+        )
         local = assess_local(analysis["local_conformations"])
         analysis.update(
             actual_leaflet_counts={"upper": {"POPC": 64}, "lower": {"POPC": 64}},
-            trajectory_end_ps=200000.0,
+            trajectory_end_ps=duration_ns * 1000.0,
             atom_selections=[selection],
         )
         start = local["analysis_window_ps"][0]
@@ -80,7 +84,7 @@ def pair(parameter_sources):
                 "topology_sha256": topology_signature(names, "charmm36m", "charmm36m"),
                 "status": "ready",
                 "test_mode": False,
-                "npt_ps": 200000.0,
+                "npt_ps": duration_ns * 1000.0,
                 "n_conformations": 20,
                 "quality": {
                     "initial_water_exclusion": dry_initial_fixture(),
@@ -192,18 +196,49 @@ def test_false_ready_flags_do_not_override_invalid_evidence(pair, defect):
     elif defect == "source":
         target["conformer_provenance"][0]["time_ps"] = -10
     else:
-        target["npt_ps"] = 210000
+        target["npt_ps"] = 310000
     assert qualify_construction(records, protocol)["status"] == "failed"
 
 
-def test_valid_sample_deficit_is_capped_not_reseeded(pair):
+@pytest.mark.parametrize(
+    "pair,expected", [(200, "extendable"), (300, "capped_unaccepted")], indirect=["pair"]
+)
+def test_valid_sample_deficit_extends_only_to_reviewed_budget(pair, expected):
     records, protocol = pair
     for metadata in records:
         metadata["n_conformations"] = 9
         metadata["conformer_provenance"] = metadata["conformer_provenance"][:9]
     result = qualify_construction(records, protocol)
-    assert result["status"] == "capped_unaccepted"
+    assert result["status"] == expected
     assert any("ten retained" in reason for reason in result["failures"])
+
+
+@pytest.mark.parametrize("pair", [300], indirect=True)
+def test_valid_300_ns_evidence_can_be_admitted_without_equilibrium_claim(pair):
+    records, protocol = pair
+    result = qualify_construction(records, protocol)
+    assert result["accepted"], result["failures"]
+    assert result["policy"]["equilibrium_certification"] is False
+
+
+def test_retained_200_ns_policies_remain_valid_without_rewriting_evidence(pair):
+    from gmxbuilder.modules.membrane.v4_reanalysis import _digest
+
+    records, protocol = pair
+    for record in records:
+        old = copy.deepcopy(record["v4_protocol"])
+        old["construction_policy"]["maximum_npt_ns"] = 200.0
+        old["sha256"] = _digest(old)
+        record["v4_protocol"] = old
+        for field in ("local_conformations", "construction_platform"):
+            record["trajectory_analysis"][field]["policy"]["maximum_npt_ns"] = 200.0
+    original = copy.deepcopy(records)
+    assert qualify_construction(records, protocol)["accepted"]
+    assert records == original
+    records[0]["npt_ps"] = 210000
+    result = qualify_construction(records, protocol)
+    assert not result["accepted"]
+    assert "recorded production budget" in str(result["failures"])
 
 
 def test_bulk_replica_difference_is_diagnostic_when_local_conformers_agree(pair):
@@ -258,12 +293,18 @@ def test_frozen_primary_is_invalid():
         platform_metrics(np.ones(2000))
 
 
-def test_queue_assembly_and_reader_use_the_same_admission(pair, tmp_path):
+@pytest.mark.parametrize("quantitative", [False, True])
+def test_queue_assembly_and_reader_use_the_same_admission(
+    pair, tmp_path, monkeypatch, quantitative
+):
+    from gmxbuilder.modules.membrane.area_model import converged_library_area
+
     records, protocol = pair
     entry = {"lipid": "POPC", "family": "charmm36m-lipid", "v4_protocol": protocol}
     roots = []
     for index, metadata in enumerate(records, 1):
-        metadata["trajectory_analysis"]["stationarity"]["uncertainty_estimated"] = False
+        if not quantitative:
+            metadata["trajectory_analysis"]["stationarity"]["uncertainty_estimated"] = False
         root = tmp_path / f"replica-{index}"
         roots.append(root)
         target = root / entry["family"] / entry["lipid"]
@@ -277,7 +318,7 @@ def test_queue_assembly_and_reader_use_the_same_admission(pair, tmp_path):
             )
     result = queue.entry_assessment(tmp_path, entry, 2)
     assert result["queue_complete"], result
-    assert not result["area_converged"]
+    assert result["area_converged"] == quantitative
     assembled = assemble_entry(
         tmp_path, roots, entry["family"], entry["lipid"], tmp_path / "library"
     )
@@ -285,6 +326,13 @@ def test_queue_assembly_and_reader_use_the_same_admission(pair, tmp_path):
     library = EquilibratedLipidLibrary(roots=[tmp_path / "library"])
     assert library.has("POPC", "charmm36m", "charmm36m")
     assert queue.assemble_completed(tmp_path, entry, 2)["status"] == "present"
+    monkeypatch.setenv("GMXBUILDER_LIPID_LIBRARY", str(tmp_path / "library"))
+    measured = converged_library_area("POPC", "charmm36m", temperature_K=protocol["temperature_K"])
+    if quantitative:
+        assert measured == pytest.approx(0.65, abs=0.001)
+        assert converged_library_area("POPC", "charmm36m", temperature_K=999) is None
+    else:
+        assert measured is None
     path = tmp_path / "library" / entry["family"] / entry["lipid"] / "metadata.json"
     metadata = json.loads(path.read_text())
     metadata["replica_records"][1]["quality"]["passed"] = False

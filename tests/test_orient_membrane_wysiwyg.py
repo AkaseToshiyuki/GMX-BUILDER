@@ -11,15 +11,16 @@ from gmxbuilder.core.system import System
 from gmxbuilder.modules.membrane.builder import MembraneBuilder
 from gmxbuilder.modules.membrane.orient import (
     _analyze_tm_helix_bundle,
+    _axial_tm_segments,
     _find_best_ppm_orientation,
     _membrane_transfer_score,
     _scan_ppm_z_and_tilt,
+    apply_auto_orientation,
 )
 from gmxbuilder.modules.membrane.orient_module import (
     OrientModule,
     assess_membrane_orientation,
 )
-from tests.prerequisites import requires_lfs_assets
 
 
 def _synthetic_helical_bundle(tilt_degrees: float = 24.0) -> Structure:
@@ -62,13 +63,13 @@ def test_orientation_viewer_uses_backend_coordinates_and_fixed_membrane():
     app_js = (
         Path(__file__).parents[1] / "src" / "gmxbuilder" / "web" / "static" / "app.js"
     ).read_text(encoding="utf-8")
-    redraw = app_js.split("function _redrawOrientViewer()", 1)[1].split(
+    redraw = app_js.split("function _redrawOrientViewer(", 1)[1].split(
         "window._redrawOrientViewer", 1
     )[0]
-    assert "drawMembranePlane(v, 0.0, halfThick, 0.0, 0.0);" in redraw
+    assert "GMXOrientation.aa.planes(v, pdb);" in redraw
     assert "planeZ" not in redraw
     assert "'/api/orient-preview/' + state.taskId" in app_js
-    assert "await window._loadOrientationCheckpointPreview()" in app_js
+    assert "await pose.loadChecked(currentPose)" in app_js
 
 
 def test_orientation_resume_uses_incremental_step_config():
@@ -80,11 +81,9 @@ def test_orientation_resume_uses_incremental_step_config():
     )[0]
     assert "var savedConfig = taskState && taskState.step_orient_config" in restore
     assert "var savedResult = taskState && taskState.orient" in restore
-    assert "_orientPhi = phi" in restore
-    assert "_setOrientationModeUI();" in restore
+    assert "GMXOrientation.aa.restore(config)" in restore
 
 
-@requires_lfs_assets
 def test_membrane_builder_preserves_checked_orientation(monkeypatch):
     structure = Structure(
         coordinates=np.array(
@@ -258,3 +257,79 @@ def test_orientation_quality_detects_tilted_bundle_and_buried_non_tm_region():
     assert quality["non_tm_core_residue_count"] == 6
     assert any("transmembrane-helix bundle" in warning for warning in quality["warnings"])
     assert any("non-transmembrane" in warning for warning in quality["warnings"])
+
+
+def test_asymmetric_protein_depth_scan_is_independent_of_coordinate_origin():
+    # An all-polar score favours the empty slab outside the short end if the
+    # search grid is reflected about the file origin instead of the Z extent.
+    coords = np.zeros((9, 3))
+    coords[:, 2] = [-10, -6, -3, -2, -1, 0, 1, 2, 5]
+    for origin in (0.0, 125.5, -22.0):
+        shifted = coords + [0, 0, origin]
+        dz, _, _, _ = _scan_ppm_z_and_tilt(shifted, np.ones(9), 1.52, 0, 50, 0.95)
+        assert -5 <= dz + origin <= 10
+        if origin == 0.0:
+            baseline = dz
+        np.testing.assert_allclose(dz + origin, baseline, atol=1e-10)
+
+
+def test_ppm_places_helices_despite_polar_domains_and_a_remote_tail():
+    # Polar neighbours make water-only placement cheaper than insertion.
+    # Independent known helix endpoints must still cross the two interfaces.
+    bundle = _synthetic_helical_bundle(tilt_degrees=0)
+    extra = np.concatenate([bundle.coordinates + [0.5, 0, 0], [[0, 0, -12]]])
+    n = len(extra)
+    structure = Structure(
+        coordinates=np.vstack((bundle.coordinates, extra)),
+        box_vectors=np.eye(3) * 40,
+        atom_names=bundle.atom_names + ["CA"] * n,
+        resnames=bundle.resnames + ["GLU"] * n,
+        resids=list(bundle.resids) + list(range(n)),
+        chain_ids=bundle.chain_ids + ["P"] * n,
+        elements=["C"] * (n + bundle.num_atoms),
+    )
+    old = structure.coordinates.copy()
+    result = apply_auto_orientation(structure, method="ppm", half_thickness=1.52)
+    z = structure.coordinates[: bundle.num_atoms, 2].reshape(4, 24).copy()
+    assert np.all(z[:, 0] <= -1.52 + 1e-9)
+    assert np.all(z[:, -1] >= 1.52 - 1e-9)
+    assert abs(result["z_offset"]) < 0.25
+    np.testing.assert_allclose(
+        np.linalg.norm(old - old[-1], axis=1),
+        np.linalg.norm(structure.coordinates - structure.coordinates[-1], axis=1),
+        atol=1e-10,
+    )
+    # A translated input must reproduce the same pose, including the tilt.
+    structure.coordinates[:] = old + [0, 0, 100]
+    apply_auto_orientation(structure, method="ppm", half_thickness=1.52)
+    np.testing.assert_allclose(
+        structure.coordinates[: bundle.num_atoms, 2].reshape(4, 24), z, atol=1e-9
+    )
+
+
+def test_axial_evidence_counts_segments_once_and_respects_breaks():
+    protein = _synthetic_helical_bundle(tilt_degrees=0)
+    coords = protein.coordinates.copy()
+    # A is intact, B is split between chains, C has a missing stretch,
+    # D lies parallel to the membrane. Overlapping windows of A count once.
+    protein.chain_ids[36:48] = ["X"] * 12
+    coords[60:72, 2] += 1.5
+    coords[72:] = coords[72:, [2, 1, 0]]
+    np.testing.assert_array_equal(_axial_tm_segments(protein, coords), [[0, 23]])
+
+
+def test_ppm_finds_narrow_shared_depth_with_a_disagreeing_segment():
+    # The window common to the first two antiparallel spans is only 0.01 nm.
+    # A third span at a different depth must not drag the bilayer away.
+    coords = np.zeros((6, 3))
+    coords[:, 2] = [-7.02, -4.01, -4.01, -7.02, 6.0, 9.5]
+    dz, _, _, _ = _scan_ppm_z_and_tilt(
+        coords,
+        np.ones(6),
+        1.5,
+        30,
+        10,
+        0.95,
+        tm_spans=np.array([[0, 1], [2, 3], [4, 5]]),
+    )
+    assert 5.51 - 1e-9 <= dz <= 5.52 + 1e-9

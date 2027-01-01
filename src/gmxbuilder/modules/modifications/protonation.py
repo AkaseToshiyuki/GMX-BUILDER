@@ -117,23 +117,53 @@ _STATE_DEFINITIONS: dict[str, list[tuple[str, dict[str, str], int, str]]] = {
         ("HIS_P", {"amber": "HIP", "charmm": "HSP", "opls": "HISH"}, 1, "Doubly protonated (+1)"),
     ],
     "ASP": [
-        ("ASP", {"amber": "ASP", "charmm": "ASP"}, -1, "Deprotonated (-1) — aspartate"),
-        ("ASP_H", {"amber": "ASH", "charmm": "ASPP"}, 0, "Neutral (0) — aspartic acid"),
+        (
+            "ASP",
+            {"amber": "ASP", "charmm": "ASP", "opls": "ASP"},
+            -1,
+            "Deprotonated (-1) — aspartate",
+        ),
+        (
+            "ASP_H",
+            {"amber": "ASH", "charmm": "ASPP", "opls": "ASPH"},
+            0,
+            "Neutral (0) — aspartic acid",
+        ),
     ],
     "GLU": [
-        ("GLU", {"amber": "GLU", "charmm": "GLU"}, -1, "Deprotonated (-1) — glutamate"),
-        ("GLU_H", {"amber": "GLH", "charmm": "GLUP"}, 0, "Neutral (0) — glutamic acid"),
+        (
+            "GLU",
+            {"amber": "GLU", "charmm": "GLU", "opls": "GLU"},
+            -1,
+            "Deprotonated (-1) — glutamate",
+        ),
+        (
+            "GLU_H",
+            {"amber": "GLH", "charmm": "GLUP", "opls": "GLUH"},
+            0,
+            "Neutral (0) — glutamic acid",
+        ),
     ],
     "LYS": [
-        ("LYS_P", {"amber": "LYS", "charmm": "LYS"}, 1, "Protonated (+1) — lysine"),
-        ("LYS_N", {"amber": "LYN", "charmm": "LSN"}, 0, "Neutral (0) — deprotonated"),
+        ("LYS_P", {"amber": "LYS", "charmm": "LYS", "opls": "LYS"}, 1, "Protonated (+1) — lysine"),
+        (
+            "LYS_N",
+            {"amber": "LYN", "charmm": "LSN", "opls": "LYSN"},
+            0,
+            "Neutral (0) — deprotonated",
+        ),
     ],
     "CYS": [
-        ("CYS", {"amber": "CYS", "charmm": "CYS"}, 0, "Protonated (0) — free cysteine"),
+        (
+            "CYS",
+            {"amber": "CYS", "charmm": "CYS", "opls": "CYS"},
+            0,
+            "Protonated (0) — free cysteine",
+        ),
         ("CYS_M", {"amber": "CYM", "charmm": "CYM"}, -1, "Deprotonated (-1) — thiolate"),
     ],
     "TYR": [
-        ("TYR", {"amber": "TYR", "charmm": "TYR"}, 0, "Protonated (0) — tyrosine"),
+        ("TYR", {"amber": "TYR", "charmm": "TYR", "opls": "TYR"}, 0, "Protonated (0) — tyrosine"),
         # TYM is provided by neither shipped force field, so this state is
         # filtered out below rather than offered and then rejected at grompp.
         ("TYR_M", {"amber": "TYM", "charmm": "TYM"}, -1, "Deprotonated (-1) — tyrosinate"),
@@ -188,7 +218,9 @@ def resolve_titratable_states(force_field: str | None = None) -> dict[str, list[
     for parent, definitions in _STATE_DEFINITIONS.items():
         states = []
         for state_id, names, charge, description in definitions:
-            name = names.get(family, names[_DEFAULT_FAMILY])
+            name = names.get(family)
+            if name is None:
+                continue
             if available is not None and name.upper() not in available:
                 continue
             states.append(ProtonationState(state_id, name, charge, description))

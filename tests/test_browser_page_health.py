@@ -33,6 +33,7 @@ EXPECTED_SCRIPTS = [
     "ions.js",
     "resource_queue.js",
     "app.js",
+    "app_parts/orientation.js",
     "app_parts/custom_lipids.js",
     "app_parts/structure_processing.js",
     "app_parts/simulation.js",
@@ -50,3 +51,29 @@ def test_page_scripts_complete_in_order_and_workflows_are_interactive(page):
     )
     assert not page.execute_script("return document.getElementById('task-grid').inert")
     assert page.execute_script("return window.__browserErrors") == []
+
+
+def test_resume_row_gives_extra_space_to_the_task_id(page):
+    """The complete 32-character ID fits, even after the queue notice loads."""
+    original = page.get_window_size()
+    try:
+        for width in [1600, 1024, 390]:
+            page.set_window_size(width, 940)
+            layout = page.execute_script("""
+              const input=document.getElementById('resume-task-id');
+              input.value='0123456789abcdef0123456789abcdef';
+              const row=input.parentElement.getBoundingClientRect();
+              const field=input.getBoundingClientRect();
+              const button=document.getElementById('resume-task-btn').getBoundingClientRect();
+              const hint=document.getElementById('task-retention-notice').getBoundingClientRect();
+              const inline=hint.top<field.bottom;
+              const right=inline?hint.right:button.top<field.bottom?button.right:field.right;
+              return {width:field.width,inline,remaining:row.right-right,
+                overflow:input.scrollWidth-input.clientWidth,available:row.width};
+            """)
+            assert layout["overflow"] <= 1, layout
+            assert abs(layout["remaining"]) <= 2, layout
+            if width == 390:
+                assert not layout["inline"]
+    finally:
+        page.set_window_size(**original)

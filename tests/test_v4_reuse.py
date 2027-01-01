@@ -1,5 +1,6 @@
 """V4 reuse namespace, provenance and publication boundaries; no dynamics."""
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -73,6 +74,28 @@ def test_exporter_compatibility_is_bound_to_audit_and_excludes_changed_parameter
     for name in ("PPCPL", "PPEPL", "LYSPG", "POP2", "PAPI", "SAPI", "SOP2"):
         assert not v4_reuse._exporter_compatibility(registry, name)
     assert not v4_reuse._exporter_compatibility({**registry, "review_date": "changed"}, "POPC")
+
+
+def test_sampling_mdp_compatibility_matches_every_original_npt_digest():
+    from gmxbuilder.modules.membrane.lipid_equilibration import LipidEquilibrationBuilder
+
+    package = Path(v4_reuse.__file__).parents[2]
+    mapping = json.loads((package / "data/v4_charmm_reuse_compatibility.json").read_text())
+    registry = v4_reuse.audit_registry()
+    assert mapping["exporter_files"]["io/mdp.py"] == {
+        "prior": registry["exporter_files"]["io/mdp.py"],
+        "current": v4_reuse.file_digest(package / "io/mdp.py"),
+    }
+    for name in mapping["entries"]:
+        for ff in ("charmm36", "charmm36m"):
+            protocol = resolve_protocol(name, f"{ff}-lipid")
+            rendered = LipidEquilibrationBuilder._mdp(
+                "npt", 0, protocol["temperature_K"], force_field=ff
+            )
+            assert (
+                hashlib.sha256(rendered.encode()).hexdigest()
+                == registry["entries"][name]["mdp_sha256"]
+            )
 
 
 @pytest.mark.parametrize(
@@ -287,14 +310,35 @@ def test_existing_target_work_is_never_replaced(reusable):
     assert (work / "sentinel").read_text() == "retained work"
 
 
+@pytest.fixture(scope="module")
+def publication_snapshot():
+    # Only immutable serialized data can cross the boundary between fault injections.
+    return {}
+
+
+@pytest.fixture
+def published_metadata(publication_snapshot, request, monkeypatch):
+    if not publication_snapshot:
+        # Request the function-scoped publisher only for the first selected defect.
+        root, target, source = request.getfixturevalue("reusable")
+        assert publisher.publish(root, target, source, 2)
+        path = root / "replica-1" / target["family"] / target["lipid"] / "metadata.json"
+        publication_snapshot.update(
+            metadata=path.read_bytes(), evidence=json.dumps(v4_reuse.reuse_evidence(target))
+        )
+    evidence = json.loads(publication_snapshot["evidence"])
+    monkeypatch.setattr(v4_reuse, "reuse_evidence", lambda entry: evidence)
+    metadata = json.loads(publication_snapshot["metadata"])
+    # A broken baseline must not masquerade as successful rejection of a defect.
+    v4_reuse.validate_reused_metadata(metadata)
+    return metadata
+
+
 @pytest.mark.parametrize(
     "defect", ["failed-source", "protocol", "hash", "coordinates-origin", "independent", "tpr"]
 )
-def test_malformed_reuse_provenance_fails_closed(reusable, defect):
-    root, target, source = reusable
-    assert publisher.publish(root, target, source, 2)
-    path = root / "replica-1" / target["family"] / target["lipid"] / "metadata.json"
-    metadata = json.loads(path.read_text())
+def test_malformed_reuse_provenance_fails_closed(published_metadata, defect):
+    metadata = published_metadata
     proof = metadata["reused_from"]
     if defect == "failed-source":
         proof["source_metadata"]["quality"]["passed"] = False

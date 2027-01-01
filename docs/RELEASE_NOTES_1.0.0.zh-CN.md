@@ -13,6 +13,6 @@
   参数及力场兼容性契约。
 - 中英文手册更新安装前提、当前 API 行为、输出文件和科学边界。
 
-支持的组合以[支持矩阵](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/release-support.zh-CN.md)为准。其余 299 个注册脂质/来源组合尚未作为已准入构象库分发。初始化构象不证明膜平衡、新混合物的物理有效性或生产轨迹收敛；蛋白质、核酸、配体、自定义脂质及研究模型限制见[科学指南](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/SCIENTIFIC_COMPATIBILITY.zh-CN.md)。GROMACS 预处理及软件回归结果不能替代针对具体系统的物理验证。
+本次分发的脂质和参数后端见[支持矩阵](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/release-support.zh-CN.md)。其余 299 个注册脂质/来源组合尚未收录。蛋白质、核酸、配体和自定义脂质的建模条件见[科学指南](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/SCIENTIFIC_COMPATIBILITY.zh-CN.md)。
 
 安装见[下载与安装指南](https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/v1.0.0/docs/RELEASE.zh-CN.md)。升级保留较新的有效构象库缓存，升级后应检查实际可用状态。安装不启动分子动力学，也不启动离线构象库生产队列。

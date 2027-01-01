@@ -144,8 +144,7 @@ def install_one(spec: dict, target_root: Path, *, force: bool = False) -> str:
             for member in members:
                 validate_member(member, str(spec["archive_root"]))
             # Every member is restricted above. Use the standard data filter
-            # when the running Python provides it, while retaining 3.10
-            # compatibility for bootstrap environments without that keyword.
+            # when available (backported during the Python 3.11 series).
             extract_kwargs = (
                 {"filter": "data"}
                 if "filter" in inspect.signature(handle.extractall).parameters

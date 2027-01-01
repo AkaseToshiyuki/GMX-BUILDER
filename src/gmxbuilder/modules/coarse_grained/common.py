@@ -88,6 +88,7 @@ def run_checked(
     *,
     cwd: Path,
     timeout: float = 600.0,
+    native_threads: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one pinned scientific tool without a shell or inherited oversubscription."""
     if not args or not Path(args[0]).is_file():
@@ -97,6 +98,8 @@ def run_checked(
         configured_threads = int(env.get("GMXBUILDER_TASK_THREADS", "1"))
     except (TypeError, ValueError):
         configured_threads = 1
+    if native_threads is not None:
+        configured_threads = min(configured_threads, native_threads)
     threads = str(max(1, configured_threads))
     for name in (
         "OMP_NUM_THREADS",
@@ -134,7 +137,16 @@ def run_checked(
         ) from exc
     result = subprocess.CompletedProcess(args, process.returncode, stdout, None)
     if result.returncode != 0:
-        tail = "\n".join((result.stdout or "").splitlines()[-25:])
+        output = result.stdout or ""
+        tail = "\n".join(output.splitlines()[-25:])
+        if args[1:2] == ["grompp"]:
+            # The fatal-error footer may be far below the actual MDP diagnostic.
+            diagnostics = re.findall(
+                r"(?m)^(?:WARNING|ERROR) \d+[^\n]*\n(?:[ \t]+[^\n]+\n?)+", output
+            )
+            details = [block.strip() for block in diagnostics if block.strip() not in tail]
+            if details:
+                tail = "\n".join(details[:5]) + "\n" + tail
         raise ModuleConfigError(
             f"{Path(args[0]).name} failed with exit code {result.returncode}:\n{tail}"
         )
@@ -172,7 +184,9 @@ def normalize_composition(value: object, *, label: str) -> list[dict]:
         if not math.isfinite(ratio) or ratio <= 0:
             raise ModuleConfigError(f"{label} {name} ratio must be positive")
         merged[name] += ratio
-    total = sum(merged.values())
+    total = sum(merged[name] for name in sorted(merged))
+    if not math.isfinite(total):
+        raise ModuleConfigError(f"{label} leaflet ratio total must be finite")
     return [
         {"name": name, "ratio": ratio / total, **manifest[name]}
         for name, ratio in sorted(merged.items())
@@ -360,42 +374,146 @@ def molecules_table(text: str) -> list[tuple[str, int]]:
         if not active or not stripped:
             continue
         fields = stripped.split()
-        if len(fields) >= 2:
-            try:
-                entries.append((fields[0], int(fields[1])))
-            except ValueError:
-                continue
+        if len(fields) != 2 or not fields[1].isascii() or not fields[1].isdigit():
+            raise ModuleConfigError(f"Invalid Martini molecule count: {stripped}")
+        entries.append((fields[0], int(fields[1])))
     return entries
 
 
-def molecule_type_charges(texts: Iterable[str]) -> dict[str, float]:
-    """Extract net charges from GROMACS molecule-type atom tables."""
-    charges: dict[str, float] = {}
+def mapped_molecules(texts: dict[str, str], structure) -> list[str]:
+    """Match the ordered Martinize master to definitions and coordinate blocks."""
+    definitions: dict[str, list[tuple[str, str]]] = {}
+    for filename, text in texts.items():
+        if not filename.endswith(".itp"):
+            continue
+        section = name = ""
+        for line in text.splitlines():
+            row = line.partition(";")[0].strip()
+            if not row or row.startswith("#"):
+                continue
+            if row.startswith("["):
+                section = row.strip("[] ").strip().lower()
+                continue
+            fields = row.split()
+            if section == "moleculetype":
+                name = fields[0]
+                if name in definitions:
+                    raise ModuleConfigError(f"Duplicate mapped molecule definition {name}")
+                definitions[name] = []
+                section = ""
+            elif section == "atoms":
+                if not name or len(fields) < 5 or fields[0] != str(len(definitions[name]) + 1):
+                    raise ModuleConfigError(f"Invalid mapped atom order in {filename}")
+                definitions[name].append((fields[3], fields[4]))
+
+    ordered = []
+    offset = 0
+    for name, count in molecules_table(texts.get("protein.top", "")):
+        beads = definitions.get(name)
+        if not beads or count <= 0 or offset + count * len(beads) > structure.num_atoms:
+            raise ModuleConfigError(f"Invalid mapped molecule type or count for {name}")
+        for _ in range(count):
+            for residue, atom in beads:
+                if (structure.resnames[offset].strip(), structure.atom_names[offset].strip()) != (
+                    residue,
+                    atom,
+                ):
+                    raise ModuleConfigError(
+                        f"Mapped protein bead order differs from {name} at bead {offset + 1}"
+                    )
+                offset += 1
+            ordered.append(name)
+    if not ordered or offset != structure.num_atoms:
+        raise ModuleConfigError("Mapped protein.top does not account for all protein beads")
+    return ordered
+
+
+def molecule_type_atoms(texts: Iterable[str]):
+    """Parse the explicit atom tables emitted by Martinize, never infer absent charges."""
+    tables = {}
     for text in texts:
-        current: str | None = None
-        section = ""
-        awaiting_type = False
+        name = section = ""
         for raw in str(text).splitlines():
-            line = raw.split(";", 1)[0].strip()
-            if not line:
+            line = raw.partition(";")[0].strip()
+            if not line or line.startswith("#"):
                 continue
             if line.startswith("["):
-                section = line.strip("[] ").lower()
-                awaiting_type = section == "moleculetype"
+                if section == "moleculetype":
+                    raise ModuleConfigError("Missing Martini molecule definition")
+                section = line.strip("[] ").strip().lower()
                 continue
-            if awaiting_type:
-                current = line.split()[0]
-                charges.setdefault(current, 0.0)
-                awaiting_type = False
-                continue
-            if section == "atoms" and current:
-                fields = line.split()
-                if len(fields) >= 7:
-                    try:
-                        charges[current] += float(fields[6])
-                    except ValueError:
-                        pass
-    return charges
+            fields = line.split()
+            if section == "moleculetype":
+                name = fields[0]
+                if len(fields) != 2 or not fields[1].isdigit() or name in tables:
+                    raise ModuleConfigError(f"Invalid or duplicate Martini molecule {name}")
+                tables[name] = []
+                section = ""
+            elif section == "atoms":
+                if not name or len(fields) < 7 or fields[0] != str(len(tables[name]) + 1):
+                    raise ModuleConfigError(f"Invalid Martini atom order or columns in {name}")
+                try:
+                    charge = float(fields[6])
+                    if not np.isfinite(charge):
+                        raise ValueError
+                except ValueError as exc:
+                    raise ModuleConfigError(
+                        f"Invalid Martini atom charge in {name} at bead {fields[0]}"
+                    ) from exc
+                tables[name].append((fields[3], fields[4], charge))
+        if section == "moleculetype":
+            raise ModuleConfigError("Missing Martini molecule definition")
+    if any(not rows for rows in tables.values()):
+        raise ModuleConfigError("Empty Martini molecule atom table")
+    return tables
+
+
+def molecule_type_charges(texts: Iterable[str]) -> dict[str, float]:
+    return {name: sum(q for _, _, q in rows) for name, rows in molecule_type_atoms(texts).items()}
+
+
+def verify_martini_topology(system, text):
+    """Check the full ordered GRO stream, including exports without MDPs."""
+    tables = molecule_type_atoms((system.metadata.get("cg_topology_texts") or {}).values())
+    beads = {name: [(r, a) for r, a, _ in rows] for name, rows in tables.items()}
+    charges = {name: sum(q for _, _, q in rows) for name, rows in tables.items()}
+    standard = {"W": 0.0, "NA": 1.0, "CL": -1.0}
+    lipids = lipid_viewer_topologies()
+    if set(tables).intersection(standard.keys() | lipids.keys()):
+        raise ModuleConfigError("Conflicting Martini molecule definitions")
+    structure = system.structure
+    offset = 0
+    net = 0.0
+    for name, count in molecules_table(text):
+        if name in standard:
+            block = [(name, name)]
+            charge = standard[name]
+        elif name in lipids:
+            block = [(name, a) for a in lipids[name]["atom_names"]]
+            charge = float(load_manifest()["lipids"][name]["charge"])
+        elif name in tables:
+            block = beads[name]
+            charge = charges[name]
+        else:
+            raise ModuleConfigError(f"Cannot verify final net charge for molecule type(s): {name}")
+        if not block or count > (structure.num_atoms - offset) // len(block):
+            raise ModuleConfigError(f"Martini topology/GRO count mismatch at {name}")
+        net += charge * count
+        for _ in range(count):
+            for residue, atom in block:
+                if (structure.resnames[offset].strip(), structure.atom_names[offset].strip()) != (
+                    residue,
+                    atom,
+                ):
+                    raise ModuleConfigError(
+                        f"Martini topology/GRO order mismatch for {name} at bead {offset + 1}"
+                    )
+                offset += 1
+    if not offset or offset != structure.num_atoms:
+        raise ModuleConfigError("Martini topology does not account for all GRO beads")
+    if not np.isfinite(net) or abs(net) > 1e-4:
+        raise ModuleConfigError(f"Final Martini system is not neutral (net charge {net:+.4f} e)")
+    return net
 
 
 def topology_texts_from_dir(directory: Path) -> dict[str, str]:
@@ -436,6 +554,13 @@ def system_from_gro(path: Path, topology_text: str, *, metadata: dict) -> System
         else:
             groups[ComponentKind.UNKNOWN].append(index)
 
+    # GRO has no chain column. Restore the original identities after COBY order verification.
+    protein_rows = metadata.get("cg_protein_chains")
+    if protein_rows is not None:
+        if len(groups[ComponentKind.PROTEIN]) != len(protein_rows):
+            raise ModuleConfigError("Mapped protein bead count changed during construction")
+        for index, chain in zip(groups[ComponentKind.PROTEIN], protein_rows, strict=True):
+            structure.chain_ids[index] = chain
     components: list[Component] = []
     labels = {
         ComponentKind.PROTEIN: "CG Protein",
@@ -496,14 +621,5 @@ def rotation_matrix(x_deg: float, y_deg: float, z_deg: float) -> np.ndarray:
     rx = np.array([[1, 0, 0], [0, math.cos(x), -math.sin(x)], [0, math.sin(x), math.cos(x)]])
     ry = np.array([[math.cos(y), 0, math.sin(y)], [0, 1, 0], [-math.sin(y), 0, math.cos(y)]])
     rz = np.array([[math.cos(z), -math.sin(z), 0], [math.sin(z), math.cos(z), 0], [0, 0, 1]])
-    return rz @ ry @ rx
-
-
-def residue_groups(system: System, indices: Iterable[int]) -> list[np.ndarray]:
-    groups: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for raw in indices:
-        index = int(raw)
-        groups[(str(system.structure.resnames[index]), int(system.structure.resids[index]))].append(
-            index
-        )
-    return [np.asarray(value, dtype=np.int64) for value in groups.values()]
+    # COBY MOLECULE.rotate_coords multiplies Rx, Ry and Rz in this order.
+    return rx @ ry @ rz

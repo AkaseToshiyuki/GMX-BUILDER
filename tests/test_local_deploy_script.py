@@ -168,3 +168,90 @@ def test_the_drift_scan_ignores_settings_that_are_not_always_written():
     assert "GMXBUILDER_GAFF_CACHE" not in scanned
     assert "GMXBUILDER_EXTENSIONS" not in scanned
     assert "GMXBUILDER_TASK_DIR" in scanned
+
+
+def test_restart_accepts_a_slow_cold_start(tmp_path):
+    from gmxbuilder import __version__
+
+    counter = tmp_path / "polls"
+    for name, contents in {
+        "sleep": "exit 0",
+        "systemctl": 'case "$*" in *show*) echo inactive;; *is-failed*) exit 1;; *) exit 0;; esac',
+        # Stopped service. Simulate more than thirty failed polls.
+        "curl": (
+            f'file="{counter}"\nn=$(cat "$file" 2>/dev/null || echo 0)\n'
+            'echo "$((n + 1))" > "$file"\n'
+            f"""if (( n >= 34 )); then echo '{{"version":"{__version__}"}}'; fi"""
+        ),
+    }.items():
+        stub = tmp_path / name
+        stub.write_text("#!/usr/bin/env bash\n" + contents + "\n")
+        stub.chmod(0o755)
+    result = _run(
+        "--allow-dirty",
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "GMXBUILDER_INSTALL_LOCK": str(tmp_path / "test.lock"),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert int(counter.read_text()) >= 35
+
+
+def test_restart_requires_confirmed_idle_service(tmp_path):
+    import fcntl
+    import json
+
+    for name, contents in {
+        "systemctl": """
+case "$2" in
+  show) echo "$STATE";;
+  list-units) exit "$WORKERS";;
+  restart) exit 87;;
+  *) exit 96;;
+esac
+""",
+        "curl": 'echo "$HEALTH"; exit "$HTTP"',
+        "git": "exit 0",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text("#!/usr/bin/env bash\n" + contents + "\n")
+        stub.chmod(0o755)
+    lock = tmp_path / "install.lock"
+    keys = ("builds_active", "builds_queued", "operations_active", "operations_queued")
+    idle = dict.fromkeys(keys, 0) | {"installation_lock_supported": True, "status": "ok"}
+
+    def run(health, **changes):
+        env = {
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "GMXBUILDER_INSTALL_LOCK": str(lock),
+            "HEALTH": health if isinstance(health, str) else json.dumps(health),
+            "HTTP": "0",
+            "WORKERS": "0",
+            "STATE": "active",
+        }
+        return _run(env=env | changes).returncode
+
+    assert run(idle) == 87
+    assert run("", STATE="inactive", HTTP="7") == 87
+    assert run(idle, STATE="activating") == 1
+    assert run(idle, WORKERS="1") == 1
+    with lock.open("rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        assert run(idle) == 1
+    for error in ("22", "28"):
+        assert run(idle, HTTP=error) == 1
+    for body in (
+        "{",
+        {},
+        [],
+        idle | {"status": "down"},
+        idle | {"installation_lock_supported": False},
+    ):
+        assert run(body) == 1
+    for key in keys:
+        assert run({k: v for k, v in idle.items() if k != key}) == 1
+        assert run(idle | {key: 1}) == 1
+    for value in (-1, "0", False, 0.0, None):
+        assert run(idle | {keys[0]: value}) == 1

@@ -51,6 +51,11 @@ class CGenFFTemplate:
     atomtypes_path: Path
     cgenff_version: str | None
     maximum_penalty: float | None
+    stream_residue: str | None = None
+    mol2_title: str | None = None
+    mol2_residue: str | None = None
+    molecule: object | None = None
+    review_terms: tuple[dict, ...] = ()
 
 
 def _clean(line: str) -> str:
@@ -245,6 +250,50 @@ def _bundled_atom_types(force_field: str) -> set[str]:
     return names
 
 
+def _lj_values(epsilon, radius):
+    epsilon, radius = float(epsilon), float(radius)
+    if (
+        not math.isfinite(epsilon)
+        or not math.isfinite(radius)
+        or epsilon > 0
+        or radius < 0
+        or (epsilon < 0 and radius == 0)
+    ):
+        raise ModuleConfigError("Unsupported CHARMM Lennard-Jones coefficient or radius")
+    return epsilon, radius
+
+
+def _special_pairs(pairs, atoms, nonbonded, special, nbfix, exceptions, bundled):
+    """Explicit intramolecular LJ-14 only. Never redefine a shared atom type."""
+    if any(left in bundled and right in bundled for left, right in nbfix):
+        raise ModuleConfigError("STR NBFIX cannot redefine two bundled types for the entire system")
+    if special.keys() & bundled:
+        raise ModuleConfigError("STR special 1-4 parameters cannot override bundled atom types")
+    output = []
+    for left, right in pairs:
+        types = (atoms[left - 1][1], atoms[right - 1][1])
+        key = tuple(sorted(types))
+        line = f"{left:6d} {right:6d} 1"
+        if key in exceptions:
+            # NBFIX gives full Rmin, unlike the per-type Rmin/2 columns.
+            epsilon, rmin = exceptions[key]
+        elif key in nbfix:
+            raise ModuleConfigError("An intramolecular NBFIX pair needs explicit 1-4 parameters")
+        elif any(t in special for t in types):
+            if any(t in bundled or t not in nonbonded for t in types):
+                raise ModuleConfigError(
+                    "Cannot resolve special STR 1-4 pair with an unspecified or bundled partner"
+                )
+            (e1, r1), (e2, r2) = (special.get(t, nonbonded[t]) for t in types)
+            epsilon, rmin = math.sqrt(abs(e1)) * math.sqrt(abs(e2)), r1 + r2
+        else:
+            output.append(line)
+            continue
+        sigma = 0.1 * rmin / (2 ** (1 / 6))
+        output.append(f"{line} {sigma:.12e} {4.184 * abs(epsilon):.12e}")
+    return output
+
+
 def prepare_cgenff_molecule(
     ligand_name: str,
     mol2_path: str | Path,
@@ -282,16 +331,22 @@ def prepare_cgenff_molecule(
     residue_charge = None
     atoms: list[tuple[str, str, float]] = []
     bonds: list[tuple[str, str]] = []
+    doubles = []
     impropers: list[tuple[str, str, str, str]] = []
     bond_params: list[tuple[tuple[str, ...], tuple[float, ...]]] = []
     angle_params: list[tuple[tuple[str, ...], tuple[float, ...]]] = []
     dihedral_params: list[tuple[tuple[str, ...], tuple[float, ...]]] = []
     improper_params: list[tuple[tuple[str, ...], tuple[float, ...]]] = []
     nonbonded: dict[str, tuple[float, float]] = {}
-    nbfix: list[tuple[str, str, float, float]] = []
+    nbfix = {}
+    special = {}
+    exceptions = {}
+    review_terms = []
+    penalty_pattern = re.compile(r"\bpenalty\s*[=:]?\s*(\d+(?:\.\d+)?)", re.I)
     mode = ""
     section = ""
 
+    residue_types = set()
     stream_record_count = 0
     topology_record_count = 0
     parameter_record_count = 0
@@ -314,14 +369,44 @@ def prepare_cgenff_molecule(
         )
         fields = line.split()
         keyword = fields[0].upper()
+        if keyword == "END":
+            mode, section = "", ""
+            continue
+        comment = raw.partition("!")[2].strip()
+        if mode == "rtf" and keyword == "ATOM" and len(fields) >= 4:
+            match = penalty_pattern.search(comment) or re.match(
+                r"(\d+(?:\.\d+)?)\s+\d+\s+[A-Za-z]+\s", comment
+            )
+            if match and float(match[1]) >= 10:
+                review_terms.append(
+                    {"category": "charge", "atom": fields[1], "penalty": float(match[1])}
+                )
+        elif mode == "param" and section in {"BONDS", "ANGLES", "DIHEDRALS", "IMPROPERS"}:
+            match = penalty_pattern.search(comment)
+            if match and float(match[1]) >= 10:
+                count = {"BONDS": 2, "ANGLES": 3}.get(section, 4)
+                review_terms.append(
+                    {
+                        "category": section.lower(),
+                        "types": fields[:count],
+                        "penalty": float(match[1]),
+                    }
+                )
+        if keyword in {"RESI", "PRES"} and mode != "rtf":
+            raise ModuleConfigError("CGenFF STR requires a single RESI definition")
         if keyword == "MASS" and len(fields) >= 4:
             masses[fields[2]] = float(fields[3])
             continue
         if mode == "rtf":
-            if keyword == "RESI" and len(fields) >= 3:
+            if keyword in {"RESI", "PRES"}:
+                if keyword != "RESI" or residue_name is not None or len(fields) < 3:
+                    raise ModuleConfigError("CGenFF STR requires a single RESI definition")
+                if not re.fullmatch(r"[a-zA-Z0-9_.+-]{1,64}", fields[1]):
+                    raise ModuleConfigError("Invalid CGenFF STR residue name")
                 residue_name, residue_charge = fields[1].upper(), float(fields[2])
             elif keyword == "ATOM" and len(fields) >= 4:
                 atoms.append((fields[1], fields[2], float(fields[3])))
+                residue_types.add(fields[2])
                 _enforce_record_limit(
                     len(atoms),
                     MAX_CGENFF_MOLECULE_ATOMS,
@@ -339,6 +424,8 @@ def prepare_cgenff_molecule(
                     "topology record count",
                 )
                 bonds.extend(additions)
+                if keyword == "DOUBLE":
+                    doubles.extend(additions)
             elif keyword in {"IMPR", "IMPH"}:
                 values = fields[1:]
                 if len(values) % 4:
@@ -391,11 +478,29 @@ def prepare_cgenff_molecule(
                     raise ModuleConfigError("Expected CHARMM harmonic improper: types K 0 psi0")
                 improper_params.append((tuple(fields[:4]), (float(fields[4]), float(fields[6]))))
                 parameter_record_count += 1
-            elif section == "NONBONDED" and len(fields) >= 4 and fields[0] in masses:
-                nonbonded[fields[0]] = (float(fields[2]), float(fields[3]))
+            elif section == "NONBONDED" and (fields[0] in masses or fields[0] in residue_types):
+                if (
+                    len(fields) not in (4, 7)
+                    or float(fields[1]) != 0
+                    or fields[0] in nonbonded
+                    or (len(fields) == 7 and float(fields[4]) != 0)
+                ):
+                    raise ModuleConfigError(
+                        "Unsupported or repeated NONBONDED record, including its 1-4 fields"
+                    )
+                nonbonded[fields[0]] = _lj_values(*fields[2:4])
+                if len(fields) == 7:
+                    special[fields[0]] = _lj_values(*fields[5:7])
                 parameter_record_count += 1
-            elif section == "NBFIX" and len(fields) >= 4:
-                nbfix.append((fields[0], fields[1], float(fields[2]), float(fields[3])))
+            elif section == "NBFIX":
+                key = tuple(sorted(fields[:2]))
+                if len(fields) not in (4, 6) or key in nbfix:
+                    raise ModuleConfigError(
+                        "Unsupported or repeated NBFIX record, including its 1-4 fields"
+                    )
+                nbfix[key] = _lj_values(*fields[2:4])
+                if len(fields) == 6:
+                    exceptions[key] = _lj_values(*fields[4:6])
                 parameter_record_count += 1
             elif section == "CMAP":
                 raise ModuleConfigError(
@@ -411,11 +516,6 @@ def prepare_cgenff_molecule(
 
     if residue_name is None or residue_charge is None or not atoms:
         raise ModuleConfigError("CGenFF STR file does not contain one complete RESI topology")
-    if residue_name != name:
-        raise ModuleConfigError(
-            f"CGenFF STR residue is {residue_name}, but the retained molecule is {name}; "
-            "use the same residue name on the ParamChem website"
-        )
     stream_names = [item[0] for item in atoms]
     if stream_names != atom_names:
         raise ModuleConfigError(
@@ -423,6 +523,8 @@ def prepare_cgenff_molecule(
             "MOL2 file used to generate this ParamChem STR file"
         )
     atom_index = {atom: index + 1 for index, atom in enumerate(atom_names)}
+    if not math.isfinite(residue_charge) or not all(math.isfinite(item[2]) for item in atoms):
+        raise ModuleConfigError("Non-finite STR residue or atom charge")
     charge_sum = sum(item[2] for item in atoms)
     if abs(charge_sum - residue_charge) > 1e-4:
         raise ModuleConfigError(
@@ -434,6 +536,11 @@ def prepare_cgenff_molecule(
 
     type_by_atom = {atom: atom_type for atom, atom_type, _charge in atoms}
     graph_bonds = _validate_bond_graph_budget(atom_names, bonds)
+    from gmxbuilder.modules.forcefield.cgenff_identity import mol2_identity
+
+    molecule, title, residue = mol2_identity(
+        _read_bounded_text(mol2, "MOL2 file"), atom_names, elements, bonds, doubles, rounded_charge
+    )
     from gmxbuilder.io.top import TopologyWriter
 
     angles, dihedrals, pairs = TopologyWriter._generate_graph_terms(graph_bonds)
@@ -461,6 +568,7 @@ def prepare_cgenff_molecule(
     itp_path = output / f"{name}_cgenff.itp"
     bundled = _bundled_atom_types(force_field)
     used_types = {item[1] for item in atoms}
+    pair_lines = _special_pairs(pairs, atoms, nonbonded, special, nbfix, exceptions, bundled)
     missing_types = sorted(used_types - bundled)
     atomtype_lines = [
         "; Imported CGenFF atom types",
@@ -469,7 +577,15 @@ def prepare_cgenff_molecule(
     ]
     element_by_type: dict[str, str] = {}
     for (_atom, atom_type, _charge), element in zip(atoms, elements, strict=True):
-        element_by_type.setdefault(atom_type, element)
+        if element_by_type.setdefault(atom_type, element) != element:
+            raise ModuleConfigError(f"Inconsistent elements for CGenFF atom type {atom_type}")
+        mass = masses.get(atom_type)
+        if mass is not None:
+            from rdkit import Chem
+
+            reference = Chem.GetPeriodicTable().GetAtomicWeight(_ATOMIC_NUMBERS[element])
+            if not math.isclose(mass, reference, abs_tol=0.5):
+                raise ModuleConfigError(f"MOL2 element disagrees with STR mass for {_atom}")
     for atom_type in missing_types:
         if atom_type not in masses or atom_type not in nonbonded:
             raise ModuleConfigError(
@@ -486,7 +602,7 @@ def prepare_cgenff_molecule(
         )
     if nbfix:
         atomtype_lines.extend(["", "[ nonbond_params ]", "; i j funct sigma epsilon"])
-        for left, right, epsilon_kcal, rmin_a in nbfix:
+        for (left, right), (epsilon_kcal, rmin_a) in nbfix.items():
             sigma_nm = abs(rmin_a) * 0.1 / (2.0 ** (1.0 / 6.0))
             atomtype_lines.append(
                 f"{left:<10s} {right:<10s} 1 {sigma_nm:.10e} {abs(epsilon_kcal) * 4.184:.10e}"
@@ -543,7 +659,7 @@ def prepare_cgenff_molecule(
                 )
     if pairs:
         lines.extend(["", "[ pairs ]", "; ai aj funct; graph-derived 1-4 pairs"])
-        lines.extend(f"{left:6d} {right:6d} 1" for left, right in pairs)
+        lines.extend(pair_lines)
     if impropers:
         lines.extend(["", "[ dihedrals ]", "; impropers: ai aj ak al funct phi0 k"])
         for names in impropers:
@@ -559,6 +675,9 @@ def prepare_cgenff_molecule(
     penalty_values = [
         float(item) for item in re.findall(r"penalty\s*[=:]?\s*([0-9]+(?:\.[0-9]+)?)", text, re.I)
     ]
+    # Numeric atom comments alone cannot certify a complete penalty summary.
+    if penalty_values:
+        penalty_values.extend(term["penalty"] for term in review_terms)
     maximum_penalty = max(penalty_values) if penalty_values else None
     if not np.isfinite(coordinates).all() or not math.isfinite(charge_sum):
         raise ModuleConfigError("CGenFF package contains non-finite numeric data")
@@ -572,4 +691,9 @@ def prepare_cgenff_molecule(
         atomtypes_path=atomtypes_path,
         cgenff_version=version,
         maximum_penalty=maximum_penalty,
+        review_terms=tuple(review_terms),
+        stream_residue=residue_name,
+        mol2_title=title,
+        mol2_residue=residue,
+        molecule=molecule,
     )

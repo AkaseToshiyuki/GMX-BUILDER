@@ -694,7 +694,7 @@ class LipidRegistry:
             -6,
             1070.97,
             # Exact sn-chain/headgroup identity follows the named native CHARMM residue.
-            "CCCCCCCC/C=C\\CCCCCCCC(=O)O[C@H](COC(=O)CCCCCCCCCCCCCCC)COP(=O)([O-])O[C@H]1[C@H](O)[C@@H](OP(=O)([O-])[O-])[C@H](OP(=O)([O-])[O-])[C@@H](OP(=O)([O-])O)[C@H]1O",
+            "CCCCCCCC/C=C\\CCCCCCCC(=O)O[C@H](COC(=O)CCCCCCCCCCCCCCC)COP(=O)([O-])O[C@@H]1[C@H](O)[C@H](OP(=O)([O-])[O-])[C@@H](OP(=O)([O-])[O-])[C@H](OP(=O)([O-])O)[C@H]1O",
         ),
         # ================================================================
         # Mixed / Special
@@ -1341,7 +1341,7 @@ class LipidRegistry:
             -6,
             1099.03,
             # Exact sn-chain/headgroup identity follows the named native CHARMM residue.
-            "CCCCCCCC/C=C\\CCCCCCCC(=O)O[C@H](COC(=O)CCCCCCCCCCCCCCCCC)COP(=O)([O-])O[C@H]1[C@H](O)[C@@H](OP(=O)([O-])[O-])[C@H](OP(=O)([O-])[O-])[C@@H](OP(=O)([O-])O)[C@H]1O",
+            "CCCCCCCC/C=C\\CCCCCCCC(=O)O[C@H](COC(=O)CCCCCCCCCCCCCCCCC)COP(=O)([O-])O[C@@H]1[C@H](O)[C@H](OP(=O)([O-])[O-])[C@@H](OP(=O)([O-])[O-])[C@H](OP(=O)([O-])O)[C@H]1O",
         ),
         # ================================================================
         # Ether / Plasmalogen lipids

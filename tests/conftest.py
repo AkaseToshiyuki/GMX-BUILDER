@@ -12,11 +12,27 @@ tools must be something you asked for, never something you forgot to turn off.
 CI runs the whole suite; local release checks follow the affected-module scope.
 """
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
 import pytest
 
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
+
+
+def pytest_configure(config):
+    """Isolate the server and its workers before collecting any test modules."""
+    root = TemporaryDirectory(prefix="gmxbuilder-pytest-")
+    config.add_cleanup(root.cleanup)
+    environment = pytest.MonkeyPatch()
+    config.add_cleanup(environment.undo)
+    task_root = Path(root.name) / "tasks"
+    task_root.mkdir(mode=0o700)
+    environment.setenv("GMXBUILDER_TASK_DIR", str(task_root))
+    environment.setenv("GMXBUILDER_RATE_LIMIT_DB", str(Path(root.name) / "rate.sqlite3"))
+    environment.delenv("GMXBUILDER_MANAGED_ROOT", raising=False)
 
 
 def pytest_addoption(parser):
@@ -94,38 +110,6 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
             "run without --fast before releasing.",
             yellow=True,
         )
-
-
-@pytest.fixture(scope="session", autouse=True)
-def isolated_task_root(tmp_path_factory):
-    """Keep task state out of the shared default root.
-
-    ``TaskManager`` defaults to ``/tmp/gmxbuilder_tasks``, so the suite
-    otherwise writes real task directories into a location shared with any
-    local instance and leaves them behind after the run. Tests that want a
-    specific root still replace ``task_manager`` directly.
-    """
-    import os
-
-    from gmxbuilder.web.task_manager import task_manager
-
-    # The environment variable alone is not enough: TASK_ROOT is read when
-    # task_manager is imported, which happens during collection, before any
-    # fixture runs. The variable is still set for anything spawned as a
-    # subprocess, and the already-constructed singleton is repointed directly.
-    previous_environment = os.environ.get("GMXBUILDER_TASK_DIR")
-    previous_root = task_manager.root
-    root = tmp_path_factory.mktemp("task-root")
-    os.environ["GMXBUILDER_TASK_DIR"] = str(root)
-    task_manager.root = root
-    try:
-        yield root
-    finally:
-        task_manager.root = previous_root
-        if previous_environment is None:
-            os.environ.pop("GMXBUILDER_TASK_DIR", None)
-        else:
-            os.environ["GMXBUILDER_TASK_DIR"] = previous_environment
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -268,10 +252,10 @@ def _require_browser_stack() -> None:
     # that promises a browser must fail loudly instead of quietly passing.
     required = os.environ.get("GMXBUILDER_REQUIRE_BROWSER", "").strip() == "1"
     if required:
-        pytest.importorskip(
-            "selenium",
-            reason="GMXBUILDER_REQUIRE_BROWSER=1 but selenium is absent",
-        )
+        try:
+            import selenium  # noqa: F401
+        except ImportError as exc:
+            pytest.fail(f"GMXBUILDER_REQUIRE_BROWSER=1 but selenium is unavailable: {exc}")
         if not shutil.which("geckodriver"):
             pytest.fail("GMXBUILDER_REQUIRE_BROWSER=1 but geckodriver is not installed")
         return
@@ -292,13 +276,6 @@ def live_server(tmp_path_factory):
     import uvicorn
 
     root = tmp_path_factory.mktemp("browser-tasks")
-    previous = {
-        "GMXBUILDER_TASK_DIR": os.environ.get("GMXBUILDER_TASK_DIR"),
-        "GMXBUILDER_RATE_LIMIT_DB": os.environ.get("GMXBUILDER_RATE_LIMIT_DB"),
-    }
-    os.environ["GMXBUILDER_TASK_DIR"] = str(root)
-    os.environ["GMXBUILDER_RATE_LIMIT_DB"] = str(root / "rate.sqlite3")
-
     from gmxbuilder.web.server import app
 
     port = _free_browser_port()
@@ -309,30 +286,31 @@ def live_server(tmp_path_factory):
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
+    from gmxbuilder.web.task_manager import task_manager
 
-    deadline = time.time() + 30
-    while time.time() < deadline and not server.started:
-        time.sleep(0.1)
-    if not server.started:
-        server.should_exit = True
-        pytest.skip("the application did not start in time")
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        # A graceful stop waits for open keep-alive connections, which under
-        # load held the suite for the whole timeout. Ask once, then insist.
-        server.should_exit = True
-        thread.join(timeout=5)
-        if thread.is_alive():
-            server.force_exit = True
+    with pytest.MonkeyPatch.context() as environment:
+        environment.setenv("GMXBUILDER_TASK_DIR", str(root))
+        environment.setenv("GMXBUILDER_RATE_LIMIT_DB", str(root / "rate.sqlite3"))
+        environment.setattr(task_manager, "root", root)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 30
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not server.started:
+                message = "the application did not start"
+                if os.environ.get("GMXBUILDER_REQUIRE_BROWSER") == "1":
+                    pytest.fail(message)
+                pytest.skip(message)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
             thread.join(timeout=5)
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+            if thread.is_alive():
+                server.force_exit = True
+                thread.join(timeout=5)
+            if thread.is_alive():
+                pytest.fail("browser test server did not stop")
 
 
 @pytest.fixture(scope="session")

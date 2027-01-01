@@ -21,11 +21,10 @@
   function atomAt(payload, index, local, component) {
     const text = key => payload.dictionaries[key].labels[payload.dictionaries[key].codes[index]];
     const residue = text('resids');
-    const bonds = Array.from(payload.targets.subarray(payload.offsets[index], payload.offsets[index+1]));
     const atom = {index:local, x:payload.xyz[index*3],y:payload.xyz[index*3+1],z:payload.xyz[index*3+2],
       serial:payload.ids[index]+1,atom:text('names'),resn:text('resnames'),chain:text('chains'),
       resi:Number.isSafeInteger(Number(residue))?Number(residue):payload.dictionaries.resids.codes[index]+1,
-      originalResi:residue,elem:text('elements'),bonds,bondOrder:bonds.map(()=>1),
+      originalResi:residue,elem:text('elements'),bonds:[],bondOrder:[],
       hetflag:!['PROTEIN','NUCLEIC_ACID'].includes(component.kind)};
     atom.style = GMXStyle.atomStyle(atom, component.kind, payload.data.resolution === 'coarse-grained');
     return atom;
@@ -184,11 +183,12 @@
     if (!host || !state.taskId) return null;
     const task = state.taskId,
       generation = epoch;
+    const current = stepResponseGuard(step);
     const ticket = Symbol();
     host._viewerTicket = ticket;
     const started = performance.now();
     const active = () =>
-      host._viewerTicket === ticket &&
+      host._viewerTicket === ticket && current() &&
       task === state.taskId &&
       generation === epoch &&
       host.closest('.panel.active');
@@ -282,9 +282,14 @@
         for (let start=0; start<indices.length; start+=2048) {
           if (!active()) return null;
           for (let j=start;j<Math.min(start+2048,indices.length);j++) {
-            const k=indices[j];
-            installed[j].bonds=Array.from(payload.targets.subarray(payload.offsets[k],payload.offsets[k+1]));
-            installed[j].bondOrder=installed[j].bonds.map(()=>1);
+            const k=indices[j], first=payload.offsets[k], count=payload.offsets[k+1]-first;
+            const bonds=new Array(count), orders=new Array(count);
+            for (let edge=0; edge<count; edge++) {
+              bonds[edge]=payload.targets[first+edge];
+              orders[edge]=1;
+            }
+            installed[j].bonds=bonds;
+            installed[j].bondOrder=orders;
           }
           if (performance.now() >= sliceDeadline) {
             await frame();

@@ -12,6 +12,23 @@ import threading
 from pathlib import Path
 
 
+def apply_opls_residue_names(path: Path, templates: dict) -> None:
+    """Expose OPLS RTP and HDB blocks under the same GROMACS residue names.
+
+    Resolve all aliases against the original table in one pass. In particular
+    LYSN uses the native LYS block, while GROMACS LYS means native LYSH.
+    """
+    if path.parent.name != "oplsaa.ff" or path.stem != "aminoacids":
+        return
+    aliases = {}
+    for line in path.with_suffix(".r2b").read_text().splitlines():
+        fields = line.split(";", 1)[0].split()
+        if fields:
+            residue, block = fields
+            aliases[residue] = templates[block]
+    templates.update(aliases)
+
+
 class RTPParser:
     """Parse GROMACS .rtp residue topology files."""
 
@@ -134,11 +151,15 @@ class RTPParser:
                     if current_section == "angles" and len(parts) >= 3:
                         res["angles"].append(tuple(parts[:3]))
                     elif current_section == "dihedrals" and len(parts) >= 4:
-                        res["dihedrals"].append(tuple(parts[:4]))
+                        # ILDN and OPLS proper torsions can explicitly override
+                        # defaults with multiple macros for the same atoms.
+                        res["dihedrals"].append(tuple(parts))
                     elif current_section == "impropers" and len(parts) >= 4:
                         # OPLS carries a fifth preprocessor macro such as
                         # improper_O_C_X_Y; preserve it for ITP output.
                         res["impropers"].append(tuple(parts))
+
+        apply_opls_residue_names(path, self._residues)
 
     def get_residue(self, name: str) -> dict | None:
         """Return the residue template dict, or None."""
@@ -321,16 +342,19 @@ def _apply_tdb_patch(base_template: dict, patch: dict) -> dict:
             existing.add(name)
     result["atoms"] = atoms
 
-    def update_terms(terms: list[tuple]) -> list[tuple]:
-        updated = []
-        for term in terms:
-            if any(name in deleted for name in term):
-                continue
-            updated.append(tuple(rename.get(name, name) for name in term))
-        return updated
-
-    for section in ("bonds", "angles", "dihedrals", "impropers", "cmap"):
-        result[section] = update_terms(result.get(section, []))
+    # Only atom references are patched. Parameter tokens remain verbatim.
+    for section, width in (
+        ("bonds", 2),
+        ("angles", 3),
+        ("dihedrals", 4),
+        ("impropers", 4),
+        ("cmap", 5),
+    ):
+        result[section] = [
+            tuple(rename.get(name, name) for name in term[:width]) + term[width:]
+            for term in result.get(section, [])
+            if deleted.isdisjoint(term[:width])
+        ]
 
     bonds = list(result["bonds"])
     for name, _atom_type, _charge, control in patch["add"]:

@@ -45,6 +45,9 @@ _ENV_KEYS = (
     "GMXBUILDER_GPU_IDS",
     "GMXBUILDER_LIPID_THREADS",
     "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "GMXBUILDER_GPU_RUNTIME",
     "GMXBUILDER_LIPID_LIBRARY_GPU",
     "OMP_NUM_THREADS",
     "OMP_THREAD_LIMIT",
@@ -256,3 +259,66 @@ def test_simulation_hardware_rejects_inconsistent_multi_gpu_selection():
                 "gpu_ids": "0,1",
             }
         )
+
+
+def test_hip_service_and_workers_use_only_the_permitted_amd_devices(monkeypatch, tmp_path):
+    _clean_environment(monkeypatch)
+    executable = _fake_gmx(tmp_path)
+    rocminfo = tmp_path / "rocminfo"
+    rocminfo.write_text(
+        "#!/bin/sh\nfor i in 0 1 2; do "
+        'printf \'Agent %s\\n  Uuid: GPU-abcdef%s\\n  Device Type: GPU\\n\' "$i" "$i"; done\n'
+    )
+    rocminfo.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("SLURM_STEP_GPUS", "1,2")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(hardware, "_candidate_gromacs_paths", lambda: [executable])
+    monkeypatch.setattr(hardware, "_gromacs_build_info", lambda _: ("2026.3", "HIP"))
+    monkeypatch.setattr(hardware, "_cuda_device_count", lambda: pytest.fail("CUDA probe on HIP"))
+    probes = []
+
+    def probe(_, index):
+        probes.append((os.environ["HIP_VISIBLE_DEVICES"], index))
+        return True, None
+
+    monkeypatch.setattr(hardware, "probe_gromacs_gpu", probe)
+    result = hardware.configure_runtime_resources(gpu_count=2, apply_affinity=False)
+    assert probes == [("1,2", 0), ("1,2", 1)]
+    assert hardware.configured_gpu_devices() == ("1", "2")
+    assert result.gmx_gpu_usable and result.as_public_dict()["hip_runtime_usable"]
+    assert not result.cuda_runtime_usable
+
+    from gmxbuilder.modules.membrane import library_queue
+
+    worker_masks = []
+
+    def watchdog(command, *, environment, **kwargs):
+        worker_masks.append(environment["HIP_VISIBLE_DEVICES"])
+        return 0
+
+    monkeypatch.setattr(library_queue.shutil, "which", lambda _: str(executable))
+    monkeypatch.setattr(library_queue, "_run_with_watchdog", watchdog)
+    for token in result.configured_gpu_devices:
+        library_queue._run_job(
+            dict(force_field="test", lipid_name="test", lipid_ff="test", parameter_family="test"),
+            gpu=token,
+            cpus=(0,),
+            npt_ps=500,
+            log_dir=tmp_path,
+        )
+    assert worker_masks == ["1", "2"]
+
+
+@pytest.mark.parametrize(
+    "targets,annotation",
+    [("cuda:sm_80,sm_90", " [CUDA]"), ("hip:gfx908,gfx90a", " [HIP]"), ("generic", "")],
+)
+def test_sycl_build_metadata_preserves_explicit_vendor(tmp_path, targets, annotation):
+    executable = tmp_path / "gmx"
+    executable.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' 'GROMACS version: 2026.3' 'GPU support: SYCL' 'SYCL targets: {targets}'\n"
+    )
+    executable.chmod(0o755)
+    assert hardware._gromacs_build_info(str(executable)) == ("2026.3", "SYCL" + annotation)

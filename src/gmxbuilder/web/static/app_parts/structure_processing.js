@@ -12,7 +12,6 @@ let _procAssignments = [];     // protonation results
 // Authoritative fields are stable residue identity + patch_id.  product_name and charge_shift
 // are presentation metadata derived from the server-side, force-field-specific
 // patch catalogue and must never be submitted as scientific input.
-let _structureRevision = 0;
 let _procInputRemovals = [];
 let _procModifications = [];   // [{index, patch_id, product_name, charge_shift}]
 let _procCrosslinks = [];      // [{type:'disulfide', first_index, second_index}]
@@ -37,7 +36,6 @@ let _lastProtonationResult = null;
 let _systemPH = 7.0;               // recorded for later simulation setup
 let _waterVolume = 0;               // nm³ — computed in solvation step
 let _waterCount = 0;               // number of water molecules
-let _solvChecked = false;
 
 function initStructureProcessing() {
   // Tab switching
@@ -159,6 +157,7 @@ function loadProcResidues() {
 
 function restoreStructureProcessingConfig(savedConfig) {
   if (!savedConfig || typeof savedConfig !== 'object' || !_procResidues.length) return;
+  const resolveTarget = savedResidueResolver(_procResidues);
   _procInputRemovals = Array.isArray(savedConfig.input_modification_decisions)
     ? savedConfig.input_modification_decisions.filter(item => item.action === 'remove') : [];
   if (savedConfig.termini && typeof savedConfig.termini === 'object') {
@@ -174,7 +173,7 @@ function restoreStructureProcessingConfig(savedConfig) {
   }
   if (Array.isArray(savedConfig.modifications)) {
     _procModifications = savedConfig.modifications.map(function(mod) {
-      return Object.assign({}, mod, {index: resolveProcTarget(mod.target, mod.index)});
+      return Object.assign({}, mod, {index: resolveTarget(mod.target, mod.index)});
     }).filter(function(mod) {
       return mod && Number.isInteger(mod.index) && mod.index >= 0 &&
         mod.index < _procResidues.length && typeof mod.patch_id === 'string';
@@ -188,7 +187,7 @@ function restoreStructureProcessingConfig(savedConfig) {
   }
   if (Array.isArray(savedConfig.crosslinks)) {
     _procCrosslinks = savedConfig.crosslinks.map(function(item) {
-      return Object.assign({}, item, {first_index: resolveProcTarget(item.first_target, item.first_index), second_index: resolveProcTarget(item.second_target, item.second_index)});
+      return Object.assign({}, item, {first_index: resolveTarget(item.first_target, item.first_index), second_index: resolveTarget(item.second_target, item.second_index)});
     }).filter(function(item) {
       return item && item.type === 'disulfide' &&
         Number.isInteger(item.first_index) && Number.isInteger(item.second_index) &&
@@ -207,7 +206,7 @@ function restoreStructureProcessingConfig(savedConfig) {
     _procAssignments = [];
     savedConfig.protonation.forEach(function(assignment) {
       if (!assignment) return;
-      assignment = Object.assign({}, assignment, {index: resolveProcTarget(assignment.target, assignment.index)});
+      assignment = Object.assign({}, assignment, {index: resolveTarget(assignment.target, assignment.index)});
       if (!Number.isInteger(assignment.index) || assignment.index < 0) return;
       _procAssignments[assignment.index] = Object.assign(
         {is_titratable: true}, assignment
@@ -219,7 +218,6 @@ function restoreStructureProcessingConfig(savedConfig) {
     skip.checked = savedConfig.skip_protonation;
   }
   renderTerminiTab();
-  renderModSequences();
   renderDisulfideControls();
   applyModification(-1, '', '');
 }
@@ -456,30 +454,41 @@ function procResidueTarget(index) {
   return {chain: residue.chain, resid: Number(residue.resid), resname: residue.resname};
 }
 
-function resolveProcTarget(target, index) {
-  if (!target) return index;
-  return _procResidues.findIndex(r => r.chain === target.chain &&
-    Number(r.resid) === Number(target.resid) && r.resname === target.resname);
+// Older saves contain offsets only. Build an identity index only for saves that
+// use targets, and only for this restore (normalization may rename residues).
+function savedResidueResolver(residues) {
+  let byChain;
+  return function resolveTarget(target, index) {
+    if (!target) return index;
+    if (!byChain) {
+      byChain = new Map();
+      residues.forEach((residue, i) => {
+        if (!byChain.has(residue.chain)) byChain.set(residue.chain, new Map());
+        const chain = byChain.get(residue.chain);
+        const number = Number(residue.resid);
+        if (!chain.has(number)) chain.set(number, []);
+        chain.get(number).push(i);
+      });
+    }
+    const number = Number(target.resid);
+    if (Number.isNaN(number)) return -1;
+    const candidates = byChain.get(target.chain)?.get(number);
+    return candidates?.find(i => residues[i].resname === target.resname) ?? -1;
+  };
 }
 
 function invalidateStructureChemistry() {
-  _structureRevision += 1;
-  if (window.invalidateFinalReview) window.invalidateFinalReview();
-  const position = state.wizardSteps.indexOf('structure');
-  if (position < 0) return;
-  state.wizardSteps.slice(position).forEach(step => {
-    _checkedSteps.delete(step);
-    state.completedSteps.delete(state.wizardSteps.indexOf(step));
-    if (_checkedConfig) delete _checkedConfig[step];
-  });
+  if (!state.wizardSteps.includes('structure')) return;
+  revokeStepPass('structure');
   const status = document.getElementById('structure-check-status');
   if (status) status.textContent = 'Chemistry changed — run Check Structure again.';
   updateNextButtonState();
   updateStepNavHighlight();
 }
 
-function patchForResidueContext(patch, residue) {
-  const sameChain = _procResidues.filter(r => r.chain === residue.chain);
+function patchForResidueContext(patch, residue, chainResidues) {
+  if (!patch.unsupported_free_termini?.length) return patch;
+  const sameChain = chainResidues || _procResidues.filter(r => r.chain === residue.chain);
   const caps = _procTermini[residue.chain] || {};
   const blocked = patch.unsupported_free_termini || [];
   if ((sameChain[0] === residue && !caps.nter && blocked.includes('N')) ||
@@ -589,8 +598,7 @@ async function runProtonation() {
   _protonationComputed = false;
   _computedProtonationInput = null;
   _procAssignments = [];
-  _checkedSteps.delete('structure');
-  if (_checkedConfig) delete _checkedConfig.structure;
+  revokeStepPass('structure');
   if (checkStatusEl) checkStatusEl.textContent = '';
   if (runBtn) runBtn.disabled = true;
   if (checkBtn) checkBtn.disabled = true;
@@ -693,13 +701,24 @@ async function runProtonation() {
   }
 }
 
-function renderProtonationTables(data) {
+function renderProtonationTables(data, page = 0) {
   const container = document.getElementById('proc-chain-tables');
   if (!container) return;
 
   const titratable = new Set();
   (data.titratable_residues || []).forEach(t => titratable.add(t.index));
 
+  const pageSize = 200;
+  const byChain = new Map();
+  const assigned = _procResidues.filter(r => titratable.has(r.index) && _procAssignments[r.index]?.is_titratable);
+  for (const residue of assigned.slice(page * pageSize, (page + 1) * pageSize)) {
+    if (!byChain.has(residue.chain)) byChain.set(residue.chain, []);
+    byChain.get(residue.chain).push(residue);
+  }
+  const chargeLabel = () => {
+    const total = assigned.reduce((sum, r) => sum + Number(_procAssignments[r.index].charge), 0);
+    return (total >= 0 ? '+' : '') + total + ' e';
+  };
   let html = '';
   if (data.method) {
     html += `<p class="hint" style="margin-bottom:8px;">Method: <b>${escapeHtml(data.method)}</b> &nbsp;|&nbsp; pH ${escapeHtml(data.pH)} &nbsp;|&nbsp; ${escapeHtml(data.titratable_count)} titratable residues found</p>`;
@@ -709,7 +728,7 @@ function renderProtonationTables(data) {
     if (data.propka_warning) {
       html += `<p class="hint" style="margin-bottom:8px;color:#d97706;">⚠ ${escapeHtml(data.propka_warning)}</p>`;
     }
-    html += `<p class="hint" style="margin-bottom:8px;">Assigned titratable-residue charge: <b>${data.assigned_charge_e >= 0 ? '+' : ''}${data.assigned_charge_e} e</b>`;
+    html += `<p class="hint" style="margin-bottom:8px;">Assigned titratable-residue charge: <b data-charge-summary>${chargeLabel()}</b>`;
     if (data.changed_count != null) {
       html += ` &nbsp;|&nbsp; ${data.changed_count} discrete state${data.changed_count === 1 ? '' : 's'} changed since pH ${data.previous_pH}`;
       if (data.changed_count === 0 && Number(data.previous_pH) !== Number(data.pH)) {
@@ -719,12 +738,14 @@ function renderProtonationTables(data) {
     html += '</p>';
   }
 
-  _procChains.forEach(ch => {
-    const chainRes = _procResidues.filter(r => r.chain === ch);
-    const chainTitr = chainRes.filter((_, i) => titratable.has(chainRes[i].index));
-    if (!chainTitr.length) return;
-
-    html += `<h4 style="margin-top:12px;color:#475569;">Chain ${escapeHtml(ch || ' ')} <span class="hint">${chainTitr.length} titratable residues</span></h4>`;
+  if (assigned.length > pageSize) {
+    html += `<div role="group" aria-label="Protonation pages"><button type="button" class="btn" data-page="${page-1}" ${page ? '' : 'disabled'}>Previous</button>
+      ${page*pageSize+1}–${Math.min((page+1)*pageSize, assigned.length)} of ${assigned.length}
+      <button type="button" class="btn" data-page="${page+1}" ${(page+1)*pageSize >= assigned.length ? 'disabled' : ''}>Next residues</button></div>`;
+  }
+  byChain.forEach((chainRes, ch) => {
+    const chainTitr = chainRes;
+    html += `<h4 style="margin-top:12px;color:#475569;">Chain ${escapeHtml(ch || ' ')} <span class="hint">${chainTitr.length} titratable residues shown</span></h4>`;
     html += `<table class="proc-table"><thead><tr><th>Resid</th><th>Original</th><th>Assigned</th><th>Charge</th><th>pKa</th><th>Shift</th><th>Source</th><th>State</th><th>Override</th></tr></thead><tbody>`;
 
     chainRes.forEach((r, localIdx) => {
@@ -733,18 +754,18 @@ function renderProtonationTables(data) {
       const shift = a.pKa_shift;
       const shiftStr = shift != null ? (shift >= 0 ? '+' : '') + shift.toFixed(1) : '—';
       const unavailable = a.force_field_lacks_state && !a.state_override;
-      const altOpts = (unavailable ? '<option value="" selected>Review unsupported prediction</option>' : '') + (a.alternatives || []).map(alt =>
+      const altOpts = (unavailable ? '<option value="" disabled selected>Review unsupported prediction</option>' : '') + (a.alternatives || []).map(alt =>
         `<option value="${escapeHtml(alt.name)}" ${!unavailable && alt.name === a.assigned_name ? 'selected' : ''}>${escapeHtml(alt.name)} (${alt.charge >= 0 ? '+' : ''}${escapeHtml(alt.charge)})</option>`
       ).join('');
       html += `<tr>
         <td>${escapeHtml(a.original)} ${escapeHtml(r.resid)}</td>
         <td><b>${escapeHtml(a.original)}</b></td>
-        <td style="color:#6366f1;font-weight:600;">${unavailable ? 'Review required' : escapeHtml(a.assigned_name)}</td>
-        <td>${a.charge >= 0 ? '+' : ''}${a.charge}</td>
+        <td data-assigned style="color:#6366f1;font-weight:600;">${unavailable ? 'Review required' : escapeHtml(a.assigned_name)}</td>
+        <td data-charge>${a.charge >= 0 ? '+' : ''}${escapeHtml(a.charge)}</td>
         <td>${escapeHtml(typeof a.pKa === 'number' ? a.pKa.toFixed(1) : a.pKa || '—')}</td>
         <td style="color:${shift > 0 ? '#dc2626' : shift < 0 ? '#059669' : '#94a3b8'};">${shiftStr}</td>
-        <td>${escapeHtml(a.prediction_source || (a.predicted_pKa != null ? 'PROPKA' : 'Model pKa'))}</td>
-        <td style="font-size:11px;">${escapeHtml(a.state_label)}</td>
+        <td data-source>${escapeHtml(a.prediction_source || (a.predicted_pKa != null ? 'PROPKA' : 'Model pKa'))}<span data-override>${a.state_override ? ' (manual)' : ''}</span></td>
+        <td data-state-label style="font-size:11px;">${escapeHtml(a.state_label)}</td>
         <td><select class="proc-override" data-idx="${r.index}">${altOpts}</select></td>
       </tr>`;
     });
@@ -754,28 +775,33 @@ function renderProtonationTables(data) {
 
   container.innerHTML = html || '<p class="hint">No titratable residues found in any chain.</p>';
 
-  // Wire overrides
-  container.querySelectorAll('.proc-override').forEach(sel => {
-    sel.addEventListener('change', () => {
-      const idx = parseInt(sel.dataset.idx);
-      const newName = sel.value;
-      const a = _procAssignments[idx];
-      if (!a) return;
-      const alt = (a.alternatives || []).find(x => x.name === newName);
-      if (alt) {
-        a.assigned_name = alt.name; a.charge = alt.charge; a.state_label = alt.label;
-        a.state_override = true;
-        invalidateStructureChemistry();
-        updateNextButtonState();
-        const row = sel.closest('tr');
-        row.cells[2].textContent = alt.name;
-        row.cells[3].textContent = (alt.charge >= 0 ? '+' : '') + alt.charge;
-        row.cells[6].textContent = alt.label;
-      }
-    });
-  });
-
-  renderModSequences();
+  container.tableEvents?.abort();
+  container.tableEvents = new AbortController();
+  const options = {signal:container.tableEvents.signal};
+  container.addEventListener('click', event => {
+    const button = event.target.closest('button[data-page]');
+    if (!button || button.disabled) return;
+    renderProtonationTables(data, Number(button.dataset.page));
+    container.querySelector('select')?.focus();
+  }, options);
+  container.addEventListener('change', event => {
+    const sel = event.target.closest('.proc-override');
+    if (!sel) return;
+    const a = _procAssignments[Number(sel.dataset.idx)];
+    const alt = a?.alternatives?.find(item => item.name === sel.value);
+    if (!alt) return;
+    Object.assign(a, {assigned_name:alt.name, charge:alt.charge, state_label:alt.label, state_override:true});
+    invalidateStructureChemistry();
+    const row = sel.closest('tr');
+    row.querySelector('[data-assigned]').textContent = alt.name;
+    row.querySelector('[data-charge]').textContent = (alt.charge >= 0 ? '+' : '') + alt.charge;
+    row.querySelector('[data-state-label]').textContent = alt.label;
+    row.querySelector('[data-override]').textContent = ' (manual)';
+    const summary = container.querySelector('[data-charge-summary]');
+    if (summary) summary.textContent = chargeLabel();
+    updateNextButtonState();
+  }, options);
+  if (!page) renderModSequences();
 }
 
 // -------------------------------------------------------------------
@@ -848,6 +874,11 @@ function renderTerminiTab() {
 // -------------------------------------------------------------------
 
 function renderModSequences() {
+  // Large hidden sequences are rebuilt on the modifications tab's first paint.
+  if (_procResidues.length > 500 && document.getElementById('structproc-modifications')?.classList.contains('hidden')) {
+    document.getElementById('proc-mod-chains')?.replaceChildren();
+    return;
+  }
   const container = document.getElementById('proc-mod-chains');
   if (!container) return;
 
@@ -861,18 +892,29 @@ function renderModSequences() {
     crosslinkedIdx.add(item.second_index);
   });
 
+  const residuesByChain = new Map();
+  for (const residue of _procResidues) {
+    if (!residuesByChain.has(residue.chain)) residuesByChain.set(residue.chain, []);
+    residuesByChain.get(residue.chain).push(residue);
+  }
+  const patchesByResidue = new Map();
+  for (const patch of _procPatchCatalog) {
+    for (const name of patch.target_residues || []) {
+      if (!patchesByResidue.has(name)) patchesByResidue.set(name, []);
+      patchesByResidue.get(name).push(patch);
+    }
+  }
+
   let html = '';
   _procChains.forEach(ch => {
-    const chainRes = _procResidues.filter(r => r.chain === ch);
-    if (!chainRes.length) return;
+    const chainRes = residuesByChain.get(ch);
+    if (!chainRes?.length) return;
     html += `<div class="proc-mod-chain-block"><h4 style="margin:8px 0 4px;color:#475569;">Chain ${escapeHtml(ch || ' ')} <span class="hint">${chainRes.length} residues</span></h4><div class="proc-mod-sequence" role="listbox" aria-label="Residues in chain ${escapeHtml(ch || 'unnamed')}">`;
     chainRes.forEach(r => {
       const i = r.index;
-      const residuePatches = _procPatchCatalog.filter(function(patch) {
-        return (patch.target_residues || []).indexOf(r.resname) >= 0;
-      });
+      const residuePatches = patchesByResidue.get(r.resname) || [];
       const hasSupportedPatch = residuePatches.some(function(patch) {
-        return patchForResidueContext(patch, r).supported !== false;
+        return patchForResidueContext(patch, r, chainRes).supported !== false;
       });
       let cls = 'proc-mod-res';
       if (titratableIdx.has(i)) cls += ' titratable';
@@ -883,20 +925,27 @@ function renderModSequences() {
       if (_procSelectedIdx === i) cls += ' selected';
       const capability = hasSupportedPatch ? 'simulation-ready modification available' :
         (residuePatches.length ? 'catalogue entries exist but are not simulation-ready' : 'no registered modification');
-      html += `<button type="button" role="option" class="${cls}" data-idx="${i}" data-has-patches="${residuePatches.length ? '1' : '0'}" aria-selected="${_procSelectedIdx === i ? 'true' : 'false'}" ${residuePatches.length ? '' : 'disabled aria-disabled="true"'} title="#${i+1} ${escapeHtml(r.resname)} ch ${escapeHtml(ch)} resid ${escapeHtml(r.resid)}; ${escapeHtml(capability)}" aria-label="Residue ${escapeHtml(r.resname)} ${escapeHtml(r.resid)}, chain ${escapeHtml(ch || 'unnamed')}; ${escapeHtml(capability)}">${escapeHtml(r.resname)}</button>`;
+      html += `<button type="button" role="option" id="proc-mod-res-${i}" class="${cls}" data-idx="${i}" data-has-patches="${residuePatches.length ? '1' : '0'}" aria-selected="${_procSelectedIdx === i ? 'true' : 'false'}" ${residuePatches.length ? '' : 'disabled aria-disabled="true"'} title="#${i+1} ${escapeHtml(r.resname)} ch ${escapeHtml(ch)} resid ${escapeHtml(r.resid)}; ${escapeHtml(capability)}" aria-label="Residue ${escapeHtml(r.resname)} ${escapeHtml(r.resid)}, chain ${escapeHtml(ch || 'unnamed')}; ${escapeHtml(capability)}">${escapeHtml(r.resname)}</button>`;
     });
     html += '</div></div>';
   });
   container.innerHTML = html || '<p class="hint">No residues loaded.</p>';
 
-  container.querySelectorAll('.proc-mod-res').forEach(el => {
-    el.addEventListener('click', () => {
-      if (el.dataset.hasPatches !== '1') return;
-      _procSelectedIdx = parseInt(el.dataset.idx);
-      renderModSequences();
-      openPatchPicker(_procSelectedIdx);
-    });
-  });
+  container.addEventListener('click', selectModificationResidue);
+}
+
+function selectModificationResidue(event) {
+  const button = event.target.closest('.proc-mod-res');
+  if (!button || button.dataset.hasPatches !== '1') return;
+  const previous = document.getElementById('proc-mod-res-' + _procSelectedIdx);
+  if (previous && previous !== button) {
+    previous.classList.remove('selected');
+    previous.setAttribute('aria-selected', 'false');
+  }
+  _procSelectedIdx = Number(button.dataset.idx);
+  button.classList.add('selected');
+  button.setAttribute('aria-selected', 'true');
+  openPatchPicker(_procSelectedIdx);
 }
 
 function renderDisulfideControls() {

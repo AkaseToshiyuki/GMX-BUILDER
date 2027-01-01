@@ -6,6 +6,7 @@ the MEMBRANE component to the System.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from functools import cache
 
 import numpy as np
@@ -15,6 +16,7 @@ from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
+from gmxbuilder.geometry.bilayer_packing import refine_bilayer
 from gmxbuilder.geometry.grid import hexagonal_grid
 from gmxbuilder.geometry.periodic import wrap_periodic_coordinates
 from gmxbuilder.geometry.rdkit_lipid import build_rdkit_lipid_geometry
@@ -28,6 +30,7 @@ from gmxbuilder.modules import register_module
 from gmxbuilder.modules.membrane.area_model import leaflet_area_per_lipid
 from gmxbuilder.modules.membrane.conformer_reader import conformer_read_scope
 from gmxbuilder.modules.membrane.embed import embed_protein
+from gmxbuilder.modules.membrane.galactose_rings import RINGS, final_diagnostics, measure_rings
 from gmxbuilder.modules.membrane.lipid_orientation import (
     MAX_TAIL_CORE_GAP_NM,
     MIN_INWARD_COSINE,
@@ -42,6 +45,47 @@ from gmxbuilder.modules.membrane.lipids import LipidRegistry
 from gmxbuilder.modules.membrane.orient import orient_protein
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
 from gmxbuilder.runtime.hardware import current_task_threads
+
+
+def _lipid_counts(
+    total: int, mix: list[tuple[str, float]], minimum: dict[str, int] | None = None
+) -> dict[str, int]:
+    """Apportion a leaflet by largest deficit, protecting each requested species.
+
+    When oversampling for solute clashes, the final quotas are lower bounds
+    on the candidate pool. Independently rounding a larger pool can otherwise
+    leave fewer candidates of a species than its final quota.
+    """
+    weights: dict[str, float] = defaultdict(float)
+    for name, ratio in mix:
+        if float(ratio) > 0:
+            weights[name] += float(ratio)
+    names = sorted(weights)
+    floors = {name: minimum[name] if minimum else 1 for name in names}
+    if not names or sum(floors.values()) > total:
+        raise ModuleConfigError(
+            f"Cannot fit the requested composition into {total} positions per leaflet. "
+            "Each positive lipid ratio needs at least one molecule."
+        )
+
+    # Compare deficits before division, so equal remainders for integer
+    # percentages are exact. The alphabetical tie-break matches the web UI.
+    scale = sum(weights[name] for name in names)
+    targets = {name: total * weights[name] for name in names}
+    counts = {name: max(floors[name], int(targets[name] / scale)) for name in names}
+    remaining = total - sum(counts.values())
+    step = 1 if remaining > 0 else -1
+    for _ in range(abs(remaining)):
+        eligible = (n for n in names if step > 0 or counts[n] > floors[n])
+        chosen = max(eligible, key=lambda n: step * (targets[n] - counts[n] * scale))
+        counts[chosen] += step
+    return counts
+
+
+def _leaflet_species(leaflet: System) -> list[str]:
+    """Identify whole lipids by their first atom after any clash filtering."""
+    starts = np.cumsum([0, *leaflet.metadata["lipid_sizes"]])[:-1]
+    return [str(leaflet.structure.resnames[int(i)]) for i in starts]
 
 
 def _reconcile_lipid_selection(system: System, active_lipids: list[str]) -> str | None:
@@ -591,12 +635,27 @@ class MembraneBuilder(BaseModule):
         if has_protein:
             already_oriented = system.metadata.get("_oriented", False)
             orient_method = config.get("orient_method")
-            if orient_method and not already_oriented:
-                system.structure = orient_protein(system.structure, method=orient_method)
+            if already_oriented:
+                log.append("Protein pose preserved from OrientModule")
+            elif orient_method:
+                indices = np.unique(
+                    np.concatenate(
+                        [c.atom_indices for c in system.component_by_kind(ComponentKind.PROTEIN)]
+                    )
+                )
+                system.structure = orient_protein(
+                    system.structure,
+                    method=orient_method,
+                    protein_indices=indices,
+                    half_thickness=dh * 0.4,
+                )
                 log.append(f"Protein oriented to membrane normal (Z-axis, method={orient_method})")
-            elif already_oriented:
-                log.append("Protein orientation: skipped (already oriented by OrientModule)")
-            # If neither: protein was pre-aligned or doesn't need re-orientation
+            # Honour an explicit depth method without implicitly undoing an
+            # automatic orientation or changing an approved checkpoint.
+            if not already_oriented and (not orient_method or config.get("embed_method")):
+                embed_method = config.get("embed_method") or "com"
+                embed_protein(system, dh, method=embed_method)
+                log.append(f"Protein embedded in bilayer (method={embed_method})")
 
         # ---- 1b. Preserve the checked OrientModule result ----
         # The Orient checkpoint is the user-approved protein pose relative to
@@ -723,7 +782,7 @@ class MembraneBuilder(BaseModule):
 
         # Z: system extent (protein + membrane) — water padding added in solvation
         membrane_z_full = dh * self._BILAYER_Z_HEADROOM_FACTOR
-        prot_z_extent = prot_z_max - prot_z_min if has_solute else 0.0
+        prot_z_extent = 2.0 * max(abs(prot_z_max), abs(prot_z_min))
         box_z = max(prot_z_extent, membrane_z_full)
         if not np.isfinite(box_xy) or box_xy <= 0.0 or box_xy > self._MAX_BOX_XY_NM:
             raise ModuleConfigError(
@@ -825,26 +884,23 @@ class MembraneBuilder(BaseModule):
 
         # ---- 8. Assign lipid types to grid positions by ratio ----
         report_progress(0.25, "Assigning lipid types across the grid")
-        upper_assignments = self._assign_lipids(len(leaflet_grids[0]), upper_mix, rng)
-        lower_assignments = self._assign_lipids(len(leaflet_grids[1]), lower_mix, rng)
-
-        # Build composition summary
-        def _counts(assignments):
-            from collections import Counter
-
-            c = Counter(assignments)
-            return {k: c[k] for k in sorted(c)}
-
-        upper_counts = _counts(upper_assignments)
-        lower_counts = _counts(lower_assignments)
-        log.append(f"Upper leaflet: {upper_counts}")
-        log.append(f"Lower leaflet: {lower_counts}")
+        quotas = [
+            _lipid_counts(count, mix)
+            for count, mix in zip(leaflet_counts, (upper_mix, lower_mix), strict=True)
+        ]
+        upper_assignments, lower_assignments = (
+            self._assign_lipids(len(grid), mix, rng, quota)
+            for grid, mix, quota in zip(leaflet_grids, (upper_mix, lower_mix), quotas, strict=True)
+        )
+        log.append(f"Upper leaflet target: {quotas[0]}")
+        log.append(f"Lower leaflet target: {quotas[1]}")
 
         # ---- 9. Build upper and lower leaflets ----
         report_progress(0.32, "Building the upper and lower leaflets")
         z_upper = dh / 2.0
         z_lower = -dh / 2.0
 
+        gaff_geometry_cache = {}
         upper_system = self._build_mixed_leaflet(
             leaflet_grids[0],
             z_upper,
@@ -853,6 +909,7 @@ class MembraneBuilder(BaseModule):
             force_field,
             lipid_ff,
             box_xy=box_xy,
+            gaff_geometry_cache=gaff_geometry_cache,
         )
         lower_system = self._build_mixed_leaflet(
             leaflet_grids[1],
@@ -862,6 +919,7 @@ class MembraneBuilder(BaseModule):
             force_field,
             lipid_ff,
             box_xy=box_xy,
+            gaff_geometry_cache=gaff_geometry_cache,
         )
         library_hits = int(upper_system.metadata.get("library_hits", 0)) + int(
             lower_system.metadata.get("library_hits", 0)
@@ -1085,29 +1143,52 @@ class MembraneBuilder(BaseModule):
                         "Review protein orientation and membrane composition; "
                         "a sparse leaflet cannot be accepted."
                     )
-                self._trim_leaflet_to_count(leaflet_sys, target_count, rng, leaflet_name, log)
+                self._trim_leaflet_to_count(leaflet_sys, quotas[side], rng, leaflet_name, log)
 
         # Counts and structural invariants must describe the final leaflets,
         # after every protein clash filter and trimming operation.
         actual_upper = int(upper_system.metadata.get("n_lipids", 0))
         actual_lower = int(lower_system.metadata.get("n_lipids", 0))
+        packing_quality = None
+        if has_solute:
+            report_progress(0.89, "Refining inter-molecular contacts around the fixed solute")
+            packed, packing_quality = refine_bilayer(
+                np.vstack((upper_system.coordinates, lower_system.coordinates)),
+                np.concatenate((upper_system.structure.elements, lower_system.structure.elements)),
+                upper_system.metadata.get("lipid_sizes", [])
+                + lower_system.metadata.get("lipid_sizes", []),
+                system.coordinates,
+                system.structure.elements,
+                box_xy,
+                rng,
+                names=np.concatenate(
+                    (upper_system.structure.atom_names, lower_system.structure.atom_names)
+                ),
+                residues=np.concatenate(
+                    (upper_system.structure.resnames, lower_system.structure.resnames)
+                ),
+                anchors=(
+                    upper_system.metadata.get("headgroup_anchor_local_indices", [])
+                    + lower_system.metadata.get("headgroup_anchor_local_indices", [])
+                )
+                or None,
+                force_field=force_field,
+                lipid_ff=lipid_ff,
+                upper_count=actual_upper,
+            )
+            upper_system.structure.coordinates = packed[: upper_system.num_atoms].copy()
+            lower_system.structure.coordinates = packed[upper_system.num_atoms :].copy()
+            log.append(
+                f"Steric refinement resolved {packing_quality['initial_contacts']} "
+                "inter-molecular contacts at the final periodic membrane geometry"
+            )
+
         orientation_quality = _validate_bilayer_structure(
             upper_system,
             lower_system,
             log,
             allow_repairable_core_gap=self.allow_repairable_core_gap,
         )
-
-        # ---- 10. Embed protein ----
-        if has_protein:
-            # OrientModule already established the approved protein pose.
-            already_oriented = system.metadata.get("_oriented", False)
-            embed_method = config.get("embed_method") or "com"
-            if not already_oriented:
-                embed_protein(system, dh, method=embed_method)
-                log.append(f"Protein embedded in bilayer (method={embed_method})")
-            elif already_oriented:
-                log.append("Protein pose preserved from OrientModule")
 
         # ---- 11. Merge membrane into system ----
         report_progress(0.92, "Merging the membrane into the system")
@@ -1171,6 +1252,10 @@ class MembraneBuilder(BaseModule):
         all_z_centred = merged.coordinates[:, 2]
         z_abs_max = max(abs(all_z_centred.min()), abs(all_z_centred.max()))
         box_z = max(box_z, 2.0 * z_abs_max)
+        if not np.isfinite(box_z) or box_z > self._MAX_BOX_Z_NM:
+            raise ModuleConfigError(
+                f"Centred membrane box exceeds the {self._MAX_BOX_Z_NM:g} nm Z limit"
+            )
 
         protein_extent_xy = float(np.max(prot_max_xy - prot_min_xy)) if has_solute else 0.0
         if protein_extent_xy > box_xy:
@@ -1237,9 +1322,12 @@ class MembraneBuilder(BaseModule):
         lower_lipid_sizes = lower_system.metadata.get("lipid_sizes", [])
         all_lipid_sizes = list(upper_lipid_sizes) + list(lower_lipid_sizes)
 
-        def final_species_counts(leaflet, sizes):
-            starts = np.cumsum([0] + list(sizes[:-1]))
-            return _counts([str(leaflet.structure.resnames[int(i)]) for i in starts])
+        final_counts = [Counter(_leaflet_species(layer)) for layer in (upper_system, lower_system)]
+        for label, actual, expected in zip(("upper", "lower"), final_counts, quotas, strict=True):
+            if actual != expected:
+                raise ModuleConfigError(
+                    f"Final {label} leaflet has {dict(actual)}, expected {expected}."
+                )
 
         # Add MEMBRANE component
         n_mem_atoms = membrane_system.num_atoms
@@ -1254,8 +1342,8 @@ class MembraneBuilder(BaseModule):
                     "composition_lower": [(n, r) for n, r in lower_mix],
                     "n_lipids_upper": actual_upper,
                     "n_lipids_lower": actual_lower,
-                    "lipid_counts_upper": final_species_counts(upper_system, upper_lipid_sizes),
-                    "lipid_counts_lower": final_species_counts(lower_system, lower_lipid_sizes),
+                    "lipid_counts_upper": dict(sorted(final_counts[0].items())),
+                    "lipid_counts_lower": dict(sorted(final_counts[1].items())),
                     "requested_lipids_per_leaflet": n_lipids_per_leaflet,
                     "leaflet_count_policy": "area-balanced"
                     if leaflet_counts is not None
@@ -1281,6 +1369,11 @@ class MembraneBuilder(BaseModule):
         from gmxbuilder.modules.membrane.composition_warnings import composition_warnings
 
         advice = composition_warnings({"upper": upper_mix, "lower": lower_mix})
+        ring_warnings = final_diagnostics(merged, mem_start, upper_system, lower_system)
+        advice.extend(ring_warnings)
+        log.extend(f"WARNING: {item['message']}" for item in ring_warnings)
+        if packing_quality is not None:
+            merged.metadata["membrane_packing"] = packing_quality
         merged.metadata["membrane_composition_warnings"] = advice
         return ModuleResult(
             success=True,
@@ -1324,30 +1417,45 @@ class MembraneBuilder(BaseModule):
             leaflet_sys.metadata["headgroup_anchor_local_indices"] = [
                 anchor_indices[i] for i in range(n_lipids) if keep_mask[i]
             ]
+        sources = leaflet_sys.metadata.get("galactose_sources")
+        if sources:
+            leaflet_sys.metadata["galactose_sources"] = [
+                source for source, keep in zip(sources, keep_mask, strict=True) if keep
+            ]
         leaflet_sys.metadata["n_lipids"] = len(retained_sizes)
         return n_lipids - len(retained_sizes)
 
     @staticmethod
     def _trim_leaflet_to_count(
         leaflet_sys: System,
-        target_count: int,
+        quota: dict[str, int],
         rng: np.random.Generator,
         leaflet_label: str,
         log: list[str],
     ) -> int:
-        """Trim a surplus leaflet to an explicit whole-lipid count."""
-        n_lipids = int(leaflet_sys.metadata.get("n_lipids", 0))
-        if n_lipids <= target_count:
-            if n_lipids < target_count:
-                log.append(
-                    f"⚠ Explicit count ({leaflet_label}): requested {target_count}, "
-                    f"but only {n_lipids} survived clash filtering"
+        """Remove only surplus molecules of each species after all clash filters."""
+        by_species: dict[str, list[int]] = defaultdict(list)
+        for index, name in enumerate(_leaflet_species(leaflet_sys)):
+            by_species[name].append(index)
+        for name, required in quota.items():
+            available = len(by_species[name])
+            if available < required:
+                raise ModuleConfigError(
+                    f"The {leaflet_label} leaflet requires {required} {name} molecules, "
+                    f"but only {available} survive the solute clash checks. "
+                    "Review the solute orientation or increase the membrane size."
                 )
-            return 0
 
+        target_count = sum(quota.values())
+        n_lipids = int(leaflet_sys.metadata["n_lipids"])
+        if n_lipids == target_count:
+            return 0
         keep_mask = np.zeros(n_lipids, dtype=bool)
-        selected = rng.choice(n_lipids, size=target_count, replace=False)
-        keep_mask[selected] = True
+        for name, required in quota.items():
+            indices = by_species[name]
+            if len(indices) > required:
+                indices = rng.choice(indices, size=required, replace=False)
+            keep_mask[indices] = True
         n_removed = MembraneBuilder._retain_lipids(leaflet_sys, keep_mask)
         log.append(
             f"Explicit count ({leaflet_label}): trimmed {n_removed} surplus lipids "
@@ -1421,22 +1529,20 @@ class MembraneBuilder(BaseModule):
         return max(n, 16)
 
     def _assign_lipids(
-        self, n_total: int, mix: list[tuple[str, int]], rng: np.random.Generator
+        self,
+        n_total: int,
+        mix: list[tuple[str, float]],
+        rng: np.random.Generator,
+        quota: dict[str, int] | None = None,
     ) -> list[str]:
-        """Assign n_total lipids to types according to ratio percentages."""
-        names = []
-        for name, ratio in mix:
-            if ratio <= 0:
-                continue
-            count = max(1, round(n_total * ratio / 100.0))
-            names.extend([name] * count)
-        # Trim or pad to exact n_total
-        if len(names) > n_total:
-            names = names[:n_total]
-        elif len(names) < n_total:
-            # Pad with dominant
-            dominant = max(mix, key=lambda x: x[1])[0]
-            names.extend([dominant] * (n_total - len(names)))
+        """Shuffle whole-molecule counts without changing the requested composition."""
+        if quota is not None and n_total == sum(quota.values()):
+            counts = quota
+        else:
+            # An undersized grid is diagnosed by the existing leaflet size check.
+            minimum = quota if quota and n_total > sum(quota.values()) else None
+            counts = _lipid_counts(n_total, mix, minimum)
+        names = [name for name, count in counts.items() for _ in range(count)]
         rng.shuffle(names)
         return names
 
@@ -1470,6 +1576,7 @@ class MembraneBuilder(BaseModule):
         lipid_ff: str | None = None,
         *,
         box_xy: float | None = None,
+        gaff_geometry_cache: dict | None = None,
     ) -> System:
         """Build a leaflet with full-atom lipid geometries at each grid position."""
         from gmxbuilder.geometry.neighbor_index import AppendOnlyNeighbors
@@ -1490,11 +1597,14 @@ class MembraneBuilder(BaseModule):
         library_hits = 0
         bootstrap_hits = 0
         bootstrap_conformer_retries = 0
+        ring_sources = [None] * used
+        native_galactose = (lipid_ff or force_field) in {"charmm36", "charmm36m"}
         tree_options = {} if box_xy is None else {"boxsize": np.asarray([box_xy, box_xy, 0.0])}
         placed = AppendOnlyNeighbors(**tree_options)
         for i in range(used):
             ln = assignments[i]
             lipid = LipidRegistry.get(ln)
+            source = {} if native_galactose and ln in RINGS else None
             loaded = False
             if self.use_equilibrated_library:
                 from gmxbuilder.modules.membrane.equilibrated_library import (
@@ -1510,6 +1620,7 @@ class MembraneBuilder(BaseModule):
                         force_field,
                         selected_lipid_ff,
                         rng=rng,
+                        source=source,
                     )
                     loaded = True
                     library_hits += 1
@@ -1534,6 +1645,7 @@ class MembraneBuilder(BaseModule):
                     seed=int(conf_seeds[i] % 5),
                     net_charge=lipid.charge,
                     lipid_ff=lipid_ff,
+                    gaff_geometry_cache=gaff_geometry_cache,
                 )
                 bootstrap_hits += 1
 
@@ -1564,6 +1676,7 @@ class MembraneBuilder(BaseModule):
                             force_field,
                             selected_lipid_ff,
                             rng=rng,
+                            source=source,
                         )
                         try:
                             coords = orient_lipid_to_outward_normal(
@@ -1609,6 +1722,12 @@ class MembraneBuilder(BaseModule):
                     raise ModuleConfigError(
                         f"Lipid {ln} from {source} cannot form a physical bilayer: {retry_error}"
                     ) from retry_error
+
+            if source is not None:
+                ring_sources[i] = {
+                    "source": source if loaded else {"template": force_field},
+                    "input_rings": measure_rings(ln, atom_names, coords),
+                }
 
             # ``z`` is the physical headgroup plane (DHH/2).  Phosphorus
             # remains the marker for phospholipids; for nonphospholipids use
@@ -1688,6 +1807,7 @@ class MembraneBuilder(BaseModule):
                 "library_hits": library_hits,
                 "bootstrap_hits": bootstrap_hits,
                 "bootstrap_conformer_retries": bootstrap_conformer_retries,
+                **({"galactose_sources": ring_sources} if any(ring_sources) else {}),
             },
         )
 

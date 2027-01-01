@@ -8,6 +8,7 @@ import pytest
 
 from gmxbuilder.core.component import Component
 from gmxbuilder.core.enums import ComponentKind
+from gmxbuilder.core.step_metrics import compute_step_metrics
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.modules.solvation.solvate import SolvationBuilder
@@ -109,3 +110,41 @@ def test_solute_then_solvated_checkpoint_keeps_coordinates_and_box_consistent(pa
         np.testing.assert_allclose(atoms.min(0) - corners.min(0), 15, atol=1e-5)
         np.testing.assert_allclose(corners.max(0) - atoms.max(0), 15, atol=1e-5)
         np.testing.assert_allclose(atoms[1] - atoms[0], (original[1] - original[0]) * 10)
+
+
+def test_membrane_padding_blocks_compute_and_navigation_until_rechecked(page):
+    from tests.test_solvation import _asymmetric_membrane_system
+
+    system = _asymmetric_membrane_system(protein_z=(-2.5, 5.63))
+    system.metadata["force_field"] = "charmm36m"
+    result = page.execute_script(
+        """
+        state.taskType = {pipeline:'membrane'};
+        state.wizardSteps = ['membrane', 'solvation', 'ions'];
+        state.currentStepIdx = 1;
+        document.querySelectorAll('.panel').forEach(p =>
+          p.classList.toggle('active', p.id === 'panel-solvation'));
+        window.v4CompositionErrors = () => [];
+        window._membraneActualCounts = arguments[0];
+        ['membrane', 'solvation', 'ions'].forEach(name => _checkedSteps.add(name));
+        const field = document.getElementById('box-padding');
+        const next = document.querySelector('#panel-solvation .next-btn');
+        const compute = document.getElementById('solv-check-btn');
+        const error = document.getElementById('solv-clearance-warning');
+        field.value = '4.8';
+        updateSolvationPadding();
+        const blocked = !canGoToStep(2) && compute.disabled;
+        field.dispatchEvent(new Event('input'));
+        const message = error.innerText;
+        const revoked = next.disabled && !_checkedSteps.has('ions');
+        field.value = '4.9';
+        field.dispatchEvent(new Event('input'));
+        const recheck = !compute.disabled && next.disabled && error.classList.contains('hidden');
+        _checkedSteps.add('solvation');
+        updateNextButtonState();
+        return {min:field.min, message, blocked, revoked, recheck, next:!next.disabled};
+        """,
+        compute_step_metrics(system, "membrane")["membrane"],
+    )
+    assert result["min"] == "4.9" and "4.9 nm" in result["message"]
+    assert all(result[key] for key in ("blocked", "revoked", "recheck", "next")), result

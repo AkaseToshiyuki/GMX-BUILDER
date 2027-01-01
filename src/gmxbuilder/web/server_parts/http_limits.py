@@ -200,7 +200,7 @@ class RequestBodyLimitMiddleware:
             if exc is None:
                 raise
             if not response_started:
-                from gmxbuilder.web.security import apply_security_headers
+                from gmxbuilder.web.security import apply_security_headers, private_api_request
 
                 response = JSONResponse(
                     {"error": str(exc)},
@@ -209,6 +209,9 @@ class RequestBodyLimitMiddleware:
                 )
                 apply_security_headers(
                     response,
+                    private_data=private_api_request(
+                        scope.get("method", ""), scope.get("path", "")
+                    ),
                     public_mode=os.environ.get("GMXBUILDER_DEPLOYMENT_MODE")
                     in {"public", "public-anonymous"},
                 )

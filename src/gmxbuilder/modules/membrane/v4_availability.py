@@ -25,11 +25,28 @@ _LOCK = threading.Lock()
 SOURCES = ("lipid21", "gaff2", "charmm36m", "charmm36")
 
 
+def availability_sources():
+    for source in SOURCES:
+        yield ("amber14sb" if source in {"lipid21", "gaff2"} else source), source
+
+
+def _held(entry, name, force_field, lipid_ff):
+    from gmxbuilder.modules.membrane.galactose_sampling import legacy_replay, reviewed_metadata
+
+    return (
+        name == "MGDG"
+        and not legacy_replay()
+        and reviewed_metadata(entry, name, lipid_parameter_family(force_field, lipid_ff))
+    )
+
+
 def accepted_entry(library, name, force_field, lipid_ff):
     """Require assembled V4 evidence, not a schema-4 legacy single run."""
     try:
         entry = library.inspect(name, force_field, lipid_ff)
         if entry is not None and entry.metadata.get("v4_protocol"):
+            if _held(entry, name, force_field, lipid_ff):
+                return None
             return entry
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
@@ -47,6 +64,12 @@ def require_v4_lipids(names, force_field, lipid_ff, *, library=None):
         name for name in builtin if accepted_entry(library, name, force_field, lipid_ff) is None
     ]
     if missing:
+        if "MGDG" in missing:
+            from gmxbuilder.modules.membrane.galactose_sampling import HOLD_REASON
+
+            entry = library.inspect("MGDG", force_field, lipid_ff)
+            if entry and _held(entry, "MGDG", force_field, lipid_ff):
+                raise ModuleConfigError(HOLD_REASON)
         raise ModuleConfigError(
             f"V4 acceptance pending or invalid for {force_field}/{lipid_ff}: "
             f"{', '.join(missing)}. These lipids unlock automatically after V4 acceptance."
@@ -64,9 +87,15 @@ def refresh_availability_list(*, library=None, write: bool = True):
     with _LOCK:
         entries = []
         for name in sorted(LipidRegistry.list_builtin()):
-            for source in SOURCES:
-                force_field = "amber14sb" if source in {"lipid21", "gaff2"} else source
+            for force_field, source in availability_sources():
                 entry = accepted_entry(library, name, force_field, source)
+                from gmxbuilder.modules.membrane.galactose_sampling import reviewed_count
+
+                count = (
+                    reviewed_count(entry, name, lipid_parameter_family(force_field, source))
+                    if entry
+                    else 0
+                )
                 entries.append(
                     {
                         "lipid_name": name,
@@ -82,7 +111,7 @@ def refresh_availability_list(*, library=None, write: bool = True):
                         if entry
                         else None,
                         "reason": "" if entry else "Awaiting valid V4 acceptance",
-                        "n_conformations": entry.metadata["n_conformations"] if entry else 0,
+                        "n_conformations": count,
                         "amber_mixed_ready": bool(entry)
                         and (
                             source == "lipid21"

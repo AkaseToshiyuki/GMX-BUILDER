@@ -15,7 +15,15 @@ from gmxbuilder.modules.export.layout import FORCEFIELD_DIR
 class TopologyWriter:
     """Write GROMACS .top and .itp files with proper force field parameters."""
 
-    def __init__(self, force_field: str = "amber14sb", ff_config: dict | None = None):
+    def __init__(
+        self,
+        force_field: str = "amber14sb",
+        ff_config: dict | None = None,
+        *,
+        simulation_restraints: bool = False,
+    ):
+        self.simulation_restraints = simulation_restraints
+        self.has_lipid_dihedrals = False
         self.force_field = force_field
         self.ff_config = ff_config or {}
         # Path to bundled force field data — try with and without .ff suffix
@@ -161,6 +169,7 @@ class TopologyWriter:
         # resolves #include relative to the working directory, and
         # forcefield.itp's own includes relative to its own directory.
         # Putting everything in one directory eliminates path issues.
+        self.has_lipid_dihedrals = False
         top_dir = path.parent
         self._copy_force_field(top_dir)
         water_model_name = str(self.ff_config.get("water_model", "tip3p")).lower()
@@ -222,10 +231,22 @@ class TopologyWriter:
 
         protein_res = {rn for rn in res_counts if rn in _PROTEIN_SET}
         water_res = {rn for rn in res_counts if rn in ("SOL", "HOH", "TIP3", "WAT")}
-        from gmxbuilder.modules.ions.catalog import KNOWN_IONS, molecule_types_in_itp
+        from gmxbuilder.core.exceptions import ModuleConfigError
+        from gmxbuilder.modules.ions.catalog import (
+            KNOWN_IONS,
+            molecule_types_in_itp,
+            validate_ion_identities,
+        )
 
         ion_res = {rn for rn in res_counts if rn in KNOWN_IONS}
-        defined_ions = molecule_types_in_itp(top_dir / ion_itp)
+        try:
+            defined_ions = molecule_types_in_itp(top_dir / ion_itp)
+            if ion_res:
+                validate_ion_identities(
+                    structure, (i for i, name in enumerate(resnames) if name in ion_res)
+                )
+        except ModuleConfigError as exc:
+            raise TopologyError(str(exc)) from exc
         unsupported_ions = sorted(ion_res - defined_ions)
         if unsupported_ions:
             raise TopologyError(
@@ -298,7 +319,37 @@ class TopologyWriter:
                     (itp_path.parent / "report.json").read_text()
                 )
             molecule_type = str(params.get("molecule_type") or ligand_name)
-            self._validate_external_ligand_order(structure, ligand_name, molecule_type, itp_path)
+            self._validate_external_ligand_order(
+                structure, ligand_name, molecule_type, itp_path, check_geometry=True
+            )
+            if params.get("source") in {"gaff2", "cgenff"}:
+                import json
+
+                report = {
+                    key: params[key]
+                    for key in (
+                        "source",
+                        "net_charge",
+                        "charge_method",
+                        "mapped_smiles",
+                        "state_source",
+                        "cgenff_version",
+                        "maximum_penalty",
+                        "review_terms",
+                        "state_review",
+                    )
+                    if key in params
+                }
+                report["physical_validation"] = "not_evaluated"
+                if params.get("review_terms"):
+                    report["review_guidance"] = (
+                        "Review charges against interaction "
+                        "data and bonded terms against independent geometry or torsion scans. "
+                        "Scores refer to the supplied STR."
+                    )
+                (top_dir / f"{ligand_name}_assignment.json").write_text(
+                    json.dumps(report, indent=2, allow_nan=False) + "\n"
+                )
             external_molecule_types[ligand_name] = molecule_type
             atomtypes_name = f"{ligand_name}_atomtypes.itp"
             (top_dir / atomtypes_name).write_text(atomtypes_path.read_text())
@@ -369,6 +420,10 @@ class TopologyWriter:
                         ligand_itp,
                         apply_lipid_restraints=False,
                     )
+                if protein_chains and lipid_res:
+                    self._add_ligand_position_restraints(
+                        ligand_itp, external_molecule_types.get(ligand, ligand), structure, ligand
+                    )
                 fh.write(f'#include "{ligand}.itp"\n')
 
             # Water topology comes from force field (tip3p.itp / spc.itp etc.)
@@ -436,8 +491,74 @@ class TopologyWriter:
                 fh.write(f"{molecule_type:<34s} {count}\n")
 
     @staticmethod
+    def _add_ligand_position_restraints(
+        path: Path, molecule_type: str, structure: Structure, residue: str
+    ) -> None:
+        """Restrain bound ligand heavy atoms with the membrane backbone schedule."""
+        lines = path.read_text().splitlines(keepends=True)
+        section = molecule = ""
+        end = len(lines)
+        atoms = []
+        for index, raw in enumerate(lines):
+            code = raw.partition(";")[0].strip()
+            if not code or code.startswith("#"):
+                continue
+            if code.startswith("["):
+                section = code.strip("[]").strip().lower()
+                if section == "moleculetype" and molecule == molecule_type:
+                    end = index
+                    break
+                if section == "position_restraints" and molecule == molecule_type:
+                    return  # Preserve explicit restraints supplied with the molecule.
+                continue
+            fields = code.split()
+            if section == "moleculetype":
+                molecule = fields[0]
+            elif section == "atoms" and molecule == molecule_type:
+                atoms.append(fields)
+
+        elements = {
+            name.strip(): element.strip().upper()
+            for rn, name, element in zip(
+                structure.resnames, structure.atom_names, structure.elements, strict=True
+            )
+            if rn == residue
+        }
+        rows = []
+        for fields in atoms:
+            name = fields[4]
+            element = elements.get(name)
+            try:
+                mass = float(fields[7]) if len(fields) > 7 else None
+            except ValueError:
+                mass = None  # GROMACS also accepts preprocessor symbols here.
+            if mass == 0 or element in {"H", "D", "T"}:
+                continue
+            if not element:
+                if mass is not None and mass < 3.1:
+                    continue
+                if mass is None and name.lstrip("0123456789").upper().startswith(("H", "D", "T")):
+                    continue
+            rows.append(f"{fields[0]:>6}  1  POSRES_FC_BB  POSRES_FC_BB  POSRES_FC_BB\n")
+        if rows:
+            lines[end:end] = [
+                "\n; Bound ligand heavy atoms follow the protein backbone restraint schedule.\n",
+                "; Add -DFREE_LIGAND to the stage defines to release them independently.\n",
+                "#ifdef POSRES\n#ifdef POSRES_FC_BB\n#ifndef FREE_LIGAND\n",
+                "[ position_restraints ]\n",
+                *rows,
+                "#endif\n#endif\n#endif\n",
+            ]
+            path.write_text("".join(lines))
+
+    @staticmethod
     def _validate_external_ligand_order(
-        structure: Structure, ligand_name: str, molecule_type: str, itp_path: Path
+        structure: Structure,
+        ligand_name: str,
+        molecule_type: str,
+        itp_path: Path,
+        *,
+        check_geometry=False,
     ) -> None:
         """Require every coordinate instance to match its fixed external ITP.
 
@@ -479,6 +600,14 @@ class TopologyWriter:
                     instances.append([])
                 instances[-1].append(index)
             previous = key
+        if check_geometry:
+            from gmxbuilder.core.exceptions import ModuleConfigError
+            from gmxbuilder.modules.forcefield.ligand_geometry import (
+                topology_bonds,
+                validate_hydrogens,
+            )
+
+            bonds = topology_bonds(itp_path)
         for indices in instances:
             observed = [structure.atom_names[index].strip() for index in indices]
             if observed != expected:
@@ -490,6 +619,16 @@ class TopologyWriter:
                     "Rebuild from the Force Field Check with the current version; "
                     "the confirmed checkpoint cannot be safely exported."
                 )
+            if check_geometry:
+                try:
+                    validate_hydrogens(
+                        ligand_name,
+                        [structure.elements[i].upper() for i in indices],
+                        structure.coordinates[indices],
+                        bonds,
+                    )
+                except ModuleConfigError as exc:
+                    raise TopologyError(f"{exc}. Rebuild from the Force Field Check.") from exc
 
     # ------------------------------------------------------------------
     # Chain discovery
@@ -633,7 +772,7 @@ class TopologyWriter:
         # ---- Pass 2: collect bonded parameters from RTP ----
         all_bonds: list[tuple[int, int]] = []
         all_angles: list[tuple[int, int, int]] = []
-        all_dihedrals: list[tuple[int, int, int, int]] = []
+        all_dihedrals: list[tuple] = []
         all_impropers: list[tuple] = []
         all_cmaps: list[tuple[int, ...]] = []
 
@@ -702,13 +841,13 @@ class TopologyWriter:
                     all_angles.append((i1, i2, i3))
 
             # Map RTP dihedrals
-            for a1, a2, a3, a4 in rtp_res.get("dihedrals", []):
+            for a1, a2, a3, a4, *parameters in rtp_res.get("dihedrals", []):
                 i1 = resolve_atom(a1, residue_position)
                 i2 = resolve_atom(a2, residue_position)
                 i3 = resolve_atom(a3, residue_position)
                 i4 = resolve_atom(a4, residue_position)
                 if all(v is not None for v in (i1, i2, i3, i4)):
-                    all_dihedrals.append((i1, i2, i3, i4))
+                    all_dihedrals.append((i1, i2, i3, i4, *parameters))
 
             # Map RTP impropers
             for improper in rtp_res.get("impropers", []):
@@ -747,7 +886,11 @@ class TopologyWriter:
         all_bonds = sorted({tuple(sorted(bond)) for bond in all_bonds})
         generated_angles, generated_dihedrals, all_pairs = self._generate_graph_terms(all_bonds)
         all_angles = sorted(set(all_angles) | set(generated_angles))
-        all_dihedrals = sorted(set(all_dihedrals) | set(generated_dihedrals))
+        # An explicit RTP torsion replaces its graph default in either
+        # orientation. Keep every RTP term, including repeated multiplicities.
+        overrides = {min(term[:4], term[:4][::-1]) for term in all_dihedrals}
+        all_dihedrals.extend(term for term in generated_dihedrals if term not in overrides)
+        all_dihedrals.sort(key=lambda term: term[:4])
         all_impropers = sorted(set(all_impropers))
         angle_funct, proper_funct, improper_funct = self._bonded_function_types()
 
@@ -777,9 +920,10 @@ class TopologyWriter:
             # Write dihedrals
             if all_dihedrals or all_impropers:
                 fh.write("\n[ dihedrals ]\n")
-                fh.write("; proper dihedrals generated from the bond graph\n")
-                for i1, i2, i3, i4 in all_dihedrals:
-                    fh.write(f"{i1:6d} {i2:6d} {i3:6d} {i4:6d}    {proper_funct}\n")
+                fh.write("; proper dihedrals from the bond graph and RTP templates\n")
+                for i1, i2, i3, i4, *parameters in all_dihedrals:
+                    suffix = " " + " ".join(parameters) if parameters else ""
+                    fh.write(f"{i1:6d} {i2:6d} {i3:6d} {i4:6d}    {proper_funct}{suffix}\n")
                 if all_impropers:
                     fh.write("; impropers declared by RTP/TDB templates\n")
                     for improper in all_impropers:
@@ -876,6 +1020,10 @@ class TopologyWriter:
                 break
             molecule_indices.append(index)
 
+        from gmxbuilder.modules.membrane.lipid_orientation import atom_element
+        from gmxbuilder.modules.membrane.lipid_restraints import append_restraints, lipid_restraints
+
+        export_restraints = self.simulation_restraints and apply_lipid_restraints
         rtp_name, rtp_residue = lipid_rtp_template(lipid_name, self.force_field)
         if rtp_residue is None:
             if not self.force_field.lower().startswith("amber"):
@@ -922,6 +1070,16 @@ class TopologyWriter:
                 )
             else:
                 raise TopologyError(f"Unsupported Amber lipid backend {selected_lipid_ff!r}")
+            if export_restraints:
+                from gmxbuilder.geometry.molecular_identity import itp_graph
+
+                names, elements, edges = itp_graph(path)
+                reference_xyz = (
+                    _coordinates if selected_lipid_ff == "lipid21" else template.coordinates
+                )
+                rows = lipid_restraints(lipid_name, names, elements, edges, reference_xyz)
+                append_restraints(path, rows)
+                self.has_lipid_dihedrals |= bool(rows)
             return
 
         identity_issues = lipid_rtp_identity_issues(lipid_name, self.force_field)
@@ -1083,7 +1241,7 @@ class TopologyWriter:
                     fh.write(f"{atom_index:6d}    1   0.0   0.0  POSRES_FC_LIPID\n")
                 fh.write("#endif\n")
 
-            if apply_lipid_restraints and cis_dihedrals:
+            if apply_lipid_restraints and not export_restraints and cis_dihedrals:
                 fh.write("\n#ifdef DIHRES\n")
                 fh.write("[ dihedral_restraints ]\n")
                 fh.write(";   ai    aj    ak    al  type  phi  dphi  kfac\n")
@@ -1092,6 +1250,18 @@ class TopologyWriter:
                         f"{atom1:6d} {atom2:6d} {atom3:6d} {atom4:6d}    1  0.0  0.0  DIHRES_FC\n"
                     )
                 fh.write("#endif\n")
+
+        if export_restraints:
+            names = tuple(name_to_idx)
+            rows = lipid_restraints(
+                lipid_name,
+                names,
+                tuple(map(atom_element, names)),
+                bonds,
+                structure.coordinates[molecule_indices],
+            )
+            append_restraints(path, rows)
+            self.has_lipid_dihedrals |= bool(rows)
 
     # ------------------------------------------------------------------
     # Force field bundling

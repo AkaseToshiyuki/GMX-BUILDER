@@ -31,6 +31,7 @@ class _Pinned:
     protocol: str | None
     lipid: str
     directory_stamp: tuple
+    selection: object
 
     @classmethod
     def prepare(cls, library, lipid, force_field, lipid_ff):
@@ -52,6 +53,8 @@ class _Pinned:
         protocol = None
         if entry.metadata.get("v4_protocol"):
             protocol = resolve_protocol(lipid, entry.metadata["parameter_family"])["sha256"]
+        from gmxbuilder.modules.membrane.galactose_sampling import prepare_selection
+
         result = cls(
             entry,
             files,
@@ -62,6 +65,7 @@ class _Pinned:
             protocol,
             lipid,
             before,
+            prepare_selection(entry, files),
         )
         result.check()
         return result

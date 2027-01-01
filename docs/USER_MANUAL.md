@@ -4,28 +4,35 @@
 
 | Item | Value |
 |---|---|
-| Document version | 1.0.0 |
-| Software | GMXBUILDER 1.0.0 |
+| Document version | 1.0.50 |
+| Software | GMXBUILDER 1.0.50 |
 | Author | Haochen Yang |
-| Release date | 2026-10-08 |
-| Status | Public release |
+| Release date | 2027-01-01 |
+| Status | Public release manual |
 
 ## Change log
 
 | Version | Date | Contents |
 |---|---|---|
+| 1.0.50 | 2026-12-26 | Revised CHARMM galactolipid initialization. New builds using the affected MGDG library are on hold. Recorded sources are checked during replay. |
+| 1.0.49 | 2026-12-26 | The application and installer require Python 3.13 or newer. CI runs on Python 3.13. |
+| 1.0.48 | 2026-12-26 | Corrected protein topology and chemical states, task confirmation, package replay, installation and queue recovery. |
+| 1.0.47 | 2026-12-24 | Added CPU-limited parallel checks and live progress for all-atom and Martini exports. |
+| 1.0.46 | 2026-12-21 | Added chain crossings, charged side-chain depth checks, topology constraints and separate water layers. |
+| 1.0.45 | 2026-12-20 | Corrected automatic insertion depth and box previews for asymmetric proteins. |
+| 1.0.44 | 2026-12-17 | Added a home page link and language switch, set English as the default and revised the workflow instructions |
+| 1.0.43 | 2026-12-17 | Added the installed bilingual manual and updated orientation, build and API examples |
 | 1.0.0 | 2026-10-08 | Stable release; the V4 lipid library, five workflows, asynchronous API, final review, installation requirements and output layout |
-
-This manual applies to software 1.0.0. The V4 lipid library supplies 37 accepted combinations,
-134,000 initialization conformers and 67 GAFF2/AM1-BCC parameter caches. Prepared
-parameters do not imply conformer acceptance; initialization acceptance does not
-certify membrane equilibrium. See the [release support matrix](release-support.md).
 
 ## 1. Introduction
 
 GMXBUILDER prepares GROMACS input packages for atomistic membrane-protein,
 pure-bilayer, and aqueous systems, and for supported Martini 3 coarse-grained
 systems. The Web, CLI, and HTTP API use the same validation rules.
+
+Select Documentation next to the GitHub link on the home page or open `/docs`.
+The manual opens in English. Choose 简体中文 in the header for Chinese.
+Check the installed V4 library for available lipid and force-field combinations.
 
 ### 1.1 Available workflows
 
@@ -37,9 +44,7 @@ systems. The Web, CLI, and HTTP API use the same validation rules.
 | Martini 3 Bilayer Builder | Build a flat membrane or protein–membrane CG system with explicit leaflet counts/compositions |
 | Martini 3 Solvent Builder | Build a standard-protein aqueous CG system |
 
-Cards that are disabled in the installed interface are not current product
-capabilities. Query the application instead of relying on a static molecule
-count.
+The home page and `GET /api/task-types` list the workflows enabled on this installation.
 
 ### 1.2 Check, Viewer, and Build
 
@@ -47,51 +52,37 @@ Every **Check** validates the current step and saves one authoritative task
 checkpoint. The Viewer reloads the saved coordinates. Later steps consume that
 checkpoint, so a changed upstream setting invalidates downstream results.
 
-Final Build does not reconstruct the membrane, water, or ions. It assigns the
-topology and packages the last confirmed coordinates with the selected MDP
-stages and launcher script.
+Final Build assigns the topology and packages the confirmed coordinates with
+the selected MDP stages and launcher script.
 
-### 1.3 Scientific responsibility
+### 1.3 Before simulation
 
-A successful build establishes structural and topology consistency under the
-implemented checks. It does not establish a correct biological orientation,
-protonation state, ligand chemistry, equilibrium phase, or converged production
-trajectory. Review the [scientific limitations](SCIENTIFIC_COMPATIBILITY.md)
-before simulation.
-
-Two boundaries are reported during a build rather than left to be discovered
-afterwards.
+Review the biological orientation, protonation states, ligand chemistry and
+[force-field compatibility](SCIENTIFIC_COMPATIBILITY.md). After the coordinate
+and topology checks pass, minimize the system and equilibrate it in stages.
+The builder checks free termini and water models as follows.
 
 #### 1.3.1 Free protein termini
 
-Uncapped termini are built as the canonical charged
-templates, NH3+ and COO-; no neutral terminal microstate is implemented. The
-bounds follow from the model pKa values rather than being chosen. Between pH
-4.45 and 7.05 both canonical states are at least 90% populated and the build is
-silent. Between pH 3.50 and 8.00 the canonical state is still the majority
-species: the build proceeds and reports the actual population, because
-molecular dynamics assigns one discrete state per titratable group and the
-convention is to assign the dominant one. Beyond the pKa values the canonical
-form would be the minority species, and the build stops.
+Free termini use the charged NH3+ and COO- templates. The builder estimates
+their populations from model pKa values. Both states have populations of at
+least 90% between pH 4.45 and 7.05. In the rest of the supported pH range
+from 3.50 to 8.00, the build proceeds and reports the populations. Outside
+this range the build stops.
 
-These model pKa values are construction-policy approximations, not measured
-values for a particular protein. ACE/FOR/NME caps change molecular identity.
-Select them only when the experimental construct or modeling objective calls
-for that chemistry; they are not a general workaround for unsupported pH or
-neutral free-terminal states.
+ACE/FOR/NME caps change molecular identity. Select them only when the
+experimental construct or modeling objective calls for that chemistry.
 
 #### 1.3.2 Water models
 
-A force-field and water-model pair is classified before use.
-A pair that is merely bundled, rather than being the force field's default or
-covered by regression tests, is reported as expert-unvalidated and requires
-`allow_unvalidated_water_model: true` to proceed. The classification and its
-policy version are recorded in the exported system metadata.
+The builder marks bundled non-default water models that lack regression
+coverage as expert-unvalidated. Confirm suitability before setting
+`allow_unvalidated_water_model: true`. The export records the classification
+and policy version.
 
 ### 1.4 Supported input bounds
 
-These are limits of the implemented construction, not statements about
-scientific validity. Exceeding one is reported with the offending value.
+When an input exceeds a limit, the builder reports the offending value.
 
 | Input | Bound |
 |---|---|
@@ -102,20 +93,28 @@ scientific validity. Exceeding one is reported with the offending value.
 | Ligand atoms for GAFF2 or CGenFF | 2048 |
 | Uploaded structure | 32 MB, 250000 atoms (see below) |
 
-Upload limits are configurable through the environment and are clamped to a
-hard maximum rather than silently reduced: a request above the maximum is
-granted the maximum, and the refusal is written to the service log. A request
-below the minimum is treated the same way.
+Configure upload limits through the environment. If a setting falls outside
+the supported range, the service applies the nearest bound and logs the
+adjustment.
+
+### Bundled and hosted lipids
+
+Version 1.0.50 includes 31 lipid/backend combinations with 123,720 initialization conformers and 67 separate GAFF2 parameter caches. For a mixture, check each component with `gmxbuilder lipid-library status` or the V4 list on your server. The galactolipids below require separately reviewed libraries.
+
+### Galactolipid starting coordinates
+
+The reviewed CHARMM36 and CHARMM36m libraries share their galactolipid coordinates. New builds can draw from 2,371 DGDG conformers. The other 69 are excluded from initialization. Removing 64 inverted chairs from MGDG left a lower-leaflet tail distance outside its acceptance margin in the first replica. MGDG from these two libraries is on hold for new builds. The original files are intact.
+
+Run `gmxbuilder build -c manifest.json` to replay a package with recorded galactolipid sources. Legacy draws can reproduce non-chair or inverted-chair starting coordinates. Review `galactose_ring_diagnostics` and your equilibrated coordinates before reuse. If the source records differ, recover the matching original assets.
 
 ## 2. Installation and service startup
 
 ### 2.1 Bootstrap requirements
 
-1. Linux x86-64 and Python 3.10 or later.
+1. Linux x86-64 and Python 3.13 or later.
 2. Git, CMake, a C++17 compiler, and Python's `venv` module.
 3. Internet access during first installation.
-4. The NVIDIA CUDA toolkit, including `nvcc`, only when the managed GROMACS
-  runtime should be built with CUDA acceleration.
+4. For GPU builds, NVIDIA CUDA with `nvcc` or AMD ROCm with `amdclang++` and rocPRIM.
 
 The installer manages the required GROMACS runtime, Python environment,
 GAFF2/AM1-BCC tools, force-field data, and verified prebuilt lipid assets.
@@ -132,18 +131,25 @@ See the [resource setup guide](anonymous-resources.md).
 ### 2.2 Unattended local installation
 
 ```bash
-git clone https://github.com/AkaseToshiyuki/GMX-BUILDER.git
+git clone --branch v1.0.50 --depth 1 https://github.com/AkaseToshiyuki/GMX-BUILDER.git
 cd GMX-BUILDER
 ./install-local.sh
 ```
+
+If `python3` is older than 3.13, run `PYTHON_BIN=python3.13 ./install-local.sh` to select the interpreter.
 
 With no arguments, the installer is unattended: it binds to loopback on port
 7788, assigns half of the detected CPU cores, derives a compatible queue size,
 and starts the user service. It reuses an explicitly selected or PATH-visible
 GROMACS 2026.0-or-newer executable. Otherwise it downloads the official
 GROMACS 2026.3 source archive, verifies its pinned SHA-256 digest, and builds a
-private runtime under the user's GMXBUILDER data directory. CUDA is enabled
-when `nvcc` is available; otherwise a complete CPU runtime is built.
+private runtime under the user's GMXBUILDER data directory. Automatic builds select CUDA when nvcc is present, HIP when the ROCm compiler is found, and CPU otherwise.
+Set GMXBUILDER_GROMACS_GPU_BACKEND=HIP to select HIP on a mixed-toolchain host.
+Set ROCM_PATH for a nonstandard toolkit and GMXBUILDER_HIP_TARGET_ARCH to the target node's gfx architecture when needed.
+
+For AMD compute nodes, select GPU execution at Build and run the exported ./run_md.sh with a HIP-enabled GROMACS.
+GMX_BIN can select the executable. The launcher uses rocminfo or the Linux KFD device inventory.
+GPU utilization and temperature appear in the monitor when the kernel exposes the corresponding DRM sensors.
 
 The same installation creates a private GAFF2/AM1-BCC environment containing
 pinned AmberTools, ACPYPE, and Open Babel packages from conda-forge. It also
@@ -235,10 +241,8 @@ requires global authentication, while `public-anonymous` requires managed
 resource isolation. Both require a configured trusted TLS proxy and explicit
 HTTPS origins. See Appendix A.
 
-The IPv4 and IPv6 wildcards are covered by the same rule. Selecting a wildcard
-is not consent to itself — it is the broadest possible exposure and the one
-most often reached by accident — so the server refuses to start without the
-opt-in:
+IPv4 and IPv6 wildcard listeners also require explicit opt-in. The server
+refuses to start on these addresses without it.
 
 ```bash
 gmxbuilder serve --host 0.0.0.0 --port 7788 --allow-unsafe-deployment
@@ -311,16 +315,36 @@ CGenFF MOL2 and STR import is also available. See the
 #### Step 3 — Structure Processing
 
 Compute protonation assignments at the selected pH, then review termini,
-modifications, and crosslinks. PROPKA is a static-structure suggestion, not
-constant-pH MD. Only force-field-specific atom-complete modifications can be
-selected. Unsupported chemistry remains visible and blocks export.
+modifications and crosslinks. PROPKA estimates pKa values for the current
+static structure. Check protonation at catalytic sites and near metals.
+Unsupported modifications remain visible and block export.
 
 #### Step 4 — Protein Orientation
 
-Automatic orientation is an aid, not a biological annotation. Review the grey
+During orientation, the membrane midplane stays at Z = 0 nm. A positive Z offset moves the protein toward +Z. The local PPM-like search uses continuous hydrophobic segments to guide depth when they agree on a membrane normal. Check both interfaces and inspect any loops inside the core.
+
+Review the automatic orientation using the grey
 membrane-interface planes and all extracellular, intracellular, and
 transmembrane regions. Manual adjustments are saved by Check and used by the
 next step.
+
+Manual angles for new tasks start at zero relative to the automatic pose.
+The sliders preview the membrane position before Check saves it. For
+experimental TM-guided positioning, specify the residue ranges and directions,
+select Optimize, review the interfaces, then select Check. Repeat optimization
+after editing the ranges. Inspect flexible regions for overlaps after rigid
+placement. Named roles use +Z for extracellular water and −Z for cytosol.
+Choose the N-to-C direction per span. Extracellular and Cytosolic require
+every selected backbone site to stay outside the core on the specified side.
+Review endpoints and chain directions if the rigid search finds no pose.
+
+Expand Chain topology to inspect continuous Cα or BB paths across both core
+faces. An asterisk flags crossings where fewer than half the interior sites
+belong to selected spans or automatically detected hydrophobic windows.
+The depth check uses charged group centres of standard ionized residues or
+charged Martini side-chain beads from the mapped topology. Sites closer to
+the midplane than half the core half-thickness are marked deep. Review
+hydration, local contacts and expected chain topology for these sites.
 
 #### Step 5 — Membrane Builder
 
@@ -333,8 +357,8 @@ count. A result needing more than 5000 lipids in either leaflet is refused.
 
 Before Check, counts are estimates. After Check, the page reports actual
 upper/lower totals and species counts from the saved structure, also when a task
-is resumed. Editing the inputs invalidates those results. These areas are
-construction targets, not evidence of equilibrium APL or membrane stability.
+is resumed. Editing the inputs invalidates those results. The target areas
+determine the starting lipid counts.
 Every lipid must be supported by the selected backend and have a valid conformer.
 Review leaflet orientation, headgroups facing solvent, tails facing the bilayer
 core, packing around the protein, and the quality report.
@@ -342,7 +366,14 @@ core, packing around the protein, and the quality report.
 #### Step 6 — Solvent & Box
 
 Z padding describes the requested water thickness outside the membrane
-interfaces; XY is inherited from the membrane. Check the box, water layers,
+interfaces. Equal thickness is the default. Select Set each side separately
+to specify upper (+Z) and lower (−Z) distances from the outer lipid surfaces.
+Each side requires at least 1 nm and must pass the clearance checks. The
+maximum per side is 20 nm for atomistic systems and 8 nm for Martini.
+Martini protein beads require 1.5 nm clearance from each Z face. For API
+requests, replace the single padding field with both `padding_upper_nm`
+and `padding_lower_nm`. The displayed minimum accounts for solute protrusion on both sides
+and the clearance required by the force field. XY is inherited from the membrane. Check the box, water layers,
 atom counts, and that the membrane does not cross a periodic boundary.
 
 #### Step 7 — Ions
@@ -350,10 +381,9 @@ atom counts, and that the membrane does not cross a periodic boundary.
 Choose ion species, concentration, neutralization, exclusion radius, and
 placement method. Seeded uniform random replacement is the validated and
 recommended default and replaces complete waters at their oxygen coordinates.
-The formal-charge-ranked and dimensionless Metropolis site-optimization modes
-also replace complete waters, but are explicitly experimental heuristics; they
-are not equilibrium ion sampling and must not be interpreted as a predicted
-ion atmosphere. Click Check Ion Counts, then continue to Final Structure Review.
+The experimental formal-charge ranking and dimensionless Metropolis methods
+score initial ion sites and replace complete waters. Click Check Ion Counts,
+then continue to Final Structure Review.
 
 #### Step 8 — Final Structure Review
 
@@ -370,8 +400,12 @@ Solvator, dry Pure Bilayer systems and both Martini 3 workflows.
 
 Enable only the equilibration and production stages you want. Each stage owns
 its temperature, coupling, cutoffs, restraints, output intervals, COM removal,
-and duration. Hardware settings affect `run_md.sh`, not MDP physics. Build
-packages the confirmed ion checkpoint and does not rerun coordinate generation.
+and duration. Hardware settings configure `run_md.sh`. Build packages the
+confirmed coordinates.
+
+For independent repeats, select 2–100 replicas. Independent equilibration
+separates replicas during equilibration. Branching after shared equilibration
+uses the same equilibrated structure for the start of each branch.
 
 ### 3.3 Pure Bilayer System
 
@@ -386,7 +420,7 @@ Solvator omits membrane construction and orientation. Box padding is measured
 from the full retained solute in all directions and pressure coupling defaults
 to isotropic.
 
-Canonical linear DNA/RNA is displayed as polymer chains, not small molecules.
+Canonical linear DNA/RNA is displayed as polymer chains.
 Select CHARMM36m or installed Amber14SB + OL24. Structure Processing uses native
 GROMACS residue data for the selected force field to
 construct hydrogens, 5′/3′ termini, polymer bonds, and exact charge. Modified,
@@ -406,12 +440,11 @@ installed official PC/PE/PG/PS/SM/sterol topology set is filtered to molecules
 that the pinned geometry builder can construct and the structural gates can
 identify. The solvent workflow requires a standard protein. Ligands,
 PTMs, glycans, nucleic acids, custom CG molecules, curved surfaces, and
-backmapping are not silently discarded; they are unavailable.
+backmapping trigger a validation error.
 
 The periodic box is derived automatically from the positioned CG envelope,
 solvent padding and, for bilayers, a conservative construction area plus the
-explicit leaflet count. The construction area is an initial packing value, not
-an equilibrium APL; NPT equilibration relaxes the periodic area.
+explicit leaflet count. NPT equilibration relaxes the initial periodic area.
 Simulation Parameters exposes separate minimization, optional NVT, optional
 NPT, production, output/COM-removal, and execution-hardware controls; stages
 remain strictly serial and retain Martini 3-compatible non-bonded defaults.
@@ -487,10 +520,10 @@ gmxbuilder build --config build.yaml --output ./another-output
 Every selected lipid and retained molecule must be valid for the complete
 force-field combination. CLI failures use non-zero exit status. Module-level configuration is validated;
 legacy top-level pipeline extension keys may be ignored for compatibility. Use
-the current schema rather than relying on unknown keys.
+the current schema when preparing your configuration.
 
 For YAML/CLI builds, execution hardware belongs to
-`export.execution_hardware`, not `simparams`. It changes the generated launcher
+`export.execution_hardware`. It changes the generated launcher
 and never changes the accepted molecular coordinates or MDP physics. HTTP Build
 requests use the separate `modules.execution` object shown by the installed
 OpenAPI schema.
@@ -513,10 +546,13 @@ Use `--pdb protein.pdb` for a protein–bilayer system. For an aqueous system us
 
 ### 5.1 Discovery and error handling
 
-When the service is running:
+Use the following paths on the running service. The examples use
+`http://127.0.0.1:7788` for a default local installation. For a deployed
+server, set API to the scheme, host and port in your browser without `/docs`.
 
-- Swagger UI: <http://127.0.0.1:7788/docs>
-- OpenAPI schema: <http://127.0.0.1:7788/openapi.json>
+- English manual `/docs`, Chinese manual `/docs?lang=zh-CN`
+- HTTP API chapter `/docs#api`
+- OpenAPI schema `/openapi.json`
 
 Useful discovery endpoints:
 
@@ -535,7 +571,7 @@ invalid input, unavailable capability, missing prerequisite, or expired Task;
 
 Expensive uploads, Check operations, viewer preparation and Build may first
 return **202** with an `X-GMXBUILDER-Operation` header and an `operation_id` in
-JSON. This acknowledges admission, not success. Poll the operation until
+JSON. HTTP 202 indicates admission to the queue. Poll the operation until
 `response_ready` is true, then retrieve the original response and check its
 HTTP status before continuing. The browser performs this exchange automatically.
 
@@ -595,7 +631,7 @@ saved checkpoints with `GET /api/steps/{task_id}`.
 After the ion step succeeds, retrieve and inspect the complete final system.
 The JSON contains displayed coordinates, components, box, `source_step` and
 `revision`; the Web Final Structure Review can also display the checkpoint.
-Confirm the current revision you actually inspected, not a stale or unseen one.
+Confirm the revision returned by the preview you reviewed.
 
 ```bash
 curl -fsS --compressed "$API/api/step/$TASK_ID/ions/viewer.json" -o final-system.json
@@ -625,12 +661,23 @@ curl -sS -X POST "$API/api/build" \
   }'
 
 curl -sS "$API/api/build/$TASK_ID/queue-status"
+```
+
+After Build returns `started`, poll `queue-status`. Stop on `failed` and
+inspect the error. Download only after `completed`. You can cross-check
+`build_status` at `GET /api/task/{task_id}`.
+
+```bash
 curl -fL "$API/api/task/$TASK_ID/download" -o result.zip
 ```
 
 Queue responses include position and an estimated start time. Save the Task ID
 before leaving the page. `GET /api/tasks` is an administrator endpoint and
-requires `X-Admin-Token`.
+requires `X-Admin-Token`. It returns a JSON array. For large task stores, request
+`?limit=100` (maximum 500), then pass the response's `X-Next-Offset` header
+as `offset` on the next request. Stop when this header is absent. Expired or
+incomplete tasks can leave a short or empty page. Pagination traverses the
+live directory in name order, so concurrent additions or removals may shift offsets.
 
 ## 6. Output package and execution
 
@@ -663,7 +710,13 @@ Dry Pure Bilayer packages omit solvent, ions, MDP files and the run script.
 The manifest records versions, input hashes, settings and output-file checksums.
 The original upload is not redistributed: retain the original input, configuration
 and matching parameter sources for reconstruction. Review the manifest before
-simulation. See [1.0.0 release files](RELEASE.md) for software download contents.
+simulation. See [1.0.50 release files](RELEASE.md) for software download contents.
+
+During all-atom and Martini preflight, Build shows how many `grompp` checks
+have passed out of the total. For all-atom exports, identical MDPs and those differing
+only in numeric velocity or stochastic dynamics seeds share one check. Each build
+checks up to four inputs at once within its CPU allocation. A failed check stops
+the build and identifies the affected MDP.
 
 ### 6.2 Run the generated package
 
@@ -674,23 +727,23 @@ chmod +x run_md.sh
 ./run_md.sh
 ```
 
+Stages run in order within each replica. Several replicas can run in parallel
+when resources permit. In an interactive terminal, review the progress display
+and check whether to resume or restart when previous output is detected.
+
 Read `README.txt` and inspect every `grompp` and `mdrun` message. Do not suppress
 warnings without understanding their physical and topology implications.
 
-`README.txt` records the build seed and the velocity seed. The velocity seed is
-derived from the build seed and written into the MDP files as an explicit
-positive `gen-seed`, rather than the runtime-generated `gen-seed = -1`, so the
-initial velocities of a package can be reproduced. Two builds that differ only
-in their seed therefore produce different initial velocities, and repeating a
-build with the same seed reproduces them.
+`README.txt` records the build seed and the velocity seed. The builder derives
+a positive `gen-seed` from the build seed and writes it to the MDP. Under the
+same conditions, reuse the seed to reproduce the initial velocities.
 
 Every generated MDP file is validated after any advanced overrides have been
-applied, so the shipped file rather than the browser form is what is checked.
+applied.
 The validation covers the integrator, the timestep against the constraint
 scheme in force, cutoff ordering, the CHARMM force-switch requirements, and the
 clearance between the solute and the periodic faces. A rejected protocol stops
-the build before any MDP file is written, so a partially refreshed set cannot
-be left behind.
+the build before the first MDP is written.
 
 ## 7. Troubleshooting
 
@@ -737,14 +790,12 @@ lipids cannot be moved to another Task.
 
 See section 1.3. Inside pH 3.50 to 8.00 the build proceeds and states the
 populated fraction; outside it the build stops. Select free termini or supported
-caps according to the experimental construct and modeling objective. Truncation
-alone does not justify capping every chain, and changing molecular identity
-is not a general substitute for an unsupported terminal state.
+caps according to the experimental construct and modeling objective.
 
 ### 7.9 A water model is refused as expert-unvalidated
 
-The topology is present but the pair is not the force field's default and is
-not covered by regression tests. Either choose the force field's default water
+The installed non-default pairing lacks regression coverage.
+Choose the default water
 model, or set `allow_unvalidated_water_model: true` after establishing that the
 combination is appropriate for the system. The decision is recorded in the
 exported metadata either way.
@@ -789,8 +840,8 @@ it in a public issue or screenshot.
 4. Anonymous public hosting uses `GMXBUILDER_DEPLOYMENT_MODE=public-anonymous`, requires managed storage and computation isolation, and keeps `GMXBUILDER_ALLOW_UNSAFE_DEPLOYMENT=0`.
 5. Both public modes require explicit HTTPS `GMXBUILDER_CORS_ORIGINS` and exact `GMXBUILDER_TRUSTED_PROXIES`. The proxy must replace untrusted forwarding headers. Set `FORWARDED_ALLOW_IPS=` empty so the application can validate the actual socket peer.
 6. Configure a separate strong `GMXBUILDER_ADMIN_TOKEN`. Keep Task IDs, operation IDs and credentials out of public logs.
-7. Monitor `GET /health/ready`; a reachable home page or successful `/health/live` does not establish writable quota storage.
-8. Managed defaults are 16 GiB memory per operation, 2 GiB storage per task, 100 GiB total storage and 24 hours from task creation. Inspect `/api/resource-policy` for actual values. A plain development server does not claim production isolation.
+7. Use `GET /health/ready` to check service and quota storage readiness. Use `GET /health/live` for process liveness.
+8. Managed defaults are 16 GiB memory per operation, 2 GiB storage per task, 100 GiB total storage and 24 hours from task creation. Inspect `/api/resource-policy` for actual values.
 
 See [anonymous resource setup](anonymous-resources.md) and
 [Web readiness and recovery](WEB_RELIABILITY.md) for installation, migration and

@@ -6,15 +6,31 @@ import hashlib
 import json
 import os
 import tempfile
+from itertools import product
 from pathlib import Path
+from string import ascii_uppercase, digits
 
 
 def prepare_analysis(structure, destination: Path) -> None:
-    from gmxbuilder.io.pdb import PDBWriter
+    from gmxbuilder.io.pdb import PDBValidator, PDBWriter
 
     if structure.num_atoms > 99999:
         raise ValueError("PROPKA analysis supports at most 99999 atoms")
     adapted = structure.copy()
+    if len(set(zip(structure.chain_ids, structure.resids))) > 9999:
+        raise ValueError("PROPKA analysis supports at most 9999 distinct residues")
+    # PROPKA reads PDB. Give long ligand names non-polymer codes only in
+    # this copy; retain every atom so ligands still contribute to its environment.
+    ligand_aliases = {}
+    if any(len(name) > 3 for name in structure.resnames):
+        used = {name.upper() for name in structure.resnames}
+        alphabet = ascii_uppercase + digits
+        codes = ("".join(chars) for chars in product(digits, alphabet, alphabet))
+        available = (code for code in codes if code not in used)
+        for ligand in PDBValidator.detect_small_molecules(structure):
+            name = ligand["resname"].upper()
+            if len(name) > 3 and name not in ligand_aliases:
+                ligand_aliases[name] = next(available)
     rows, lookup, identities = [], {}, {}
     sources = structure.source_info.get("atoms", {})
     for i in range(structure.num_atoms):
@@ -31,8 +47,6 @@ def prepare_analysis(structure, destination: Path) -> None:
                     "Ambiguous residue identity; repeat Input Check with distinct identifiers"
                 )
         if key not in lookup:
-            if len(rows) >= 9999:
-                raise ValueError("PROPKA analysis supports at most 9999 distinct residues")
             lookup[key] = len(rows) + 1
             rows.append(
                 {
@@ -40,6 +54,7 @@ def prepare_analysis(structure, destination: Path) -> None:
                     "display_chain": chain or "A",
                     "resid": resid,
                     "resname": name,
+                    "analysis_resname": ligand_aliases.get(name, name),
                     "analysis_chain": "A",
                     "analysis_resid": len(rows) + 1,
                     "segment": identity[0],
@@ -48,6 +63,8 @@ def prepare_analysis(structure, destination: Path) -> None:
             )
         elif rows[lookup[key] - 1]["resname"] != name:
             raise ValueError("Conflicting names for the same residue identity")
+        if name in ligand_aliases:
+            adapted.resnames[i] = ligand_aliases[name]
         adapted.resids[i] = lookup[key]
     adapted.chain_ids = ["A"] * structure.num_atoms
     # Keep polymer boundaries distinct despite the globally unique residue numbering.

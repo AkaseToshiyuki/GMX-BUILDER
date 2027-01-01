@@ -143,6 +143,23 @@ body {
   color: var(--text);
 }
 
+/* Homepage project link */
+.home-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 20px;
+  margin-bottom: 20px;
+}
+.panel .home-heading h2 { margin-bottom: 0; }
+.home-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; }
+@media (max-width: 480px) {
+  .home-links { font-size: 13px; column-gap: 12px; }
+}
+.home-heading a { color: var(--primary); text-underline-offset: 3px; }
+.home-heading a:hover { color: var(--primary-hover); }
+
 /* Upload zone */
 .upload-zone {
   border: 2px dashed var(--border);
@@ -256,9 +273,65 @@ body {
 .result-section table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
 .result-section td { padding: 4px 8px; font-size: 14px; }
 
+/* Combine the controls that precede the workflow cards into two short rows. */
+.resume-row, .library-summary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px;
+  font-size: 14px; padding: 12px 0;
+}
+.resume-row { border-block: 1px solid var(--border); }
+.resume-row label { font-weight: 600; }
+.resume-row input {
+  flex: 1 1 37ch; min-width: 0; padding: 8px 10px; font: 14px ui-monospace, monospace;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.resume-row .btn { padding: 8px 16px; }
+.resume-row .hint { flex: 0 1 auto; min-width: 0; margin: 0; }
+.library-summary { font-variant-numeric: tabular-nums; margin-bottom: 4px; }
+.library-summary progress { width: 130px; height: 8px; accent-color: var(--primary); }
+.announcement summary { cursor: pointer; color: var(--primary); }
+.announcement summary h3 { display: inline; font-size: 14px; }
+.announcement details[open] summary { margin-bottom: 6px; }
+.step-overview { display: none; }
+@media (max-width: 1050px) {
+  .step-overview:has(+ .steps .step[aria-current="step"]) {
+    display: flex; align-items: baseline; justify-content: space-between;
+    color: var(--text-muted); font-size: 13px; margin-bottom: 6px;
+  }
+  .step-overview strong { color: var(--text); }
+}
+@media (max-width: 600px) {
+  .resume-row, .library-summary { gap: 6px 10px; }
+  .resume-row label { width: 100%; }
+  .resume-row .hint { flex-basis: 100%; }
+  .library-summary progress { flex: 1; min-width: 70px; }
+  #v4-coverage-label { width: 100%; }
+}
+@media (max-width: 520px) {
+  .resume-row input { flex-basis: 100%; font-size: clamp(12px, 3.8vw, 14px); }
+  .resume-row .btn { width: 100%; }
+}
+
 /* Task type cards */
 .section-desc { margin-bottom: 20px; color: var(--text-muted); }
 .task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+#task-grid { display: flex; flex-wrap: wrap; }
+#task-grid > .task-card { flex: 1 1 232px; min-width: 0; }
+#task-grid > .task-card .card-category { color: var(--primary); }
+#task-grid > .task-card .card-icon { line-height: 1; }
+#task-grid > .task-card .card-icon svg { width: 36px; height: 36px; color: var(--primary); }
+.library-summary progress { border: none; border-radius: 4px; background: var(--border); }
+.library-summary progress::-moz-progress-bar { background: var(--primary); border-radius: 4px; }
+.library-summary progress::-webkit-progress-bar { background: var(--border); border-radius: 4px; }
+.library-summary progress::-webkit-progress-value { background: var(--primary); border-radius: 4px; }
+#task-grid > .planned-workflows { width: 100%; }
+@media (max-width: 600px) {
+  #task-grid > .task-card {
+    flex-basis: 100%; display: grid; grid-template-columns: 34px minmax(0, 1fr);
+    padding: 14px; gap: 4px 12px;
+  }
+  #task-grid > .task-card .card-icon { grid-row: 1 / 4; }
+}
 .planned-workflows { grid-column: 1 / -1; border-top: 1px solid var(--border); padding-top: 16px; margin-top: 8px; }
 .planned-workflows summary { cursor: pointer; color: var(--text-muted); font-size: 14px; padding: 8px 0; }
 .planned-workflows .task-grid { margin-top: 12px; }
@@ -664,22 +737,13 @@ body {
 .error-text { color: var(--danger); font-size: 14px; }
 
 /* Step navigation dynamic */
+.steps:empty { display: none; }
 .steps.dynamic { overflow-x: auto; }
 .steps.dynamic .step { flex: none; min-width: 80px; }
 
 /* Locked step */
 .step.locked { opacity: .45; cursor: not-allowed; pointer-events: none; }
 .step.locked .step-num::after { content: ' \1f512'; font-size: 10px; }
-
-/* Shake animation */
-@keyframes shake {
-  0%, 100% { transform: translateX(0); }
-  20% { transform: translateX(-4px); }
-  40% { transform: translateX(4px); }
-  60% { transform: translateX(-4px); }
-  80% { transform: translateX(4px); }
-}
-.steps.shake { animation: shake .35s ease; }
 
 /* ---- Validation errors / warnings ---- */
 .validation-info { margin-bottom: 16px; }
@@ -1277,3 +1341,74 @@ body {
   aspect-ratio: 2 / 1;
   box-sizing: border-box;
 }
+
+/* Build-stage replica plan */
+#replica-options { margin-block: 16px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); }
+#replica-settings { margin-top: 12px; }
+.replica-modes { margin: 0; padding: 0; border: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 8px; }
+.replica-modes legend { margin-bottom: 6px; font-weight: 600; }
+.replica-modes label { display: flex; align-items: flex-start; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; cursor: pointer; }
+.replica-modes label:has(:checked) { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 7%, var(--surface)); }
+.replica-modes small { display: block; color: var(--text-muted); line-height: 1.4; }
+.replica-number { display: inline-flex; align-items: center; gap: 8px; margin: 12px 0 4px; }
+.replica-number input { width: 5em; }
+#replica-plan { display: block; font-variant-numeric: tabular-nums; }
+
+.ion-panel {
+  margin: 12px 0; padding: 14px; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 23%, transparent);
+}
+.ion-panel .hint { margin: 6px 0; line-height: 1.55; overflow-wrap: anywhere; }
+.ion-panel .smallmol-check { gap: 8px; min-height: 30px; font-weight: 600; }
+.ion-row { display: grid; padding: 6px 0; border-top: 1px solid #8695ab40; }
+.ion-row .hint { margin: 0 0 0 23px; font-variant-numeric: tabular-nums; }
+#ion-restraint-list { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+
+/* Rigid membrane positioning and experimental residue guidance */
+.orient-method-tabs > button { display:flex; align-items:center; gap:6px; justify-content:center; min-width:0; }
+.orient-method-tabs > button + button { border-left:1px solid var(--border); }
+.orient-method-tabs > button:first-child { border-right:none; }
+.tm-exp { border:1px solid currentColor; font-size:10px; line-height:1.3; padding:1px 4px; border-radius:4px; font-weight:700; letter-spacing:.04em; }
+.tm-panel { display:grid; gap:12px; padding:14px; border:1px solid var(--border); border-radius:var(--radius); background:var(--bg); }
+.tm-rows { display:grid; gap:8px; }
+.tm-range { display:grid; grid-template-columns:minmax(82px,1fr) repeat(2,minmax(70px,1fr)) minmax(164px,2.3fr) 36px; gap:8px; align-items:end; }
+.tm-range label { display:grid; gap:4px; margin:0; font-size:12px; min-width:0; }
+.tm-range input, .tm-range select { width:100%; min-width:0; padding:7px; font:inherit; font-size:14px; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:5px; }
+.tm-range .btn { padding:6px; height:36px; }
+.tm-range:focus-within { border-color:var(--primary); }
+.tm-actions,.pose-heading,.pose-key { display:flex; gap:10px; flex-wrap:wrap; align-items:center; justify-content:space-between; }
+.pose-heading { margin-top:12px; }
+.pose-heading .info-section-title { margin:0; }
+.pose-heading .btn { padding:5px 10px; font-size:12px; }
+.pose-key { margin:6px 0 9px; justify-content:flex-start; column-gap:16px; font-size:12px; color:var(--text-muted); }
+.pose-key > span:not(:last-child)::before { content:""; display:inline-block; width:14px; height:3px; margin-right:5px; vertical-align:middle; background:#e99532; }
+.pose-key > span.head::before { background:#459be4; }
+.pose-depth { font-variant-numeric:tabular-nums; }
+.tm-sequence summary { cursor:pointer; color:var(--primary); font-size:13px; }
+.tm-residues, .tm-hits { overflow:auto; max-height:142px; display:flex; flex-wrap:wrap; gap:4px; padding:5px 0; }
+.tm-residues button,.tm-hits button { font:12px monospace; cursor:pointer; border:1px solid var(--border); padding:4px; border-radius:4px; color:var(--text); background:var(--surface); }
+.tm-residues button:hover,.tm-residues button.selected { background:var(--primary); color:white; }
+.tm-summary { font-size:13px; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; white-space:pre-line; }
+.tm-summary:empty { display:none; }
+.tm-summary.error { color:var(--danger); }
+.tm-hits button { border-color:#d97734; }
+@media (max-width:690px) {
+  .tm-range { grid-template-columns:repeat(3,minmax(0,1fr)); padding-bottom:6px; border-bottom:1px solid var(--border); }
+  .tm-range label:nth-child(4) { grid-column:span 2; }
+  .orient-method-tabs > button { padding:8px 4px; flex-wrap:wrap; font-size:12px; }
+}
+
+.pose-planes { position:absolute; inset:0; z-index:2; width:100%; height:100%; pointer-events:none; }
+.pose-planes polygon { stroke-width:1.3; stroke-linejoin:round; fill-opacity:.12; }
+.pose-planes .core { fill:#f59e0b; stroke:#d97706; }
+.pose-planes .head { fill:#38bdf8; stroke:#0284c7; }
+.pose-planes .mid { fill:none; stroke:#64748b; stroke-dasharray:5 5; stroke-width:1; }
+.pose-planes text { font-size:12px; font-weight:700; fill:#0369a1; }
+.tm-range[data-active="true"] { box-shadow:inset 3px 0 var(--primary); padding-left:9px; }
+@media (max-width:650px) {
+  .orient-controls { flex-direction:column; gap:6px; }
+  .orient-method-tabs > button { font-size:12px; padding:8px 4px; flex-wrap:wrap; }
+}
+.tm-rows { max-height: min(36vh, 320px); overflow-y:auto; padding:2px; }
+.tm-summary p { margin:5px 0; }
+.tm-summary button.btn { padding:5px 10px; font-size:12px; }

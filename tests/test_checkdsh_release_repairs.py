@@ -155,6 +155,9 @@ def test_built_distributions_exclude_installed_and_legacy_staging_assets(tmp_pat
 
     for name in ("pyproject.toml", "MANIFEST.in", "uv.lock", "README.md", "LICENSE"):
         (tmp_path / name).write_bytes((ROOT / name).read_bytes())
+    (tmp_path / "docs").mkdir()
+    for manual in ("USER_MANUAL.md", "USER_MANUAL.zh-CN.md"):
+        (tmp_path / "docs" / manual).write_bytes((ROOT / "docs" / manual).read_bytes())
     package = tmp_path / "src/gmxbuilder"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")

@@ -40,7 +40,6 @@ def test_refresh_and_enter_step_one_accepts_popc_with_lipid21(browser, live_serv
                 not current.execute_script("return document.getElementById('task-grid').inert")
             )
         )
-        time.sleep(1)
         assert_no_alert(driver, "on initial load")
 
         driver.refresh()
@@ -50,15 +49,13 @@ def test_refresh_and_enter_step_one_accepts_popc_with_lipid21(browser, live_serv
                 not current.execute_script("return document.getElementById('task-grid').inert")
             )
         )
-        time.sleep(1)
+        wait.until(lambda current: current.execute_script("return window._optionsReady === true"))
         assert_no_alert(driver, "after refresh")
-
         popc_sources = driver.execute_async_script(
             """
             const done = arguments[arguments.length - 1];
             fetch('/api/options').then(response => response.json()).then(data => {
-              const popc = data.lipids.find(item => item.name === 'POPC');
-              done(popc ? popc.parameter_sources : []);
+              done(data.lipids.find(item => item.name === 'POPC')?.parameter_sources || []);
             }).catch(error => done(['ERROR', String(error)]));
             """
         )

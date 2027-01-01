@@ -128,6 +128,18 @@ class Pipeline:
                 break
 
             system = result.system
+            if mod_name != "export":
+                from gmxbuilder.core.step_metrics import compute_step_metrics
+                from gmxbuilder.pipeline.provenance import record_step
+
+                record_step(
+                    system,
+                    mod_name,
+                    mod_config,
+                    compute_step_metrics(system, mod_name),
+                    result.timing,
+                    cli_inputs=True,
+                )
 
             if result.warnings:
                 import warnings

@@ -49,7 +49,9 @@ def _molecule_from_rtp(rtp: dict):
     return result, [atom[0] for atom in atoms]
 
 
-def _seed_explicit_stereochemistry(molecule, smiles: str, seed: int) -> bool:
+def _seed_explicit_stereochemistry(
+    molecule, smiles: str, seed: int, native_names=None, galactolipid=None
+) -> bool:
     """Seed an RTP-ordered conformer from an explicitly stereochemical SMILES.
 
     RTP files encode bonded parameters but not portable atom chirality tags.
@@ -81,19 +83,40 @@ def _seed_explicit_stereochemistry(molecule, smiles: str, seed: int) -> bool:
         result.UpdatePropertyCache(strict=False)
         return result
 
-    match = connectivity_graph(molecule).GetSubstructMatch(
-        connectivity_graph(reference),
-        useChirality=False,
-    )
+    target, query = connectivity_graph(molecule), connectivity_graph(reference)
+    if native_names is not None:
+        from gmxbuilder.geometry.inositol import NATIVE_RING, ordered_myo_ring
+
+        ring, _ = ordered_myo_ring(Chem.MolFromSmiles(smiles))
+        for label, (atom, name) in enumerate(zip(ring, NATIVE_RING), start=10):
+            query.GetAtomWithIdx(atom).SetIsotope(label)
+            target.GetAtomWithIdx(native_names.index(name)).SetIsotope(label)
+    match = target.GetSubstructMatch(query, useChirality=False)
     if len(match) != reference.GetNumAtoms() or len(set(match)) != len(match):
         return False
 
+    coordinates = {}
+    if galactolipid:
+        from gmxbuilder.geometry.galactose import anchor_map
+
+        coordinates = anchor_map(galactolipid, smiles)
+    if native_names is not None:
+        from rdkit.Geometry import Point3D
+
+        # Initial ideal chair, in angstroms. Only the six ring carbons are
+        # pinned during embedding; the physical force field governs dynamics.
+        for j, atom in enumerate(ring):
+            theta = j * np.pi / 3
+            coordinates[atom] = Point3D(
+                1.45 * np.cos(theta), 1.45 * np.sin(theta), -0.25 * (-1) ** j
+            )
     embedded = False
     for attempt in range(4):
         status = AllChem.EmbedMolecule(
             reference,
             randomSeed=int(seed) + attempt * 104729,
-            useRandomCoords=attempt > 0,
+            useRandomCoords=bool(coordinates) or attempt > 0,
+            coordMap=coordinates,
             maxAttempts=1000,
             clearConfs=True,
         )
@@ -234,6 +257,8 @@ def _align_gaff_tail_subtrees(
     coords: np.ndarray,
     names: list[str],
     smiles: str,
+    *,
+    extend: bool = False,
 ) -> np.ndarray:
     """Point acyl/hydrocarbon branches inward using the SMILES bond graph.
 
@@ -402,7 +427,70 @@ def _align_gaff_tail_subtrees(
                 best = rotation.apply(coords[indices] - origin) + origin
                 best_score = score
         coords[indices] = best
+    # Straightening every single bond to anti can turn successive fixed cis
+    # kinks in the same direction, curling an arachidonoyl chain back toward
+    # the head. Give multiply unsaturated branches a common inward direction
+    # derived from their attachments and polar head in this exact conformer.
+    if not extend:
+        return coords
+    polyunsaturated = any(
+        sum(
+            molecule.GetBondBetweenAtoms(a, b).GetBondType() == Chem.BondType.DOUBLE
+            for a, b in zip(path[1:], path[2:], strict=False)
+        )
+        >= 2
+        for _, (path, _, _) in selected
+    )
+    if polyunsaturated:
+        roots = [root for _, (_, root, _) in selected]
+        head = [i for i in polar if molecule.GetAtomWithIdx(i).GetSymbol() == "P"] or polar
+        inward = coords[roots].mean(axis=0) - coords[head].mean(axis=0)
+        length = np.linalg.norm(inward)
+        if length > 1e-8:
+            inward /= length
+            for component, (path, _, _) in selected:
+                # Only unbranched acyl paths have an unambiguous distal group.
+                if component != frozenset(path[2:]):
+                    continue
+                _extend_acyl_path(coords, path, molecule, with_hydrogens, inward)
     return coords
+
+
+def _extend_acyl_path(coords, path, molecule, with_hydrogens, inward):
+    """Choose staggered rotations of bridge bonds; carry every distal atom."""
+    from rdkit import Chem
+
+    rotations = []
+    for i in range(1, len(path) - 2):
+        a, b = path[i : i + 2]
+        bond = molecule.GetBondBetweenAtoms(a, b)
+        if bond.GetBondType() != Chem.BondType.SINGLE or bond.IsInRing():
+            continue
+        moving = np.array(with_hydrogens(path[i + 1 :]))
+        fixed = np.setdiff1d(np.arange(len(coords)), moving)
+        rotations.append((a, b, moving, fixed))
+
+    # A forward and backward sweep lets proximal and distal torsions cooperate.
+    # Screen close contacts across each cut; internal distances are invariant.
+    for a, b, moving, fixed in rotations + rotations[::-1]:
+        origin = coords[a].copy()
+        axis = coords[b] - origin
+        length = np.linalg.norm(axis)
+        if length < 1e-8:
+            continue
+        axis /= length
+        relative = coords[moving] - origin
+        terminal = np.flatnonzero(moving == path[-1])[0]
+        best_score = -np.inf
+        for angle in (0, 60, -60, 120, -120, 180):
+            candidate = Rotation.from_rotvec(axis * np.deg2rad(angle)).apply(relative) + origin
+            delta = candidate[:, None, :] - coords[fixed]
+            distances = np.sqrt(np.einsum("ijk,ijk->ij", delta, delta))
+            penalty = np.maximum(0, 0.13 - distances).sum()
+            score = np.dot(candidate[terminal] - origin, inward) - 6 * penalty
+            if score > best_score:
+                best_score = score
+                coords[moving] = candidate
 
 
 def _chirality_signature(coords: np.ndarray, adjacency: list[tuple[int, ...]]) -> tuple:
@@ -553,6 +641,21 @@ def _has_intramolecular_overlap(coords: np.ndarray, cutoff_nm: float = 0.05) -> 
     return bool(float(distances.min()) < cutoff_nm)
 
 
+def _inward_tail_reach(coords, names):
+    from gmxbuilder.modules.membrane.lipid_orientation import (
+        LipidOrientationError,
+        infer_lipid_orientation,
+    )
+
+    try:
+        profile = infer_lipid_orientation(coords, names)
+    except LipidOrientationError:
+        return 0.0
+    heights = coords @ (profile.head_from_tail / profile.separation)
+    head = heights[names.index("P")] if "P" in names else max(heights[profile.polar_indices])
+    return float(head - np.percentile(heights[profile.tail_indices], 1))
+
+
 def _validated_gaff_geometry(template, smiles):
     """Accept optional packing torsions only if the exact ITP geometry survives."""
     from itertools import combinations
@@ -562,7 +665,25 @@ def _validated_gaff_geometry(template, smiles):
     names, elements, bonds = itp_graph(template.itp_path)
     if names != template.atom_names:
         raise ValueError("GAFF coordinate/topology atom order differs")
-    coords = _orient_for_membrane(template.coordinates.copy(), list(names))
+    from gmxbuilder.geometry.inositol import (
+        PI_LIPIDS,
+        check_coordinates,
+        coordinate_mappings,
+        gaff_packing_seed,
+    )
+
+    source = template.coordinates
+    ring_mappings = None
+    galactose_names = None
+    if getattr(template, "name", "") in {"MGDG", "DGDG"}:
+        from gmxbuilder.geometry.galactose import gaff_chair
+
+        source, galactose_names = gaff_chair(template.name, smiles, elements, bonds, source)
+    if getattr(template, "name", "") in PI_LIPIDS:
+        ring_mappings = coordinate_mappings(smiles, names, elements, bonds, False)
+        identity = validate_stereochemistry(smiles, elements, bonds, source)
+        source = gaff_packing_seed(smiles, names, elements, bonds, source, identity["mapping"])
+    coords = _orient_for_membrane(source.copy(), list(names))
     validate_stereochemistry(smiles, elements, bonds, coords)
     aligned = _align_gaff_tail_subtrees(coords.copy(), list(names), smiles)
     adjacency = [set() for _ in names]
@@ -575,14 +696,42 @@ def _validated_gaff_geometry(template, smiles):
     pairs = list(bonds) + [pair for neighbours in adjacency for pair in combinations(neighbours, 2)]
     indices = np.asarray(pairs, dtype=int)
     before = np.linalg.norm(coords[indices[:, 0]] - coords[indices[:, 1]], axis=1)
-    after = np.linalg.norm(aligned[indices[:, 0]] - aligned[indices[:, 1]], axis=1)
-    intact = np.allclose(before, after, atol=1e-7, rtol=0)
+
+    def valid(trial):
+        after = np.linalg.norm(trial[indices[:, 0]] - trial[indices[:, 1]], axis=1)
+        if not np.allclose(before, after, atol=1e-7, rtol=0) or _has_intramolecular_overlap(trial):
+            return False
+        try:
+            validate_stereochemistry(smiles, elements, bonds, trial)
+            if ring_mappings:
+                check_coordinates(trial, ring_mappings, chair=True)
+        except ValueError:
+            return False
+        return True
+
+    packed = aligned if valid(aligned) else coords
+    from gmxbuilder.modules.membrane.lipid_orientation import MAX_TAIL_CORE_GAP_NM
+    from gmxbuilder.modules.membrane.lipids import LipidRegistry
+
     try:
-        validate_stereochemistry(smiles, elements, bonds, aligned)
-    except ValueError:
-        intact = False
-    if intact and not _has_intramolecular_overlap(aligned):
-        coords = aligned
+        lipid = LipidRegistry.get(getattr(template, "name", ""))
+    except KeyError:
+        lipid = None
+    if lipid and max(lipid.tail1[1], lipid.tail2[1]) >= 2:
+        reach = _inward_tail_reach(packed, names)
+        if reach < (lipid.bilayer_thickness - MAX_TAIL_CORE_GAP_NM) / 2:
+            candidate = _align_gaff_tail_subtrees(coords.copy(), list(names), smiles, extend=True)
+            if valid(candidate) and _inward_tail_reach(candidate, names) > reach:
+                packed = candidate
+    if ring_mappings:
+        check_coordinates(packed, ring_mappings, chair=True)
+    if galactose_names:
+        from gmxbuilder.modules.membrane.galactose_rings import measure_rings, require_chairs
+        from gmxbuilder.modules.membrane.local_conformations import validate_intrinsic_geometry
+
+        require_chairs(template.name, measure_rings(template.name, galactose_names, packed))
+        validate_intrinsic_geometry(packed, elements, bonds)
+    coords = packed
     coords -= coords.mean(axis=0)
     return coords
 
@@ -591,6 +740,7 @@ def _validated_gaff_geometry(template, smiles):
 def _build_cached(
     lipid_name: str, smiles: str, force_field: str, seed: int, net_charge: int
 ) -> tuple[np.ndarray, tuple[str, ...]]:
+    from gmxbuilder.geometry.inositol import PI_LIPIDS
     from gmxbuilder.modules.forcefield.lipid_policy import lipid_rtp_template
 
     _rtp_name, rtp = lipid_rtp_template(lipid_name, force_field)
@@ -601,12 +751,16 @@ def _build_cached(
         coords = _validated_gaff_geometry(template, smiles)
         return coords, template.atom_names
 
-    # Only generated RTP bootstrap coordinates may try another seed. Cached
-    # GAFF2/Lipid21 coordinates above are authoritative and are never replaced.
+    # RTP retries remain separate from GAFF packing-only ring initialization.
     failures = []
     for attempt in dict.fromkeys((seed, *range(5))):
         try:
-            result = _build_rtp_seed(smiles, rtp, attempt)
+            if lipid_name in PI_LIPIDS:
+                result = _build_rtp_seed(smiles, rtp, attempt, native_pi=True)
+            elif lipid_name in {"DGDG", "MGDG"}:
+                result = _build_rtp_seed(smiles, rtp, attempt, galactolipid=lipid_name)
+            else:
+                result = _build_rtp_seed(smiles, rtp, attempt)
         except _BootstrapGeometryError as exc:
             failures.append(f"seed {attempt}: {exc}")
             continue
@@ -645,12 +799,14 @@ def _validate_rtp_bootstrap(smiles, names, rtp, coords, *, check_overlap=True):
         raise _BootstrapGeometryError("Intramolecular overlap in generated coordinates")
 
 
-def _build_rtp_seed(smiles, rtp, seed):
+def _build_rtp_seed(smiles, rtp, seed, *, native_pi=False, galactolipid=None):
     """Generate and validate one seed; no retries or identity substitution here."""
     from rdkit.Chem import AllChem
 
     mol, names = _molecule_from_rtp(rtp)
-    stereo_seeded = _seed_explicit_stereochemistry(mol, smiles, int(seed))
+    stereo_seeded = _seed_explicit_stereochemistry(
+        mol, smiles, int(seed), names if native_pi else None, galactolipid
+    )
     if "@" in smiles and not stereo_seeded:
         raise _BootstrapGeometryError(
             "Explicit stereochemistry cannot be mapped exactly onto its force-field atom graph"
@@ -695,6 +851,25 @@ def _build_rtp_seed(smiles, rtp, seed):
         intact = False
     coords = aligned if intact else prealigned
     _validate_rtp_bootstrap(smiles, names, rtp, coords)
+    if galactolipid:
+        from gmxbuilder.modules.membrane.galactose_rings import measure_rings, require_chairs
+
+        try:
+            require_chairs(galactolipid, measure_rings(galactolipid, names, coords))
+        except ValueError as exc:
+            raise _BootstrapGeometryError(str(exc)) from exc
+    if native_pi:
+        from gmxbuilder.geometry.inositol import check_coordinates, coordinate_mappings
+
+        indices = {name: i for i, name in enumerate(names)}
+        bonds = tuple((indices[a], indices[b]) for a, b in rtp["bonds"])
+        mappings = coordinate_mappings(
+            smiles, tuple(names), tuple(map(_element, names)), bonds, True
+        )
+        try:
+            check_coordinates(coords, mappings, chair=True)
+        except ValueError as exc:
+            raise _BootstrapGeometryError(str(exc)) from exc
     coords -= coords.mean(axis=0)
     return coords, tuple(names)
 
@@ -706,6 +881,8 @@ def build_rdkit_lipid_geometry(
     seed: int = 0,
     net_charge: int | None = None,
     lipid_ff: str | None = None,
+    *,
+    gaff_geometry_cache: dict | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Build one optimized all-atom lipid conformation."""
     from gmxbuilder.modules.forcefield.lipid_policy import lipid_backend_for
@@ -736,8 +913,29 @@ def build_rdkit_lipid_geometry(
         from gmxbuilder.modules.forcefield.gaff_backend import prepare_gaff_lipid
 
         template = prepare_gaff_lipid(lipid_name, smiles, int(net_charge))
-        coords = _validated_gaff_geometry(template, smiles)
-        return coords, list(template.atom_names)
+        if gaff_geometry_cache is None:
+            return _validated_gaff_geometry(template, smiles), list(template.atom_names)
+        # A task can supply its own same-named template. Bind reuse to the
+        # actual topology revision, coordinate bytes and chemical identity.
+        stat = template.itp_path.stat()
+        key = (
+            lipid_name,
+            smiles,
+            net_charge,
+            template.charge_method,
+            template.itp_path,
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_ctime_ns,
+            stat.st_size,
+            template.atom_names,
+            template.coordinates.tobytes(),
+        )
+        if key not in gaff_geometry_cache:
+            coords = _validated_gaff_geometry(template, smiles)
+            coords.setflags(write=False)
+            gaff_geometry_cache[key] = coords
+        return gaff_geometry_cache[key].copy(), list(template.atom_names)
     coords, names = _build_cached(
         lipid_name.upper(), smiles, force_field.lower(), int(seed), int(net_charge)
     )

@@ -22,10 +22,12 @@ from fastapi.testclient import TestClient
 from gmxbuilder.web import server
 from gmxbuilder.web.server import app
 from gmxbuilder.web.task_manager import TaskManager
+from tests.checks import assert_all
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "src" / "gmxbuilder" / "web" / "static"
 TEMPLATE = ROOT / "src" / "gmxbuilder" / "web" / "templates" / "index.html"
+HTML = TEMPLATE.read_text(encoding="utf-8")
 APP_JS = (STATIC / "app.js").read_text(encoding="utf-8")
 IONS_JS = (STATIC / "ions.js").read_text(encoding="utf-8")
 VERIFY_JS = (STATIC / "app_parts" / "system_verification.js").read_text(encoding="utf-8")
@@ -56,22 +58,22 @@ CHECK_BUTTONS = {
 
 
 @pytest.mark.parametrize("button_id", sorted(CHECK_BUTTONS))
-def test_every_check_button_exists_in_the_page(button_id):
-    assert f'id="{button_id}"' in TEMPLATE.read_text(encoding="utf-8")
+def test_check_button_and_progress_handler(button_id):
+    def button_exists():
+        assert f'id="{button_id}"' in HTML
 
+    def starts_progress():
+        source = CHECK_BUTTONS[button_id]
+        if source is APP_JS and button_id not in ("orient-check-btn",):
+            # Routed through _doCheckStep, which starts the bar for whatever
+            # button id it was given.
+            assert "startStepProgress(stepName, btnId, statusElId)" in APP_JS
+            assert f"'{button_id}'" in APP_JS or f'"{button_id}"' in APP_JS
+        else:
+            started = re.search(r"startStepProgress\([^)]*" + re.escape(button_id), source)
+            assert started, f"{button_id} starts no progress bar"
 
-@pytest.mark.parametrize("button_id", sorted(CHECK_BUTTONS))
-def test_every_check_that_writes_a_checkpoint_shows_a_bar(button_id):
-    """The generic path covers most steps; three panels handle their own."""
-    source = CHECK_BUTTONS[button_id]
-    if source is APP_JS and button_id not in ("orient-check-btn",):
-        # Routed through _doCheckStep, which starts the bar for whatever
-        # button id it was given.
-        assert "startStepProgress(stepName, btnId, statusElId)" in APP_JS
-        assert f"'{button_id}'" in APP_JS or f'"{button_id}"' in APP_JS
-    else:
-        started = re.search(r"startStepProgress\([^)]*" + re.escape(button_id), source)
-        assert started, f"{button_id} starts no progress bar"
+    assert_all(button_exists, starts_progress)
 
 
 @pytest.mark.parametrize("source", [APP_JS, IONS_JS, VERIFY_JS], ids=["app", "ions", "verify"])
@@ -151,7 +153,7 @@ def test_the_animation_yields_to_a_reduced_motion_preference():
 
 def test_no_bar_exists_before_a_check_is_clicked():
     """The template ships no bar; the first Check on a step creates it."""
-    assert "step-progress" not in TEMPLATE.read_text(encoding="utf-8")
+    assert "step-progress" not in HTML
     assert "document.createElement('div')" in APP_JS
 
 

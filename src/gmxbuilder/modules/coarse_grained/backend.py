@@ -11,16 +11,23 @@ from pathlib import Path
 import numpy as np
 
 from gmxbuilder.core.exceptions import ModuleConfigError
+from gmxbuilder.core.structure import Structure
 from gmxbuilder.io.gro import GROReader
+from gmxbuilder.io.pdb import PDBParser
 from gmxbuilder.modules.coarse_grained.assets import materialize_assets
 from gmxbuilder.modules.coarse_grained.common import (
     coby_lipid_tokens,
+    mapped_molecules,
+    molecules_table,
     normalize_composition,
+    rotation_matrix,
     strict_bool,
     task_root,
     task_step_dir,
+    weighted_apl,
     write_topology_texts,
 )
+from gmxbuilder.modules.solvation.layer_padding import LAYER_KEYS, layer_padding
 
 
 def _finite_number(value: object, label: str, low: float, high: float) -> float:
@@ -70,14 +77,9 @@ def normalize_environment(config: dict, metadata: dict, coordinates=None) -> dic
         ):
             raise ModuleConfigError("Mapped protein coordinates are invalid")
         if len(protein_coordinates):
-            centered = protein_coordinates - protein_coordinates.mean(axis=0)
-            angles = [math.radians(rotations[axis]) for axis in "xyz"]
-            cx, cy, cz = (math.cos(value) for value in angles)
-            sx, sy, sz = (math.sin(value) for value in angles)
-            rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-            ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-            rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-            protein_extent = np.ptp(centered @ (rx @ ry @ rz).T, axis=0)
+            protein_extent = np.ptp(
+                protein_coordinates @ rotation_matrix(*rotations.values()).T, axis=0
+            )
     normalized["protein_extent_nm"] = protein_extent.tolist()
     if environment == "bilayer":
         upper = normalize_composition(
@@ -108,12 +110,7 @@ def normalize_environment(config: dict, metadata: dict, coordinates=None) -> dic
             raise ModuleConfigError("Lipids per leaflet must be an integer") from exc
         if count != raw_count or not 64 <= count <= 5000:
             raise ModuleConfigError("Lipids per leaflet must be an integer from 64 to 5000")
-        from gmxbuilder.modules.coarse_grained.assets import load_manifest
-
-        lipid_manifest = load_manifest()["lipids"]
-        upper_apl = sum(item["ratio"] * lipid_manifest[item["name"]]["apl_nm2"] for item in upper)
-        lower_apl = sum(item["ratio"] * lipid_manifest[item["name"]]["apl_nm2"] for item in lower)
-        weighted_apl = 0.5 * (upper_apl + lower_apl)
+        area_per_lipid = weighted_apl(upper, lower)
         protein_xy_area = float(max(protein_extent[0], protein_extent[1]) ** 2)
         # The box is server-derived.  Keep the explicit leaflet packing area,
         # but always add the same three-nanometre total protein clearance that
@@ -121,7 +118,20 @@ def normalize_environment(config: dict, metadata: dict, coordinates=None) -> dic
         # immediately failed its own 3 nm validator.
         required_xy = float(max(protein_extent[0], protein_extent[1])) + 3.0
         required_z = float(protein_extent[2]) + 2.0 * abs(z_offset) + 3.0
-        box_xy = max(math.sqrt(count * weighted_apl + protein_xy_area), required_xy, 5.0)
+        box_xy = max(math.sqrt(count * area_per_lipid + protein_xy_area), required_xy, 5.0)
+        # Orient has already positioned the beads relative to membrane Z=0.
+        # Carry this frame through all COBY rebuilds, including wet and salted.
+        if (
+            include_protein
+            and metadata.get("cg_orientation")
+            and coordinates is not None
+            and len(coordinates)
+        ):
+            points = np.asarray(coordinates)
+            normalized["checked_frame_xy_nm"] = (
+                (points[:, :2].max(axis=0) + points[:, :2].min(axis=0)) / 2
+            ).tolist()
+            required_z = max(required_z, 2 * float(np.abs(points[:, 2]).max()) + 3.0)
         dry_box_z = max(6.0, required_z)
         normalized.update(
             {
@@ -129,7 +139,7 @@ def normalize_environment(config: dict, metadata: dict, coordinates=None) -> dic
                 "lower_leaflet": lower,
                 "asymmetric": asymmetric,
                 "n_lipids_per_leaflet": count,
-                "weighted_apl_nm2": weighted_apl,
+                "weighted_apl_nm2": area_per_lipid,
                 "box_xy": box_xy,
                 "box_z": dry_box_z,
                 "dry_box_z": dry_box_z,
@@ -166,17 +176,26 @@ def validate_protein_box(system, environment: dict, *, clearance_nm: float = 3.0
     coordinates = np.asarray(system.structure.coordinates, dtype=float)
     if coordinates.ndim != 2 or coordinates.shape[1] != 3 or not np.isfinite(coordinates).all():
         raise ModuleConfigError("Mapped protein coordinates are invalid")
-    centered = coordinates - coordinates.mean(axis=0)
-    angles = [math.radians(float(environment[f"rotate_{axis}"])) for axis in "xyz"]
-    cx, cy, cz = (math.cos(value) for value in angles)
-    sx, sy, sz = (math.sin(value) for value in angles)
-    rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-    ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-    rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-    rotated = centered @ (rx @ ry @ rz).T
-    extent = np.ptp(rotated, axis=0)
-    required_xy = float(max(extent[0], extent[1]) + clearance_nm)
-    required_z = float(extent[2] + 2.0 * abs(float(environment["z_offset"])) + clearance_nm)
+    placed = _placed_protein(coordinates, environment)
+    _fit_box(placed, environment, clearance_nm)
+
+
+def _placed_protein(coordinates, environment):
+    """Use exactly the pivot, rotation and translation requested from COBY."""
+    checked = environment.get("checked_frame_xy_nm")
+    pivot = coordinates.mean(axis=0) if checked is None else np.array([*checked, 0.0])
+    transform = rotation_matrix(*(float(environment[f"rotate_{axis}"]) for axis in "xyz"))
+    placed = (coordinates - pivot) @ transform.T
+    if checked is None:
+        placed[:, 2] += float(environment["z_offset"])
+    return placed
+
+
+def _fit_box(placed, environment, clearance_nm):
+    # The opposite faces have different clearances for asymmetric proteins.
+    required = 2.0 * np.max(np.abs(placed), axis=0) + clearance_nm
+    required_xy = float(max(required[:2]))
+    required_z = float(required[2])
     adjustments = {}
     if float(environment["box_xy"]) + 1e-9 < required_xy:
         adjustments["box_xy"] = [float(environment["box_xy"]), required_xy]
@@ -194,17 +213,22 @@ def normalize_solvation(config: dict, metadata: dict) -> dict:
     if environment == "solution" and not include:
         raise ModuleConfigError("Solution-phase Martini systems require solvent")
     salt = _finite_number(config.get("salt_molarity", 0.15), "Salt concentration", 0.0, 1.0)
+    layers = layer_padding(config, maximum=8)
+    if layers and (environment != "bilayer" or not include):
+        raise ModuleConfigError("Separate water layers require a solvated bilayer.")
     default_padding = 2.0 if environment == "bilayer" else 1.5
     padding = _finite_number(config.get("padding_nm", default_padding), "Solvent padding", 1.0, 8.0)
     return {
         "include_solvent": include,
         "salt_molarity": salt,
-        "padding_nm": padding,
+        **(dict(zip(LAYER_KEYS, layers, strict=True)) if layers else {"padding_nm": padding}),
         "water_model": "W",
     }
 
 
-def _materialize_inputs(system, config: dict, work: Path) -> tuple[list[str], str | None]:
+def _materialize_inputs(
+    system, config: dict, work: Path
+) -> tuple[list[str], str | None, Structure | None]:
     toppar = work / "toppar"
     materialize_assets(toppar)
     asset_names = list(
@@ -222,6 +246,7 @@ def _materialize_inputs(system, config: dict, work: Path) -> tuple[list[str], st
     itp_input = [f"file:{bundle}"]
 
     protein_arg = None
+    source = None
     if system.metadata.get("cg_include_protein", True):
         texts = dict(system.metadata.get("cg_topology_texts") or {})
         protein_texts = {
@@ -248,6 +273,10 @@ def _materialize_inputs(system, config: dict, work: Path) -> tuple[list[str], st
         shutil.copy2(protein_source, protein_path)
         mapping = system.metadata.get("cg_mapping") or {}
         molecule_types = list(mapping.get("molecule_types") or [])
+        source = PDBParser().parse(protein_path)
+        if "protein.top" in texts:
+            molecule_types = mapped_molecules(texts, source)
+            mapping["molecule_types"] = molecule_types
         if not molecule_types:
             raise ModuleConfigError("Mapped protein molecule types are missing")
         env = system.metadata.get("cg_environment_config") or {}
@@ -262,18 +291,29 @@ def _materialize_inputs(system, config: dict, work: Path) -> tuple[list[str], st
             value = float(env.get(f"rotate_{axis}", 0.0))
             if value:
                 parts.append(f"r{axis}:{value:g}")
-        if float(env.get("z_offset", 0.0)):
-            parts.append(f"center:0:0:{float(env['z_offset']):g}")
+        if "checked_frame_xy_nm" in env:
+            x, y = env["checked_frame_xy_nm"]
+            parts.append(f"cen_method:point:{x:.8f}:{y:.8f}:0")
+        center_z = float(env.get("bilayer_shift_nm", 0.0))
+        if "checked_frame_xy_nm" not in env:
+            center_z += float(env.get("z_offset", 0.0))
+        if center_z:
+            parts.append(f"center:0:0:{center_z:.9f}")
         protein_arg = " ".join(parts)
-    return itp_input, protein_arg
+    return itp_input, protein_arg, source
 
 
 def _integer_leaflet_composition(entries: list[dict], total: int) -> dict[str, int]:
     """Allocate an exact leaflet count with deterministic largest remainders."""
-    exact = [(str(item["name"]), float(item["ratio"]) * total) for item in entries]
-    counts = {name: int(math.floor(value)) for name, value in exact}
+    # Match the browser at sub-bead precision. E.g. 75 * 0.34 and
+    # 75 * 0.66 must tie at .5, independent of binary roundoff.
+    exact = [
+        (str(item["name"]), math.floor(float(item["ratio"]) * total * 1e10 + 0.5))
+        for item in entries
+    ]
+    counts = {name: int(value // 10**10) for name, value in exact}
     remainder = total - sum(counts.values())
-    ranked = sorted(exact, key=lambda item: (-(item[1] - math.floor(item[1])), item[0]))
+    ranked = sorted(exact, key=lambda item: (-(item[1] % 10**10), item[0]))
     for name, _value in ranked[:remainder]:
         counts[name] += 1
     return counts
@@ -311,6 +351,8 @@ def _membrane_command(environment: dict, corrections: dict | None = None) -> str
                 f"extra_type:absolute:extra_val:{int(value)}"
             )
     parts.extend(["leaflet:membrane", "protein_buffer:0.264", "kick:0.02"])
+    if "bilayer_shift_nm" in environment:
+        parts.append(f"cz:{environment['bilayer_shift_nm']:.9f}")
     return " ".join(parts)
 
 
@@ -369,7 +411,7 @@ def build_with_coby(
     work = task_step_dir(config) / "coby"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-    itp_input, protein_arg = _materialize_inputs(system, config, work)
+    itp_input, protein_arg, source = _materialize_inputs(system, config, work)
     env = dict(system.metadata.get("cg_environment_config") or {})
     solv = dict(system.metadata.get("cg_solvation_config") or {})
     kwargs: dict = {
@@ -388,6 +430,29 @@ def build_with_coby(
         "verbose": 0,
     }
     if protein_arg:
+        # Every stage rebuilds from the task PDB. Never size the wet box
+        # from a centered span or from the previously solvated system.
+        expected = _placed_protein(source.coordinates, env)
+        clearance = 3.0
+        if solvate and env["environment"] == "solution":
+            clearance = 2.0 * float(solv["padding_nm"])
+        if "bilayer_shift_nm" in env:
+            expected[:, 2] += env["bilayer_shift_nm"]
+            half_box = env["box_z"] / 2
+            for side, gap in (
+                ("lower", half_box + expected[:, 2].min()),
+                ("upper", half_box - expected[:, 2].max()),
+            ):
+                if gap < clearance / 2 - 1e-9:
+                    raise ModuleConfigError(
+                        f"Increase {side} water layer by at least "
+                        f"{np.ceil((clearance / 2 - gap) * 10) / 10:.1f} nm "
+                        "to preserve the 1.5 nm protein clearance."
+                    )
+        _fit_box(expected, env, clearance)
+        kwargs["box"] = [env["box_xy"], env["box_xy"], env["box_z"]]
+        system.metadata["cg_environment_config"] = env
+        system.metadata["cg_protein_chains"] = list(source.chain_ids)
         kwargs["protein"] = protein_arg
     existing_corrections = dict(env.get("lipid_count_corrections") or {})
     if env.get("environment") == "bilayer":
@@ -448,6 +513,26 @@ def build_with_coby(
     if not gro.is_file() or not top.is_file():
         raise ModuleConfigError("COBY completed without coordinate and topology outputs")
     built_structure = GROReader().read(gro)
+    if protein_arg:
+        # Protein is the leading block in COBY output. Check every bead,
+        # including whole-box translations hidden by a minimum-image test.
+        n = source.num_atoms
+        observed = built_structure.coordinates[:n] - built_structure.dimensions() / 2
+        types = system.metadata["cg_mapping"]["molecule_types"]
+        topology_order = molecules_table(top.read_text())
+        type_names = set(types)
+        ordered = [
+            name for name, count in topology_order if name in type_names for _ in range(count)
+        ]
+        if (
+            ordered != types
+            or built_structure.atom_names[:n] != source.atom_names
+            or built_structure.resnames[:n] != source.resnames
+            or not np.allclose(observed, expected, atol=0.001, rtol=0)
+        ):
+            raise ModuleConfigError(
+                "COBY changed mapped protein order or wrapped a bead across the periodic box"
+            )
     try:
         fractional = built_structure.coordinates @ np.linalg.inv(built_structure.box_vectors)
     except np.linalg.LinAlgError as exc:

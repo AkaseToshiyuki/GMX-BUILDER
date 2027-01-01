@@ -455,6 +455,10 @@ def _pdb_summary(
     # Selection and preview use working IDs; deposited identities stay in source_info.
     chains = [item["chain_id"] for item in sequences]
     small_molecules = PDBValidator.detect_small_molecules(structure)
+    if assess_readiness:
+        from gmxbuilder.modules.ions.structural import annotate_ions
+
+        annotate_ions(structure, small_molecules)
     from gmxbuilder.modules.input.validation import assess_input_structure, read_polymer_metadata
 
     if source_metadata is None:
@@ -487,7 +491,7 @@ def _pdb_summary(
             "display_vectors_nm": structure.box_vectors.tolist(),
             "box_source": info.get("box_source", "estimated"),
         },
-        "chain_identity_version": 4,
+        "chain_identity_version": 5,
         "pdb_path": str(pdb_path),
         "pdb_content": display_filter(pdb_text) or pdb_text,
         "num_atoms": structure.num_atoms,

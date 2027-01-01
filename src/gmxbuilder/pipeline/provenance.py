@@ -55,6 +55,79 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def portable_ligand_provenance(value):
+    """Use replay input names and actual package member names in distributed records."""
+    if isinstance(value, list):
+        return [portable_ligand_provenance(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if key == "cgenff_parameters" and isinstance(item, dict):
+            result[key] = {
+                ligand: {
+                    field: _ligand_input_name(ligand, path)
+                    if field in {"mol2_path", "str_path"}
+                    else path
+                    for field, path in package.items()
+                }
+                if isinstance(package, dict)
+                else package
+                for ligand, package in item.items()
+            }
+        elif key == "charmm_compat_mol2" and isinstance(item, dict):
+            result[key] = {name: _ligand_input_name(name, path) for name, path in item.items()}
+        elif key == "ligand_parameters" and isinstance(item, dict):
+            result[key] = {}
+            for name, entry in item.items():
+                entry = dict(entry) if isinstance(entry, dict) else entry
+                if isinstance(entry, dict):
+                    for field, suffix in (
+                        ("itp_path", ".itp"),
+                        ("atomtypes_path", "_atomtypes.itp"),
+                    ):
+                        if field in entry:
+                            entry[field] = f"topology/{Path(name).name}{suffix}"
+                result[key][name] = entry
+        else:
+            result[key] = portable_ligand_provenance(item)
+    return result
+
+
+def _ligand_input_name(name, path):
+    if isinstance(path, str):
+        return f"./ligand-inputs/{Path(name).name}/{Path(path).name}"
+    return path
+
+
+EXTERNAL_LIGAND_NOTE = (
+    "Ligand input MOL2/STR files are supplied separately by the user. "
+    "For replay, place the originals at the ligand-inputs paths shown in manifest.json. "
+    "Where recorded, verify their SHA-256 digests."
+)
+
+
+def describe_external_ligand_inputs(manifest: dict) -> None:
+    """Declare replay inputs separately from shipped files, including known digests."""
+    provenance = manifest.get("provenance")
+    if not isinstance(provenance, dict):
+        return
+    inputs = {}
+    for step in provenance.get("steps", []):
+        config = step.get("inputs") or {}
+        paths = list((config.get("charmm_compat_mol2") or {}).values())
+        for package in (config.get("cgenff_parameters") or {}).values():
+            paths.extend(package.values())
+        digests = step.get("ligand_input_sha256", {})
+        for path in paths:
+            if isinstance(path, str) and path.startswith("./ligand-inputs/"):
+                inputs[path] = {"filename": Path(path).name, "bundled": False}
+                if path in digests:
+                    inputs[path]["sha256"] = digests[path]
+    if inputs:
+        provenance["external_ligand_inputs"] = inputs
+
+
 def replayable_config(config: dict[str, Any]) -> dict[str, Any]:
     """Return one step's configuration with host-specific keys removed.
 
@@ -63,11 +136,13 @@ def replayable_config(config: dict[str, Any]) -> dict[str, Any]:
     lipid composition, the ion concentration -- the values that decide what
     gets built rather than where it lands.
     """
-    return {
-        key: value
-        for key, value in config.items()
-        if not str(key).startswith("_") and str(key) not in _INTERNAL_CONFIG_KEYS
-    }
+    return portable_ligand_provenance(
+        {
+            key: value
+            for key, value in config.items()
+            if not str(key).startswith("_") and str(key) not in _INTERNAL_CONFIG_KEYS
+        }
+    )
 
 
 def _record(system) -> dict[str, Any]:
@@ -118,6 +193,8 @@ def record_step(
     config: dict[str, Any],
     metrics: dict[str, Any],
     elapsed_s: float,
+    *,
+    cli_inputs: bool = False,
 ) -> None:
     """Record one completed step, replacing any earlier record of it.
 
@@ -145,8 +222,30 @@ def record_step(
         "completed_at": _now(),
         "elapsed_s": round(float(elapsed_s), 2),
         "config": replayable_config(config),
-        "metrics": metrics,
+        "metrics": portable_ligand_provenance(metrics),
     }
+    # Web inputs must be server-resolved task files. CLI users supply local paths.
+    # A replay may supply their originals under the portable names in its config.
+    if step_name == "forcefield" and (cli_inputs or config.get("_task_dir")):
+        root = None if cli_inputs else Path(config["_task_dir"]).resolve()
+        inputs = {}
+        backend = str(config.get("ligand_ff", "")).lower()
+        if backend == "cgenff":
+            for name, package in config.get("cgenff_parameters", {}).items():
+                for source in package.values():
+                    inputs[_ligand_input_name(name, source)] = source
+        elif backend in {"gaff2", "charmm_compat"}:
+            for name, source in config.get("charmm_compat_mol2", {}).items():
+                inputs[_ligand_input_name(name, source)] = source
+        digests = {}
+        for portable, source in inputs.items():
+            path = Path(source).resolve()
+            if (root is None or path.is_relative_to(root)) and path.is_file():
+                digest = sha256_of(path)
+                if digest:
+                    digests[portable] = digest
+        if digests:
+            entry["ligand_input_sha256"] = digests
     for index, existing in enumerate(record["steps"]):
         if isinstance(existing, dict) and existing.get("step") == step_name:
             record["steps"][index] = entry
@@ -154,7 +253,7 @@ def record_step(
     record["steps"].append(entry)
 
 
-def file_inventory(root: Path) -> list[dict[str, Any]]:
+def file_inventory(root: Path, members: list[Path] | None = None) -> list[dict[str, Any]]:
     """List every file in the finished package with its size.
 
     Sizes are what a user checks a download against, and the archive itself is
@@ -163,18 +262,26 @@ def file_inventory(root: Path) -> list[dict[str, Any]]:
     """
     root = Path(root).resolve()
     entries: list[dict[str, Any]] = []
-    for path in sorted(root.rglob("*")):
+    for path in sorted(root.rglob("*") if members is None else members):
         if not path.is_file() or path.is_symlink():
             continue
         if path.suffix == ".zip":
             continue
-        entries.append(
-            {
-                "path": path.relative_to(root).as_posix(),
-                "bytes": path.stat().st_size,
-            }
-        )
+        item = {"path": path.resolve().relative_to(root).as_posix(), "bytes": path.stat().st_size}
+        if path.suffix == ".mdp":
+            # Per-replica stage files can differ even when their byte counts match.
+            item["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append(item)
     return entries
+
+
+def write_package_manifest(root: Path, manifest: dict, members: list[Path]) -> Path:
+    """Record only the final payload, excluding this self-referential inventory."""
+    files = file_inventory(root, members)
+    manifest["provenance"].update(files=files, total_bytes=sum(item["bytes"] for item in files))
+    path = root / "manifest.json"
+    path.write_text(json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8")
+    return path.resolve()
 
 
 def sha256_of(path: Path) -> str | None:
@@ -205,7 +312,9 @@ def build_manifest(
     from gmxbuilder.__version__ import VERSION
 
     record = _record(system)
-    steps = [entry for entry in record["steps"] if isinstance(entry, dict)]
+    steps = [
+        portable_ligand_provenance(entry) for entry in record["steps"] if isinstance(entry, dict)
+    ]
     modules = {
         str(entry["step"]): entry.get("config", {})
         for entry in steps
@@ -224,6 +333,11 @@ def build_manifest(
                 "elapsed_s": entry.get("elapsed_s"),
                 "inputs": entry.get("config", {}),
                 "outputs": entry.get("metrics", {}),
+                **(
+                    {"ligand_input_sha256": entry["ligand_input_sha256"]}
+                    if "ligand_input_sha256" in entry
+                    else {}
+                ),
             }
             for entry in steps
         ],
@@ -246,7 +360,7 @@ def build_manifest(
         if filename:
             modules.setdefault("input", {})["pdb"] = f"./{filename}"
 
-    return {
+    manifest = {
         "gmxbuilder_manifest_version": MANIFEST_VERSION,
         "system_name": system_name,
         "seed": int(seed),
@@ -254,6 +368,66 @@ def build_manifest(
         "modules": modules,
         "provenance": provenance,
     }
+    if system.metadata.get("pocket_hydrogens"):
+        provenance["pocket_hydrogens"] = system.metadata["pocket_hydrogens"]
+    describe_external_ligand_inputs(manifest)
+    return manifest
+
+
+def resolve_manifest_inputs(path: Path, data: dict, modules: dict) -> None:
+    """Bind a distributed manifest to its original files before any build starts."""
+    if data.get("replayable") is False:
+        raise ValueError("This package is not replayable with gmxbuilder build")
+    if data.get("gmxbuilder_manifest_version") != MANIFEST_VERSION:
+        raise ValueError("Unsupported GMXBUILDER manifest version")
+    if not data.get("pipeline_type") or "export" not in modules or "topology" not in modules:
+        raise ValueError("Incomplete manifest: pipeline_type, topology and export are required")
+    provenance = data.get("provenance")
+    if not isinstance(provenance, dict) or not provenance.get("gmxbuilder_version"):
+        raise ValueError("Incomplete manifest: missing build provenance")
+    root = path.resolve().parent
+
+    def resolve(name, identity):
+        if (
+            not isinstance(name, str)
+            or not name
+            or Path(name).is_absolute()
+            or ".." in Path(name).parts
+        ):
+            raise ValueError("Expected a relative replay input name")
+        candidate = (root / name).resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError(f"Replay input outside manifest directory: {name}")
+        expected = identity.get("sha256")
+        # Older CLI usage ran from the directory containing the original
+        # structure. Accept that copy only if its digest proves its identity.
+        if not candidate.exists() and expected:
+            local = Path(name)
+            if local.is_file() and sha256_of(local) == expected:
+                return str(local.resolve())
+        if not candidate.is_file():
+            raise ValueError(f"Place the original input beside the manifest at {name}")
+        if expected and sha256_of(candidate) != expected:
+            raise ValueError(f"SHA-256 mismatch for replay input {name}")
+        return str(candidate)
+
+    if data["pipeline_type"] != "pure-membrane" or "input" in modules:
+        identity = provenance.get("input_structure") or {}
+        if not identity.get("sha256") or "input" not in modules:
+            raise ValueError("Incomplete manifest: missing input structure or SHA-256")
+        modules["input"]["pdb"] = resolve(modules["input"].get("pdb"), identity)
+    if data["pipeline_type"] == "pure-membrane" and "membrane" not in modules:
+        raise ValueError("Incomplete manifest: missing membrane configuration")
+    ff = modules.get("forcefield", {})
+    identities = provenance.get("external_ligand_inputs", {})
+    ligand_paths = ff.get("charmm_compat_mol2", {})
+    for ligand, name in ligand_paths.items():
+        ligand_paths[ligand] = resolve(name, identities.get(name, {}))
+    for package in ff.get("cgenff_parameters", {}).values():
+        for key in ("str_path", "mol2_path"):
+            if key in package:
+                name = package[key]
+                package[key] = resolve(name, identities.get(name, {}))
 
 
 def _format_value(value: Any) -> str:
@@ -276,11 +450,26 @@ def readable_summary(system) -> str:
     you check with a program anyway.
     """
     record = _record(system)
-    steps = [entry for entry in record["steps"] if isinstance(entry, dict)]
-    if not steps:
-        return "  (this system was not built through the step pipeline)"
-
+    steps = [
+        portable_ligand_provenance(entry) for entry in record["steps"] if isinstance(entry, dict)
+    ]
     lines: list[str] = []
+    pocket = system.metadata.get("pocket_hydrogens")
+    if pocket:
+        lines.append(
+            "  Protein–ligand short contacts before solvation: "
+            f"{pocket['before']['count']} -> {pocket['after']['count']}. "
+            f"Hydrogen groups rotated: {len(pocket['rotations'])}."
+        )
+        if pocket["after"]["count"]:
+            lines.append(
+                "  Review remaining contacts in manifest.json (provenance.pocket_hydrogens) "
+                "and verify energy minimization before equilibration."
+            )
+    if not steps:
+        lines.append("  (this system was not built through the step pipeline)")
+        return "\n".join(lines)
+
     task = record.get("task")
     if isinstance(task, dict):
         if task.get("created_at"):
@@ -320,4 +509,10 @@ def readable_summary(system) -> str:
                     f"({component.get('kind')}): {component.get('n_atoms')} atoms{suffix}"
                 )
         lines.append("")
+    if any(
+        step.get("config", {}).get(key)
+        for step in steps
+        for key in ("cgenff_parameters", "charmm_compat_mol2")
+    ):
+        lines.append(EXTERNAL_LIGAND_NOTE)
     return "\n".join(lines).rstrip()

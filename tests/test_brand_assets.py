@@ -3,6 +3,8 @@
 import struct
 from pathlib import Path
 
+from gmxbuilder import VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 LOGO_RELATIVE = "src/gmxbuilder/web/static/assets/gmxbuilder-logo.png"
 LOGO = ROOT / LOGO_RELATIVE
@@ -20,9 +22,9 @@ def test_logo_is_transparent_high_resolution_png() -> None:
 def test_web_header_uses_versioned_accessible_logo() -> None:
     template = (ROOT / "src/gmxbuilder/web/templates/index.html").read_text()
     assert 'class="brand-logo"' in template
-    assert 'src="/static/assets/gmxbuilder-logo.webp?v={{ version }}"' in template
+    assert 'src="/static/assets/gmxbuilder-logo-200.webp?v={{ version }}"' in template
     assert 'alt="GMXBUILDER"' in template
-    assert 'href="/static/assets/gmxbuilder-mark.webp?v={{ version }}"' in template
+    assert 'href="/static/assets/gmxbuilder-icon-64.webp?v={{ version }}"' in template
     assert 'class="release-badge">v{{ version }}' in template
     assert 'src="/static/constants.js?v={{ version }}"' in template
     assert 'src="/static/ions.js?v={{ version }}"' in template
@@ -55,11 +57,11 @@ def test_public_documentation_points_to_current_user_manual() -> None:
 
     source = (ROOT / "docs" / f"{manual_stem}.md").read_text()
     chinese = (ROOT / "docs" / f"{manual_stem}.zh-CN.md").read_text()
-    assert "| Document version | 1.0.0 |" in source
-    assert "| Software | GMXBUILDER 1.0.0 |" in source
+    assert f"| Document version | {VERSION} |" in source
+    assert f"| Software | GMXBUILDER {VERSION} |" in source
     assert "| 1.0.0 | 2026-10-08 |" in source
-    assert "| 文档版本 | 1.0.0 |" in chinese
-    assert "| 适用软件 | GMXBUILDER 1.0.0 |" in chinese
+    assert f"| 文档版本 | {VERSION} |" in chinese
+    assert f"| 适用软件 | GMXBUILDER {VERSION} |" in chinese
     assert "## 附录 B：文档维护要求" not in chinese
 
 
@@ -73,6 +75,7 @@ def test_public_landing_pages_are_bilingual_without_internal_roadmaps() -> None:
     assert "access token" in english
     assert "不要求 GitHub Token" in " ".join(chinese.split())
     for readme in (english, chinese):
+        assert 'href="https://gmxbuilder.com/"' in readme
         assert "artifact" not in readme.lower()
         assert "制品" not in readme
     for name in (

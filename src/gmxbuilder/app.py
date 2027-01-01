@@ -92,7 +92,12 @@ def build(config: str, output: str | None):
     click.echo(f"Loading config: {config}")
 
     # Load configuration
-    cfg = PipelineConfig.from_yaml(config)
+    import yaml
+
+    try:
+        cfg = PipelineConfig.from_yaml(config, replay=True)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
     cfg = _prepare_cli_build_config(cfg, output)
     _require_empty_output(cfg.output_dir)
@@ -101,7 +106,20 @@ def build(config: str, output: str | None):
     click.echo(f"System name: {cfg.system_name}")
 
     # Build pipeline
-    pipeline = Pipeline.create_default()
+    factories = {
+        "membrane-bilayer": Pipeline.create_default,
+        "pure-membrane": Pipeline.create_pure_membrane,
+        "solvator": Pipeline.create_solvator,
+    }
+    if cfg.pipeline_type not in factories:
+        raise click.ClickException(f"Unknown pipeline: {cfg.pipeline_type}")
+    pipeline = factories[cfg.pipeline_type]()
+    known = {name for name, _ in pipeline.list_modules()}
+    unknown = set(cfg.modules) - known - {"simparams"}
+    if unknown:
+        raise click.ClickException("Unknown module(s): " + ", ".join(sorted(unknown)))
+    if not known.intersection(cfg.modules):
+        raise click.ClickException("No executable build steps configured")
 
     # Run
     import numpy as np
@@ -122,7 +140,23 @@ def build(config: str, output: str | None):
     )
 
     try:
-        result = pipeline.run(initial, cfg)
+        from gmxbuilder.modules.membrane.galactose_sampling import legacy_replay, replay_scope
+
+        with replay_scope(cfg._galactose_replay):
+            if legacy_replay():
+                click.echo(
+                    "Warning: original galactolipid draws can include non-chair conformers.",
+                    err=True,
+                )
+            result = pipeline.run(initial, cfg)
+        if "export" in cfg.modules:
+            from zipfile import is_zipfile
+
+            from gmxbuilder.modules.export.naming import read_authoritative_archive
+
+            archive = read_authoritative_archive(cfg.output_dir)
+            if archive is None or not is_zipfile(archive):
+                raise ValueError("Requested export did not produce a ZIP archive")
         click.echo(f"\nBuild complete — {result.system.num_atoms} atoms total")
         click.echo(f"Components: {[c.name for c in result.system.components]}")
         for entry in result.log:
@@ -526,6 +560,26 @@ def list_lipids(force_field_filter: str | None, unavailable: bool):
     force-field column states that up front rather than leaving it to be
     discovered several steps into a workflow.
     """
+    label = None
+    if force_field_filter:
+        wanted = force_field_filter.strip().lower()
+        aliases = {
+            "charmm36": "C36",
+            "c36": "C36",
+            "charmm36m": "C36m",
+            "c36m": "C36m",
+            "lipid21": "Lipid21",
+            "amber": "Lipid21",
+            "gaff2": "GAFF2",
+            "gaff": "GAFF2",
+        }
+        label = aliases.get(wanted)
+        if label is None:
+            raise click.ClickException(
+                f"Unknown force field {force_field_filter!r}. "
+                "Use charmm36, charmm36m, lipid21, or gaff2."
+            )
+
     from gmxbuilder.modules.membrane.equilibrated_library import (
         EquilibratedLipidLibrary,
         configured_library_root,
@@ -567,26 +621,8 @@ def list_lipids(force_field_filter: str | None, unavailable: bool):
             missing.append(lt.name)
         if unavailable and available:
             continue
-        if force_field_filter:
-            wanted = force_field_filter.strip().lower()
-            aliases = {
-                "charmm36": "C36",
-                "c36": "C36",
-                "charmm36m": "C36m",
-                "c36m": "C36m",
-                "lipid21": "Lipid21",
-                "amber": "Lipid21",
-                "gaff2": "GAFF2",
-                "gaff": "GAFF2",
-            }
-            label = aliases.get(wanted)
-            if label is None:
-                raise click.ClickException(
-                    f"Unknown force field {force_field_filter!r}. "
-                    "Use charmm36, charmm36m, lipid21, or gaff2."
-                )
-            if label not in available:
-                continue
+        if label is not None and label not in available:
+            continue
         click.echo(
             f"  {lt.name:<6s}  "
             f"{lt.common_name:<58s}  "
@@ -949,6 +985,9 @@ def serve(
         reload=reload,
         log_level="info",
         access_log=False,
+        # Bound HTTP drain before lifespan cleanup and the service manager's
+        # stop deadline. Build executors are still joined during shutdown.
+        timeout_graceful_shutdown=12,
     )
 
 

@@ -10,15 +10,15 @@ import copy
 import math
 
 import numpy as np
-from scipy.stats import t as student_t
+from scipy.special import stdtrit
 
 from gmxbuilder.modules.membrane.area_observable import (
     AUTOCORRELATION_METHOD,
     integrated_autocorrelation,
 )
+from gmxbuilder.modules.membrane.v4_budget import MAXIMUM_NS, policy_compatible
 
 METHOD = "single-lipid-relaxation-2"
-MAXIMUM_NS = 200.0
 
 
 def construction_policy():
@@ -69,7 +69,7 @@ def _read(evidence):
         validate_definition,
     )
 
-    if evidence["policy"] != construction_policy():
+    if not policy_compatible(evidence["policy"], construction_policy()):
         raise ValueError("Missing or incompatible local-conformer policy")
     definition = evidence["definition"]
     validate_definition(definition)
@@ -192,13 +192,15 @@ def compare(key, first, second, first_size, second_size):
     a, b = _blocks(first, first_size), _blocks(second, second_size)
     if a is None or b is None:
         return {"passed": False, "reason": "insufficient correlation-length blocks"}
-    delta = float(b.mean() - a.mean())
+    mean_a, mean_b = a.mean(), b.mean()
+    delta = float(mean_b - mean_a)
     variance_a, variance_b = float(a.var(ddof=1) / len(a)), float(b.var(ddof=1) / len(b))
     variance = variance_a + variance_b
     denominator = variance_a**2 / (len(a) - 1) + variance_b**2 / (len(b) - 1)
     df = variance**2 / denominator if denominator > 0 else math.inf
-    half = float(student_t.ppf(0.975, df) * math.sqrt(variance)) if variance > 0 else 0.0
-    margin = _margin(key, float((a.mean() + b.mean()) / 2))
+    # Same Student t inverse as scipy.stats.t.ppf, with scalar positive df.
+    half = float(stdtrit(df, 0.975) * math.sqrt(variance)) if variance > 0 else 0.0
+    margin = _margin(key, float((mean_a + mean_b) / 2))
     upper = abs(delta) + half
     return {
         "passed": bool(upper <= margin),

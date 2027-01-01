@@ -1,9 +1,13 @@
 """Validation tests for membrane composition configuration."""
 
+from collections import Counter
+from itertools import permutations
+
+import numpy as np
 import pytest
 
 from gmxbuilder.core.exceptions import ModuleConfigError
-from gmxbuilder.modules.membrane.builder import MembraneBuilder
+from gmxbuilder.modules.membrane.builder import MembraneBuilder, _lipid_counts
 
 
 def test_membrane_config_accepts_valid_asymmetric_composition():
@@ -84,3 +88,25 @@ def test_dope_phase_warning_does_not_transfer_experimental_phase_to_martini():
     assert warnings[0]["evidence_refs"]
     assert not warnings[0]["blocking"]
     assert not composition_warnings(leaflets, resolution="martini3")
+
+
+def test_whole_lipid_quotas_are_order_independent_and_protected_during_oversampling():
+    builder = MembraneBuilder()
+    rng = np.random.default_rng(42)
+    for size, mix, expected in (
+        (64, [("POPC", 62), ("POPE", 37), ("CHOL", 1)], {"POPC": 40, "POPE": 23, "CHOL": 1}),
+        (150, [("CHOL", 3), ("POPC", 97)], {"CHOL": 5, "POPC": 145}),
+        (
+            64,
+            [("POPC", 97), ("POPE", 1), ("CHOL", 1), ("PSM", 1)],
+            {"POPC": 61, "POPE": 1, "CHOL": 1, "PSM": 1},
+        ),
+        (64, [("POPC", 49.5), ("POPC", 49.5), ("CHOL", 1), ("PSM", 0)], {"POPC": 63, "CHOL": 1}),
+    ):
+        for order in permutations(mix):
+            assert Counter(builder._assign_lipids(size, list(order), rng)) == expected
+            pool = Counter(builder._assign_lipids(size + 6, list(order), rng, expected))
+            assert sum(pool.values()) == size + 6
+            assert pool >= Counter(expected)
+    with pytest.raises(ModuleConfigError, match="at least one molecule"):
+        _lipid_counts(1, [("POPC", 99), ("POPE", 1)])

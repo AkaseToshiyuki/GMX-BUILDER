@@ -7,12 +7,14 @@ import json
 import math
 import os
 import shutil
+import stat
 import threading
 import uuid
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 TASK_ROOT = Path(os.environ.get("GMXBUILDER_TASK_DIR", "/tmp/gmxbuilder_tasks"))
@@ -55,12 +57,18 @@ def _get_lock(task_id: str) -> threading.Lock:
 class TaskManager:
     """Manages task directories, state persistence, and expiration."""
 
-    def __init__(self, root: Path | None = None):
+    def __init__(self, root: Path | None = None, *, prepare: bool = True):
         self.root = root or TASK_ROOT
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.root.chmod(0o700)
+        self._summary_for_revision = lru_cache(maxsize=8192)(self._read_summary)
         self._active_counts: dict[str, int] = {}
         self._active_lock = threading.Lock()
+        if prepare:
+            self.prepare_root()
+
+    def prepare_root(self) -> None:
+        """Create the storage root and migrate permissions at application startup."""
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root.chmod(0o700)
         if os.environ.get("GMXBUILDER_RESOURCE_WORKER") == "1":
             return
         # Tighten legacy task permissions on upgrade.  Do not follow symlinks.
@@ -90,9 +98,6 @@ class TaskManager:
         # Keep the full UUID entropy rather than the former 48-bit prefix.
         task_id = uuid.uuid4().hex
         task_dir = self.root / task_id
-        task_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        task_dir.chmod(0o700)
-
         now = datetime.now(timezone.utc)
         state = {
             "task_id": task_id,
@@ -110,7 +115,12 @@ class TaskManager:
             "forcefield": None,
             "simparams": None,
         }
-        self._write_state(task_dir, state)
+        # The background sweep can observe a directory before state.json is published.
+        with _get_lock(task_id):
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            task_dir.mkdir(mode=0o700)
+            task_dir.chmod(0o700)
+            self._write_state(task_dir, state)
         return state
 
     # ------------------------------------------------------------------
@@ -118,7 +128,18 @@ class TaskManager:
     # ------------------------------------------------------------------
 
     def get_state(self, task_id: str) -> dict | None:
-        """Read the state.json for a task."""
+        """Read the state.json for an unexpired task."""
+        state = self._read_task(task_id)
+        if state and datetime.now(timezone.utc) < datetime.fromisoformat(state["expires_at"]):
+            return state
+        return None
+
+    def deadline(self, task_id: str) -> float | None:
+        """Use the current policy even after expiry. None means no reliable observation."""
+        state = self._read_task(task_id)
+        return datetime.fromisoformat(state["expires_at"]).timestamp() if state else None
+
+    def _read_task(self, task_id):
         state_file = self.root / task_id / "state.json"
         if state_file.is_symlink() or not state_file.is_file():
             return None
@@ -129,11 +150,47 @@ class TaskManager:
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
             state["expires_at"] = task_expiry(created)
-            if datetime.now(timezone.utc) >= datetime.fromisoformat(state["expires_at"]):
-                return None
             return state
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             return None
+
+    def _read_summary(self, task_id, revision, ttl):
+        # Atomic state replacement and TTL policy changes each produce a new cache key.
+        state = self.get_state(task_id)
+        if state is None:
+            return None
+        summary = {
+            key: state.get(key, "")
+            for key in ("task_id", "filename", "current_step", "created_at", "expires_at")
+        }
+        return datetime.fromisoformat(summary["expires_at"]).timestamp(), summary
+
+    def list_summaries(self, offset: int, limit: int | None):
+        # Page over directory names before opening any state file. An expired task
+        # can leave a short page; next_offset still advances past that directory.
+        with os.scandir(self.root) as entries:
+            names = sorted(
+                entry.name
+                for entry in entries
+                if not entry.name.startswith(("_", ".")) and entry.is_dir(follow_symlinks=False)
+            )
+        end = len(names) if limit is None else min(offset + limit, len(names))
+        next_offset = end if end < len(names) else None
+        now = datetime.now(timezone.utc).timestamp()
+        ttl = task_ttl_hours()
+        rows = []
+        for task_id in names[offset:end]:
+            try:
+                info = (self.root / task_id / "state.json").lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            cached = self._summary_for_revision(task_id, revision, ttl)
+            if cached is not None and cached[0] > now:
+                rows.append(cached[1])
+        return rows, next_offset
 
     @contextmanager
     def _state_lock(self, task_id: str):
@@ -170,6 +227,45 @@ class TaskManager:
             task_dir = self.root / task_id
             self._write_state(task_dir, state)
         return state
+
+    def fail_interrupted_build(self, operation, error):
+        """Do not let an old worker invalidate a successful build or a retry."""
+        task_id = operation["task_id"]
+        with self._state_lock(task_id):
+            state = self.get_state(task_id)
+            if state is None:
+                return
+            current = state.get("build_status") or {}
+            if current and (
+                current.get("operation_id") != operation["id"]
+                or current.get("status") not in {"queued", "running"}
+            ):
+                return
+            now = datetime.now(timezone.utc).isoformat()
+            state["build_status"] = {
+                "status": "failed",
+                "error": error,
+                "failed_at": now,
+                "updated_at": now,
+                "operation_id": operation["id"],
+            }
+            state["updated_at"] = now
+            self._write_state(self.get_task_dir(task_id), state)
+
+    def save_ligand_upload(self, task_id: str, field: str, name: str, record: dict) -> bool:
+        """Commit one validated ligand version without losing concurrent uploads."""
+        if field not in {"cgenff_uploads", "ligand_chemistry_uploads"}:
+            raise ValueError("Unknown ligand upload field")
+        with self._state_lock(task_id):
+            state = self.get_state(task_id)
+            if state is None:
+                return False
+            uploads = dict(state.get(field) or {})
+            uploads[name] = record
+            state[field] = uploads
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._write_state(self.get_task_dir(task_id), state)
+        return True
 
     def save_step_state(self, task_id: str, step_name: str, step_data: dict) -> dict | None:
         """Save non-authoritative browser UI state under a dedicated namespace.
@@ -269,6 +365,10 @@ class TaskManager:
         task_dir = self.root / task_id
         task_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         task_dir.chmod(0o700)
+        return self.write_upload(task_dir, filename, content)
+
+    @staticmethod
+    def write_upload(task_dir: Path, filename: str, content: bytes) -> Path:
         # Use original filename or fallback
         safe_name = Path(filename).name if filename else "upload.pdb"
         if safe_name.lower() in {"filtered.pdb", "converted.pdb", "preview.pdb", "cleaned.pdb"}:
@@ -282,6 +382,76 @@ class TaskManager:
         pdb_path.write_bytes(content)
         pdb_path.chmod(0o600)
         return pdb_path
+
+    def publish_structure_upload(self, task_id, staging, updates):
+        """Install a validated upload under the checkpoint lock. Roll back failed writes."""
+        from gmxbuilder.modules.export.naming import GENERATION_ROOT
+
+        directory = self.get_task_dir(task_id)
+        with self._state_lock(task_id):
+            state = self.get_state(task_id)
+            if state is None:
+                raise FileNotFoundError("Task expired before upload publication")
+            replacements = list(staging.iterdir())
+            old = state.get("uploaded_structure_name")
+            obsolete = {
+                "steps",
+                "output",
+                GENERATION_ROOT,
+                "build_request.json",
+                ".build-progress.json",
+                "filtered.pdb",
+                "filtered.pdb.input.npz",
+                ".resume-selection.cache",
+                ".resume-checked.cache",
+            }
+            if (
+                isinstance(old, str)
+                and Path(old).name == old
+                and old.endswith((".pdb", ".cif", ".mmcif", ".ent"))
+            ):
+                obsolete.add(old)
+            for key in list(state):
+                if key.startswith("step_") or key in {
+                    "input_selection",
+                    "small_molecule_labels",
+                    "input_fragment_choices",
+                    "input_modifications",
+                    "input_sequences",
+                    "build_status",
+                    "execution",
+                    "replica_count",
+                    "replica_equilibration",
+                    "ion_restraints",
+                }:
+                    state.pop(key)
+            state.update(updates)
+            state.update(
+                steps_completed=[],
+                final_review=None,
+                cg_system_confirmed=False,
+                simparams=None,
+                updated_at=datetime.now(timezone.utc).isoformat(),
+            )
+            backup = staging / ".previous"
+            backup.mkdir(mode=0o700)
+            installed = []
+            try:
+                for name in sorted(obsolete | {path.name for path in replacements}):
+                    source = directory / name
+                    if source.exists() or source.is_symlink():
+                        source.replace(backup / name)
+                for source in replacements:
+                    target = directory / source.name
+                    source.replace(target)
+                    installed.append(target)
+                self._write_state(directory, state)
+            except BaseException:
+                for target in installed:
+                    target.unlink(missing_ok=True)
+                for saved in backup.iterdir():
+                    saved.replace(directory / saved.name)
+                raise
 
     def get_output_dir(self, task_id: str) -> Path:
         """Return (and create) the output directory for a task."""
@@ -328,6 +498,43 @@ class TaskManager:
         except (KeyError, ValueError):
             return True
 
+    def expiry_candidates(self, deadlines):
+        """Refresh deadlines only for changed states; the cache belongs to one maintenance loop."""
+        now = datetime.now(timezone.utc).timestamp()
+        ttl = task_ttl_hours()
+        present = set()
+        due = []
+        for directory in self.root.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            key = directory.name
+            present.add(key)
+            try:
+                st = (directory / "state.json").lstat()
+                stamp = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size, ttl)
+            except FileNotFoundError:
+                stamp = None
+            previous = deadlines.get(key)
+            if previous is None or previous[0] != stamp:
+                deadlines[key] = (stamp, self.deadline(key) or 0)
+            expiry = deadlines[key][1]
+            if expiry <= now:
+                due.append((expiry, key))
+        for key in deadlines.keys() - present:
+            del deadlines[key]
+        return [key for _, key in sorted(due)]
+
+    def remove_expired(self, candidates):
+        removed = []
+        for key in candidates:
+            try:
+                with _get_lock(key):
+                    if self.delete_task(key, expired_only=True):
+                        removed.append(key)
+            except OSError:
+                continue
+        return removed
+
     def cleanup_expired(self) -> list[str]:
         """Remove all expired task directories. Returns list of removed IDs."""
         removed = []
@@ -340,7 +547,7 @@ class TaskManager:
                     continue
             if self.is_expired(task_id):
                 try:
-                    if self.delete_task(task_id):
+                    if self.delete_task(task_id, expired_only=True):
                         removed.append(task_id)
                 except OSError:
                     pass
@@ -368,7 +575,7 @@ class TaskManager:
                 else:
                     self._active_counts.pop(task_id, None)
 
-    def delete_task(self, task_id: str) -> bool:
+    def delete_task(self, task_id: str, *, expired_only: bool = False) -> bool:
         """Explicitly delete a task directory."""
         task_dir = self.root / task_id
         if task_dir.is_dir() and not task_dir.is_symlink():
@@ -381,6 +588,11 @@ class TaskManager:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         return False
+                    if expired_only:
+                        # A missing or unreadable state is not proof of expiry.
+                        deadline = self.deadline(task_id)
+                        if deadline is None or datetime.now(timezone.utc).timestamp() < deadline:
+                            return False
                     shutil.rmtree(task_dir)
                     return True
             except FileNotFoundError:
@@ -400,8 +612,7 @@ class TaskManager:
             json.dump(state, f, indent=2, default=str)
         tmp.chmod(0o600)
         tmp.replace(state_file)
-        state_file.chmod(0o600)
 
 
 # Global singleton
-task_manager = TaskManager()
+task_manager = TaskManager(prepare=False)

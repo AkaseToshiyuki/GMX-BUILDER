@@ -30,15 +30,24 @@ PUBLIC_REMOTE = "https://github.com/AkaseToshiyuki/GMX-BUILDER.git"
     "path",
     [
         "AGENTS.md",
+        "Agent.md",
+        "nested/agents.MD",
+        "lib/AGENTS.override.md",
+        ".github/copilot-instructions.md",
+        "private/notes.md",
+        "sub/.codex/config.toml",
+        "sub/.cursor/rules/notes.mdc",
+        ".env.production",
+        "deploy/secrets.env",
+        "deploy/tls.key",
+        ".ssh/config",
         "docs/AGENTS.md",
         "CLAUDE.md",
         "docs/CODING_STYLE.md",
         "docs/charmm_compat/IMPLEMENTATION_PLAN.md",
         "docs/charmm_compat/VALIDATION.md",
         "Private/README.md",
-        "Private/docs/preprint/MANUSCRIPT.md",
-        "Private/docs/preprint/GMXBUILDER_PREPRINT_DRAFT_V0.5.pdf",
-        "Private/internal_docs/LICENSE_AUDIT_2026-08-18.md",
+        "Private/drafts/example.pdf",
         "src/gmxbuilder/data/forcefields/charmm36/forcefield.itp",
         "src/gmxbuilder/data/forcefields/charmm36m/aminoacids.rtp",
     ],
@@ -52,6 +61,8 @@ def test_private_paths_are_recognized(path: str) -> None:
     [
         "README.md",
         "src/gmxbuilder/app.py",
+        "deploy/secrets.env.example",
+        ".env.example",
         "src/gmxbuilder/data/forcefields/amber14sb.ff/forcefield.itp",
         # A near-miss: the prefix must match a directory boundary, not a
         # substring, or an unrelated sibling would be excluded from release.
@@ -257,3 +268,29 @@ def test_a_manifest_target_cannot_escape_the_force_field_directory(tmp_path, mon
     prefixes = [prefix for prefix, _ in guard._installed_forcefield_prefixes()]
     assert all(prefix.startswith("src/gmxbuilder/data/forcefields/") for prefix in prefixes)
     assert all(".." not in prefix for prefix in prefixes)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "allowed"),
+    [
+        ("lipid_equilibrated/entry/metadata.json", b'{"archive":"work/result"}', True),
+        ("lipid_equilibrated/entry/metadata.json", b'{"archive":"/home/example/work"}', False),
+        ("gaff2/sub/Agent.md", b"local", False),
+    ],
+)
+def test_embedded_lipid_archive_boundary(name, content, allowed):
+    import io
+    import tarfile
+
+    from verify_release_packages import verify_lipid_members
+
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:xz") as bundle:
+        entry = tarfile.TarInfo(name)
+        entry.size = len(content)
+        bundle.addfile(entry, io.BytesIO(content))
+    if allowed:
+        verify_lipid_members(stream.getvalue())
+    else:
+        with pytest.raises(ValueError):
+            verify_lipid_members(stream.getvalue())

@@ -14,6 +14,7 @@ import numpy as np
 from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.hydrophobicity import WW_INTERFACE
+from gmxbuilder.geometry import membrane_pose
 from gmxbuilder.geometry.align import compute_principal_axes
 from gmxbuilder.geometry.transforms import (
     rotation_matrix_from_axis_angle,
@@ -94,10 +95,8 @@ def _candidate_normals(
     """
     candidates = [np.asarray(axis, dtype=float) for axis in compute_principal_axes(coords)]
     tm_residues: set[int] = set()
-    by_chain: dict[str, list[int]] = {}
-    for index, key in enumerate(keys):
-        by_chain.setdefault(key[0], []).append(index)
-    for indices in by_chain.values():
+    for run in membrane_pose.backbone_runs(coords, [key[0] for key in keys], cg=True):
+        indices = run.tolist()
         for width in (11, 15, 19, 23):
             if len(indices) < width:
                 continue
@@ -131,41 +130,81 @@ def _candidate_normals(
     return unique, np.asarray(sorted(tm_residues), dtype=np.int64)
 
 
-def _best_automatic_pose(structure, half_thickness: float) -> tuple[np.ndarray, np.ndarray, dict]:
+def _grid_scores(z, energies, shifts, half, tm_indices):
+    """Score the same ordered depth grid in bounded contiguous blocks."""
+    hydro = energies < -0.5
+    polar = energies > 0.3
+    result = np.empty(len(shifts))
+    block = max(1, 262144 // len(z))
+    for start in range(0, len(shifts), block):
+        offsets = shifts[start : start + block, None]
+        distance = np.abs(z + offsets) - half
+        weights = 1.0 / (1.0 + np.exp(np.clip(distance / 0.30, -100.0, 100.0)))
+        score = (energies * weights).sum(axis=1)
+        if hydro.any():
+            score += 0.5 * (np.abs(energies[hydro]) * (1.0 - weights[:, hydro])).copy(
+                order="C"
+            ).sum(axis=1)
+        if polar.any():
+            score += 2.0 * (energies[polar] * weights[:, polar]).copy(order="C").sum(axis=1)
+        over = np.maximum(0.0, weights.mean(axis=1) - 0.50)
+        score += 200.0 * over * over
+        if tm_indices.size:
+            depths = z[tm_indices] + offsets
+            center = np.median(depths, axis=1)
+            fraction = np.mean(np.abs(depths) <= half + 0.35, axis=1)
+            score += 25.0 * (center / half) ** 2
+            score += 80.0 * (1.0 - fraction) ** 2
+        result[start : start + block] = score
+    return result
+
+
+def _best_automatic_pose(
+    structure, half_thickness: float, *, manual_base=False
+) -> tuple[np.ndarray, np.ndarray, dict]:
     residue_coords, energies, keys = _backbone_rows(structure)
-    center = residue_coords.mean(axis=0)
+    center = structure.center_of_geometry()
     centered = residue_coords - center
     best: tuple[float, np.ndarray, float, float] | None = None
     z_axis = np.array([0.0, 0.0, 1.0])
-    normals, tm_indices = _candidate_normals(centered, keys)
+    normals, tm_indices = _candidate_normals(residue_coords - residue_coords.mean(axis=0), keys)
     for normal in normals:
         base = rotation_matrix_from_vectors(normal, z_axis)
         aligned = centered @ base.T
         # Refine the candidate normal in both directions around two in-plane axes.
         for axis in (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])):
             for degrees in np.linspace(-30.0, 30.0, 13):
+                if degrees == 0 and axis[1]:
+                    continue  # Both axes have the same identity refinement.
                 refinement = rotation_matrix_from_axis_angle(axis, math.radians(float(degrees)))
                 rotated = aligned @ refinement.T
-                span = max(float(np.max(np.abs(rotated[:, 2]))), half_thickness * 1.5)
-                for z_shift in np.linspace(-span, span, 81):
-                    score = _profile_score(rotated, energies, float(z_shift), half_thickness)
-                    if tm_indices.size:
-                        tm_z = rotated[tm_indices, 2] + float(z_shift)
-                        tm_center = float(np.median(tm_z))
-                        tm_core_fraction = float(np.mean(np.abs(tm_z) <= half_thickness + 0.35))
-                        # A confidently detected hydrophobic segment is direct
-                        # evidence of a membrane anchor.  Whole-protein transfer
-                        # energy alone can otherwise prefer placing a large
-                        # single-pass protein entirely in water.
-                        score += 25.0 * (tm_center / half_thickness) ** 2
-                        score += 80.0 * (1.0 - tm_core_fraction) ** 2
-                    if best is None or score < best[0]:
-                        best = (score, refinement @ base, float(z_shift), float(degrees))
+                shifts = membrane_pose.depth_grid(rotated[:, 2], half_thickness, 81)
+                scores = _grid_scores(rotated[:, 2], energies, shifts, half_thickness, tm_indices)
+                winner = int(np.argmin(scores))
+                if best is None or scores[winner] < best[0]:
+                    best = (
+                        float(scores[winner]),
+                        refinement @ base,
+                        float(shifts[winner]),
+                        float(degrees),
+                    )
     if best is None:
         raise ModuleConfigError("Could not determine a finite Martini membrane orientation")
     score, rotation, z_shift, refinement_degrees = best
     transformed = centered @ rotation.T
     transformed[:, 2] += z_shift
+    metrics = _depth_metrics(transformed, energies, keys, tm_indices, half_thickness, score)
+    if not manual_base and tm_indices.size and metrics["tm_core_fraction"] < 0.65:
+        raise ModuleConfigError(
+            "Automatic orientation detected a transmembrane hydrophobic segment but "
+            "could not place it reliably in the membrane core; use manual review"
+        )
+    metrics.update(method="ppm", z_offset_nm=z_shift, refinement_degrees=refinement_degrees)
+    metrics["transfer_score"] = _profile_score(transformed, energies, 0.0, half_thickness)
+    return rotation, np.array([0.0, 0.0, z_shift]), metrics
+
+
+def _depth_metrics(transformed, energies, keys, tm_indices, half_thickness, score):
     core = np.abs(transformed[:, 2]) <= half_thickness
     hydrophobic = np.asarray([key[2] in _HYDROPHOBIC for key in keys], dtype=bool)
     polar = energies > 0.3
@@ -173,25 +212,17 @@ def _best_automatic_pose(structure, half_thickness: float) -> tuple[np.ndarray, 
     tm_core_fraction = (
         float(np.mean(np.abs(tm_z) <= half_thickness + 0.35)) if tm_indices.size else None
     )
-    if tm_indices.size and (tm_core_fraction is None or tm_core_fraction < 0.65):
-        raise ModuleConfigError(
-            "Automatic orientation detected a transmembrane hydrophobic segment but "
-            "could not place it reliably in the membrane core; use manual review"
-        )
-    metrics = {
-        "method": "ppm",
+    return {
         "half_thickness_nm": half_thickness,
-        "z_offset_nm": z_shift,
-        "refinement_degrees": refinement_degrees,
         "transfer_score": score,
         "core_residues": int(np.count_nonzero(core)),
         "hydrophobic_core_fraction": float(np.mean(hydrophobic[core])) if np.any(core) else 0.0,
         "polar_core_fraction": float(np.mean(polar[core])) if np.any(core) else 0.0,
         "tm_window_residues": int(tm_indices.size),
+        "_tm_keys": [keys[i] for i in tm_indices],
         "tm_core_fraction": tm_core_fraction,
         "tm_z_range_nm": [float(np.min(tm_z)), float(np.max(tm_z))] if tm_indices.size else None,
     }
-    return rotation, np.array([0.0, 0.0, z_shift]), metrics
 
 
 class CGOrientationModule(BaseModule):
@@ -209,14 +240,17 @@ class CGOrientationModule(BaseModule):
         "seed",
     }
 
+    optimizing = False
+
     def validate_config(self, config: dict) -> bool:
-        self.validate_config_keys(config, self._allowed)
+        membrane_pose.validate_guidance(config, preview=self.optimizing)
+        self.validate_config_keys(config, self._allowed | membrane_pose.GUIDE_KEYS)
         method = str(config.get("method", "ppm")).lower()
-        if method not in {"ppm", "manual"}:
-            raise ModuleConfigError("CG orientation method must be ppm or manual")
+        if method not in {"ppm", "manual", "tm_guided"}:
+            raise ModuleConfigError("CG orientation method must be ppm, manual or tm_guided")
         _finite(config.get("half_thickness", 1.4), "Hydrophobic half-thickness", 0.8, 2.5)
         if method == "manual":
-            _finite(config.get("z_offset", 0.0), "Protein Z offset adjustment", -10.0, 10.0)
+            _finite(config.get("z_offset", 0.0), "Protein Z offset adjustment", -math.inf, math.inf)
             _finite(config.get("tilt", 0.0), "Protein tilt adjustment", 0.0, 45.0)
             _finite(config.get("phi", 0.0), "Protein tilt direction", 0.0, 360.0)
         elif any(key in config for key in ("z_offset", "tilt", "phi")):
@@ -230,6 +264,8 @@ class CGOrientationModule(BaseModule):
             raise ModuleConfigError("CG membrane orientation is available only for bilayer tasks")
         output = system.copy()
         if not output.metadata.get("cg_include_protein", True):
+            if config.get("method") == "tm_guided":
+                raise ModuleConfigError("TM guidance requires a mapped protein.")
             output.metadata["cg_orientation"] = {"status": "not_applicable"}
             return ModuleResult(
                 True, output, ["Protein orientation skipped for protein-free bilayer"]
@@ -239,7 +275,14 @@ class CGOrientationModule(BaseModule):
 
         method = str(config.get("method", "ppm")).lower()
         half_thickness = float(config.get("half_thickness", 1.4))
-        if method == "ppm":
+        if method == "tm_guided":
+            pose = membrane_pose.apply_guidance(
+                output, config, half_thickness, cg=True, preview=self.optimizing
+            )
+            metrics = _pose_metrics(output.structure, half_thickness)
+            metrics.update(method=method, z_offset_nm=pose["z_offset_nm"], normal=pose["normal"])
+            logs = ["Experimental rigid TM-guided Martini orientation"]
+        elif method == "ppm":
             metrics = apply_automatic_pose(output, half_thickness)
             logs = [
                 "Automatic PPM-like Martini membrane positioning completed",
@@ -260,7 +303,9 @@ class CGOrientationModule(BaseModule):
                 ),
             ]
         else:
-            base_metrics = apply_automatic_pose(output, half_thickness)
+            if "reference_id" in config:
+                membrane_pose.check_reference(output, config, half_thickness, True)
+            base_metrics = apply_automatic_pose(output, half_thickness, manual_base=True)
             metrics = apply_manual_adjustment(output, config, base_metrics)
             logs = [
                 "Applied manual Martini membrane positioning",
@@ -283,8 +328,13 @@ class CGOrientationModule(BaseModule):
             warning = "Unvalidated orientation weights for residues: " + ", ".join(uncalibrated)
             metrics["warnings"] = [warning]
             logs.append(warning)
+        if method != "manual":
+            _add_topology(output, metrics, pose if method == "tm_guided" else None)
+        logs.extend(metrics["topology"]["warnings"])
         output.metadata["cg_orientation"] = metrics
         output.metadata["cg_orientation_method"] = method
+        if self.optimizing:
+            return ModuleResult(True, output, logs)
         oriented_path = task_step_dir(config) / "oriented_protein.pdb"
         write_cg_viewer_pdb(output, oriented_path, task_dir=task_root(config))
         relative = oriented_path.resolve().relative_to(task_root(config))
@@ -292,14 +342,35 @@ class CGOrientationModule(BaseModule):
         return ModuleResult(True, output, logs)
 
 
-def apply_automatic_pose(system, half_thickness: float) -> dict:
+def _add_topology(system, metrics, guide=None):
+    from gmxbuilder.geometry.membrane_topology import assess_topology
+
+    topology = assess_topology(
+        system, metrics["half_thickness_nm"], set(metrics.pop("_tm_keys")), cg=True, guide=guide
+    )
+    metrics["topology"] = topology
+    if topology["warnings"]:
+        metrics.setdefault("warnings", []).extend(topology["warnings"])
+
+
+def apply_automatic_pose(system, half_thickness: float, *, manual_base=False) -> dict:
     """Apply the deterministic PPM-like base pose to a CG system in place."""
-    center = system.structure.center_of_geometry()
-    system.structure.translate(-center)
-    rotation, translation, metrics = _best_automatic_pose(system.structure, half_thickness)
+    # Keep the established, all-bead pivot for existing and new projects.
+    rotation, translation, metrics = _best_automatic_pose(
+        system.structure, half_thickness, manual_base=manual_base
+    )
+    system.structure.translate(-system.structure.center_of_geometry())
     system.structure.rotate(rotation, center=np.zeros(3))
     system.structure.translate(translation)
     return dict(metrics)
+
+
+def _pose_metrics(structure, half):
+    coords, energies, keys = _backbone_rows(structure)
+    _, tm = _candidate_normals(coords - coords.mean(axis=0), keys)
+    return _depth_metrics(
+        coords, energies, keys, tm, half, _profile_score(coords, energies, 0.0, half)
+    )
 
 
 def apply_manual_adjustment(system, config: dict, base_metrics: dict) -> dict:
@@ -312,13 +383,11 @@ def apply_manual_adjustment(system, config: dict, base_metrics: dict) -> dict:
     z_offset = float(config.get("z_offset", 0.0))
     tilt = float(config.get("tilt", 0.0))
     phi = float(config.get("phi", 0.0))
-    if tilt > 1e-12:
-        phi_radians = math.radians(phi)
-        axis = np.array([-math.sin(phi_radians), math.cos(phi_radians), 0.0])
-        rotation = rotation_matrix_from_axis_angle(axis, math.radians(tilt))
-        system.structure.rotate(rotation)
-    system.structure.translate(np.array([0.0, 0.0, z_offset]))
+    membrane_pose.adjust_pose(system, tilt, phi, z_offset, float(base_metrics["half_thickness_nm"]))
     metrics = dict(base_metrics)
+    metrics.pop("topology", None)
+    metrics.pop("warnings", None)
+    metrics.update(_pose_metrics(system.structure, float(base_metrics["half_thickness_nm"])))
     metrics.update(
         {
             "method": "manual",
@@ -328,4 +397,5 @@ def apply_manual_adjustment(system, config: dict, base_metrics: dict) -> dict:
             "phi_degrees": phi,
         }
     )
+    _add_topology(system, metrics)
     return metrics

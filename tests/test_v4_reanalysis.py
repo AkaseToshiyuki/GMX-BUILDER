@@ -83,6 +83,8 @@ def test_previous_assessment_is_archived_without_relabelling(tmp_path):
     (work / "whole.gro").write_bytes(b"previous geometry")
     (work / "trajectory_geometry.npz").write_bytes(b"per-frame geometry evidence")
     (work / "trajectory_unmeasurable_frames.json").write_text('{"unmeasurable_frames": []}')
+    (work / "trajectory_galactose.npz").write_bytes(b"ring history")
+    (work / "collection-diagnostics.json").write_bytes(b"previous collection")
     record = archive_analysis(work, output)[0]
     from pathlib import Path
 
@@ -96,3 +98,5 @@ def test_previous_assessment_is_archived_without_relabelling(tmp_path):
     (work / "whole.gro").write_bytes(b"new geometry")
     assert archive_analysis(work, output)[0] == record
     assert (archive / "whole.gro").read_bytes() == b"previous geometry"
+    assert (archive / "trajectory_galactose.npz").read_bytes() == b"ring history"
+    assert (archive / "collection-diagnostics.json").read_bytes() == b"previous collection"

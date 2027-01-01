@@ -24,7 +24,7 @@ import numpy as np
 
 from gmxbuilder.core.exceptions import ModuleConfigError
 
-IDENTITY_VERSION = "1"
+IDENTITY_VERSION = "2"
 MAX_IDENTITY_BYTES = 2 * 1024 * 1024
 MAX_HEAVY_ATOMS = 128
 LOG = logging.getLogger(__name__)
@@ -36,6 +36,10 @@ class LigandIdentityError(ModuleConfigError):
             f"Ligand chemistry needs clarification: {reason}. "
             "Provide a MOL2 with correct bonds/protonation or an explicit SMILES."
         )
+
+
+class _DeclaredStereoError(LigandIdentityError):
+    """A declared configuration cannot be replaced by coordinate perception."""
 
 
 def _chem():
@@ -132,6 +136,11 @@ def _mapped_state(molecule, structure, indices, atom_names=None, *, ordered=Fals
         matches = [m for m in matches if m == match]
     if not matches:
         raise LigandIdentityError("chemical definition does not match retained connectivity")
+    # CIF E/Z labels refer to CIP priorities, independent of atom order or
+    # the two reference neighbors chosen by a particular stereo encoder.
+    declared = {
+        b.GetIdx(): b.GetProp("_CCD_EZ") for b in molecule.GetBonds() if b.HasProp("_CCD_EZ")
+    }
     states = {}
     for match in matches:
         candidate = Chem.Mol(molecule)
@@ -152,6 +161,17 @@ def _mapped_state(molecule, structure, indices, atom_names=None, *, ordered=Fals
         spatial = Chem.Mol(candidate)
         Chem.RemoveStereochemistry(spatial)
         Chem.AssignStereochemistryFrom3D(spatial)
+        if declared:
+            # The CIP labeler can change E/Z to local cis/trans tags. Keep the
+            # spatial molecule unchanged for downstream serialization.
+            labeled = Chem.Mol(spatial)
+            Chem.AssignCIPLabels(labeled)
+            if any(
+                not labeled.GetBondWithIdx(i).HasProp("_CIPCode")
+                or labeled.GetBondWithIdx(i).GetProp("_CIPCode") != label
+                for i, label in declared.items()
+            ):
+                continue
         after = dict(Chem.FindMolChiralCenters(spatial, includeUnassigned=False))
         if any(after.get(i) != tag for i, tag in before.items()):
             continue
@@ -187,6 +207,11 @@ def _mapped_state(molecule, structure, indices, atom_names=None, *, ordered=Fals
         key = Chem.MolToSmiles(candidate, canonical=True, isomericSmiles=True)
         states[key] = candidate
     if len(states) != 1:
+        if declared:
+            raise _DeclaredStereoError(
+                "declared E/Z double-bond stereochemistry conflicts with the retained pose "
+                "or cannot be established uniquely"
+            )
         raise LigandIdentityError(
             "atom mapping, protonation sites or stereochemistry are ambiguous; "
             "use MOL2 with matching atom names or map SMILES atoms 1..N "
@@ -269,7 +294,15 @@ def molecule_from_cif(raw: str, name: str):
         kind = record.get("value_order", "").upper()
         if kind not in types:
             raise LigandIdentityError("chemical-component bond order is undefined")
-        molecule.AddBond(lookup[record["atom_id_1"]], lookup[record["atom_id_2"]], types[kind])
+        first, second = lookup[record["atom_id_1"]], lookup[record["atom_id_2"]]
+        molecule.AddBond(first, second, types[kind])
+        stereo = record.get("pdbx_stereo_config", "?").upper()
+        if stereo in {"E", "Z"}:
+            if kind != "DOUB":
+                raise _DeclaredStereoError("an E/Z declaration requires a double bond")
+            molecule.GetBondBetweenAtoms(first, second).SetProp("_CCD_EZ", stereo)
+        elif stereo not in {"N", ".", "?"}:
+            raise _DeclaredStereoError("unrecognized chemical-component bond stereochemistry")
     result = molecule.GetMol()
     Chem.SanitizeMol(result)
     return result, names
@@ -292,6 +325,8 @@ def _ccd(name: str):
                 raw = payload.decode("utf-8")
                 if molecule_from_cif(raw, name) is not None:
                     return raw
+    except _DeclaredStereoError:
+        raise
     except (OSError, ValueError, KeyError, ModuleConfigError):
         LOG.debug("CCD cache could not supply a valid definition for %s", name, exc_info=True)
     url = f"https://files.rcsb.org/ligands/download/{name}.cif"
@@ -303,6 +338,8 @@ def _ccd(name: str):
         raw = payload.decode("utf-8")
         if molecule_from_cif(raw, name) is None:
             return None
+    except _DeclaredStereoError:
+        raise
     except (OSError, ValueError, KeyError, ModuleConfigError):
         LOG.debug("CCD lookup failed for %s", name, exc_info=True)
         return None
@@ -341,8 +378,7 @@ def _obabel():
     raise LigandIdentityError("Open Babel is unavailable for automatic bond/protonation perception")
 
 
-def _convert(payload: str, input_format: str, pH: float | None):
-    Chem = _chem()
+def _babel_output(payload: str, input_format: str, pH: float | None, *, mol2=False):
     executable, env = _obabel()
     with tempfile.TemporaryDirectory(prefix="gmxbuilder-identity-") as work:
         source = Path(work) / f"input.{input_format}"
@@ -353,8 +389,8 @@ def _convert(payload: str, input_format: str, pH: float | None):
                     executable,
                     f"-i{input_format}",
                     str(source),
-                    "-osdf",
-                    *(["-p", f"{pH:.3f}"] if pH is not None else ["-h"]),
+                    "-omol2" if mol2 else "-osdf",
+                    *(["-xu"] if mol2 else ["-p", f"{pH:.3f}"] if pH is not None else ["-h"]),
                 ],
                 capture_output=True,
                 timeout=20,
@@ -367,7 +403,13 @@ def _convert(payload: str, input_format: str, pH: float | None):
         raise LigandIdentityError("automatic bond/protonation perception failed")
     if any(word in result.stderr.lower() for word in (b"warning", b"error", b"failed")):
         raise LigandIdentityError("Open Babel reported uncertain chemical perception")
-    molecules = list(Chem.ForwardSDMolSupplier(io.BytesIO(result.stdout), removeHs=False))
+    return result.stdout
+
+
+def _convert(payload: str, input_format: str, pH: float | None):
+    Chem = _chem()
+    output = _babel_output(payload, input_format, pH)
+    molecules = list(Chem.ForwardSDMolSupplier(io.BytesIO(output), removeHs=False))
     if len(molecules) != 1 or molecules[0] is None:
         raise LigandIdentityError("automatic perception did not produce one valid molecule")
     return molecules[0]
@@ -574,6 +616,8 @@ def resolve_identity(
                         definition = molecule
                         source = "wwpdb_ccd"
                         source_hash = hashlib.sha256(raw.encode()).hexdigest()
+                except _DeclaredStereoError:
+                    raise
                 except (ValueError, KeyError, ModuleConfigError):
                     warnings.append("CCD ID did not match retained chemistry; used coordinates")
         if definition is None:

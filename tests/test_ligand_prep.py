@@ -211,15 +211,33 @@ def test_it_never_runs_on_the_build_queue():
     assert "_get_step_executor" not in call and "_get_executor" not in call
 
 
-def test_it_starts_when_the_input_checkpoint_exists():
-    import inspect
+def test_it_starts_when_the_input_checkpoint_exists(client, tmp_path, monkeypatch):
+    from gmxbuilder.core.system import System
+    from gmxbuilder.io.pdb import PDBWriter
+    from tests.structure_fixtures import peptide_structure
 
-    from gmxbuilder.web import server as web_server
+    started = []
 
-    source = inspect.getsource(web_server.api_run_step)
-    input_branch = source[source.index('if step_name == "input":') :]
-    input_branch = input_branch[: input_branch.index('if step_name == "structure":')]
-    assert "ligand_prep.start(" in input_branch
+    def observe(task_id, root, executor):
+        checkpoint = System.load_checkpoint(root / "steps/input")
+        state = server.task_manager.get_state(task_id)
+        started.append((task_id, checkpoint.num_atoms, state["current_step"]))
+
+    monkeypatch.setattr(ligand_prep, "start", observe)
+    path = tmp_path / "peptide.pdb"
+    peptide = peptide_structure("AGA")
+    PDBWriter.write(peptide, path)
+    upload = client.post(
+        "/api/upload-pdb",
+        files={"file": (path.name, path.read_bytes(), "chemical/x-pdb")},
+        data={"task_type": "solvator"},
+    )
+    assert upload.status_code == 200, upload.text
+    task_id = upload.json()["task_id"]
+    assert not started
+    result = client.post(f"/api/step/{task_id}/input", json={"config": {}})
+    assert result.status_code == 200, result.text
+    assert started == [(task_id, peptide.num_atoms, "input")]
 
 
 def test_an_expired_task_has_its_preparation_cancelled():

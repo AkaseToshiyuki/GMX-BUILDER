@@ -67,7 +67,7 @@ def staged_check(monkeypatch, live_server):
     async def step(**kwargs):
         return accept("input")
 
-    async def status(operation_id):
+    async def status(operation_id, request):
         return ticket(names[operation_id])
 
     async def result(operation_id):
@@ -212,25 +212,6 @@ def test_notice_waits_for_existing_confirmation_gate(page):
     assert result == {"before": False, "blocked": True, "after": "none", "next": False}
 
 
-def test_build_failure_keeps_log_collapsed_and_one_visible_reason(page):
-    ready_input(page)
-    result = page.execute_script("""
-        document.getElementById('panel-input').classList.remove('active');
-        document.getElementById('panel-simparams').classList.add('active');
-        const log = document.getElementById('build-log-content');
-        log.textContent = 'Distinct build context\\nBuild-specific failure';
-        document.getElementById('build-log-panel').classList.remove('hidden');
-        document.getElementById('build-log-panel').open = true;
-        showBuildFailure('Build-specific failure');
-        return {text:document.body.innerText, log:log.textContent,
-          open:document.getElementById('build-log-panel').open,
-          download:getComputedStyle(document.getElementById('download-link')).display};
-    """)
-    assert result["text"].count("Build-specific failure") == 1
-    assert "Distinct build context" in result["log"]
-    assert result["open"] is False and result["download"] == "none"
-
-
 @pytest.mark.parametrize(
     ("step", "button"),
     [
@@ -314,7 +295,7 @@ def test_queued_build_keeps_polling_through_running_failure_and_retry(page, init
           const timer = {callback, ms, active:true}; timers.push(timer); return timer;
         };
         GMXPoll.stop = timer => {if (timer) timer.active = false;};
-        let outcome = {status:'running'};
+        let outcome = {status:'running', progress:57, phase:'GROMACS preflight — 4/9 passed'};
         window.fetch = async url => ({ok:true,json:async () =>
           url === '/api/build' ? {status:initialStatus,task_id:state.taskId} :
           url.includes('/queue-status') ? outcome : {lines:[],total:0,done:false}});
@@ -323,19 +304,24 @@ def test_queued_build_keeps_polling_through_running_failure_and_retry(page, init
           let poll = timers.find(t => t.ms === pollMs);
           await poll.callback();
           const activeAfterRunning = poll.active;
+          const el = _buildProgressHandle.element;
+          const progress = [el.querySelector('.step-progress-phase').textContent,
+            el.querySelector('[role=progressbar]').getAttribute('aria-valuenow'),
+            el.querySelector('.step-progress-percent').textContent];
+          const logTimer = timers.some(t => t.ms === 500);
           outcome = {status:'failed',error:'Unique finalization failure'};
           await poll.callback();
-          const failed = {text:document.body.innerText, stopped:!state.buildRunning};
+          const failed = {text:document.body.innerText, stopped:!state.buildRunning,
+            download:getComputedStyle(document.getElementById('download-link')).display};
           timers.length = 0;
           await runBuild();
           poll = timers.find(t => t.ms === pollMs);
           outcome = {status:'completed',
             result:{num_atoms:5,components:[],log:['Preserved build log']}};
           await poll.callback();
-          done({activeAfterRunning, failed, text:document.body.innerText,
+          done({activeAfterRunning, progress, failed, text:document.body.innerText,
             stopped:!state.buildRunning,
-            log:document.getElementById('build-log-content').textContent,
-            open:document.getElementById('build-log-panel').open,
+            logTimer, logPanel:!!document.getElementById('build-log-panel'),
             download:getComputedStyle(document.getElementById('download-link')).display});
         })().catch(e => done({error:String(e)})).finally(() => {
           GMXPoll.start = originalSet; GMXPoll.stop = originalClear;
@@ -344,10 +330,13 @@ def test_queued_build_keeps_polling_through_running_failure_and_retry(page, init
         initial_status,
     )
     assert result["activeAfterRunning"] is True, result
+    assert result["progress"] == ["GROMACS preflight — 4/9 passed", "57", "57%"]
     assert result["failed"]["stopped"] is True
     assert result["failed"]["text"].count("Unique finalization failure") == 1
     assert result["stopped"] is True and "Unique finalization failure" not in result["text"]
-    assert "Preserved build log" in result["log"] and result["open"] is False
+    assert result["failed"]["download"] == "none"
+    assert not result["logPanel"] and not result["logTimer"]
+    assert "Preserved build log" not in result["text"]
     assert result["download"] != "none"
 
 
@@ -565,10 +554,15 @@ def test_reconnected_build_reports_observed_time_and_stops_replaced_clock(page):
         let replaced = false;
         window.clearInterval = id => {if (id === oldClock) replaced = true; clear(id);};
         startBuildProgress(true);
+        showBuildProgress({status:"running", progress:81, phase:"GROMACS preflight — 8/9 passed"});
+        showBuildProgress({status:"running", progress:58, phase:"GROMACS preflight — 4/9 passed"});
+        const phase = _buildProgressHandle.element
+          .querySelector('.step-progress-phase').textContent;
         finishBuildProgress(true);
         window.clearInterval = clear;
-        return {replaced,clock:_buildProgressHandle.clock,
+        return {phase,replaced,clock:_buildProgressHandle.clock,
           elapsed:_buildProgressHandle.element.querySelector('.step-progress-elapsed').textContent};
     """)
+    assert result["phase"] == "GROMACS preflight — 8/9 passed"
     assert result["replaced"] is True and result["clock"] is None
     assert result["elapsed"].endswith("s since reconnect")

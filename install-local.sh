@@ -113,10 +113,10 @@ while (($#)); do
   esac
 done
 
-command -v "$PYTHON_BIN" >/dev/null 2>&1 || fail "Python 3 was not found."
-"$PYTHON_BIN" - <<'PY' || fail "Python 3.10 or newer is required."
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || fail "Python was not found. Set PYTHON_BIN to Python 3.13 or newer."
+"$PYTHON_BIN" - <<'PY' || fail "Python 3.13 or newer is required. Set PYTHON_BIN to select an interpreter."
 import sys
-raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
+raise SystemExit(0 if sys.version_info >= (3, 13) else 1)
 PY
 
 AVAILABLE_CORES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || printf '1')"
@@ -176,9 +176,20 @@ gmx_version() {
   "$1" --version 2>&1 | sed -n 's/^GROMACS version:[[:space:]]*//p' | head -n 1
 }
 
+GROMACS_BACKEND="${GMXBUILDER_GROMACS_GPU_BACKEND:-auto}"
+GROMACS_BACKEND="${GROMACS_BACKEND^^}"
+case "$GROMACS_BACKEND" in AUTO|HIP|CUDA|OFF) ;; *) fail "Unknown GROMACS GPU backend: $GROMACS_BACKEND" ;; esac
+# --force-cpu historically applies to managed builds. Preserve reuse in automatic mode.
+if [[ "${GMXBUILDER_GROMACS_FORCE_CPU:-0}" == 1 && $GROMACS_BACKEND != AUTO ]]; then GROMACS_BACKEND=OFF; fi
+
 gmx_is_compatible() {
-  local version
+  local version backend
   [[ -n "$1" && -x "$1" ]] || return 1
+  if [[ $GROMACS_BACKEND != AUTO ]]; then
+    backend=$("$1" --version 2>&1 | awk -F: '/^GPU support:/{gsub(/[[:space:]]/,"",$2);print toupper($2)}') || return 1
+    [[ $backend != DISABLED ]] || backend=OFF
+    [[ $backend == "$GROMACS_BACKEND" ]] || return 1
+  fi
   version="$(gmx_version "$1")"
   "$PYTHON_BIN" - "$version" <<'PY'
 import re
@@ -195,7 +206,7 @@ PY
 REQUESTED_GMX_BIN="${CLI_GMX_BIN:-${GMX_BIN:-}}"
 if [[ -n "$REQUESTED_GMX_BIN" ]]; then
   gmx_is_compatible "$REQUESTED_GMX_BIN" || \
-    fail "The explicitly selected GROMACS must be version 2026.0 or newer."
+    fail "The explicitly selected GROMACS must be version 2026.0 or newer and match the requested GPU backend ($GROMACS_BACKEND)."
   GMX_BIN="$REQUESTED_GMX_BIN"
 else
   GMX_BIN="$(command -v gmx || true)"

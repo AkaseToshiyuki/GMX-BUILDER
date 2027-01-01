@@ -78,24 +78,40 @@ def test_incremental_stream_uses_installed_masses_and_bond_parameters(tmp_path):
 @requires_forcefield("charmm36m")
 def test_harmonic_improper_preserves_nonzero_equilibrium_angle(tmp_path):
     mol2 = tmp_path / "lig.mol2"
-    mol2.write_text(
-        "@<TRIPOS>ATOM\n"
-        + "\n".join(f"{i} H{i} {i} 0 0 H 1 LIG 0" for i in range(1, 5))
-        + "\n@<TRIPOS>BOND\n"
-    )
+    # Use a connected tetrahedral molecule so only the improper is synthetic.
+    mol2.write_text("""@<TRIPOS>MOLECULE
+LIG
+5 4 0 0 0
+SMALL
+USER_CHARGES
+
+@<TRIPOS>ATOM
+1 C1  0.00  0.00  0.00 C.3 1 LIG 0
+2 H1  0.63  0.63  0.63 H 1 LIG 0
+3 H2  0.63 -0.63 -0.63 H 1 LIG 0
+4 H3 -0.63  0.63 -0.63 H 1 LIG 0
+5 H4 -0.63 -0.63  0.63 H 1 LIG 0
+@<TRIPOS>BOND
+1 1 2 1
+2 1 3 1
+3 1 4 1
+4 1 5 1
+""")
     stream = tmp_path / "lig.str"
     stream.write_text("""* For use with CGenFF version 4.6
 read rtf card append
 RESI LIG 0
+ATOM C1 CG331 0
 ATOM H1 HGA3 0
 ATOM H2 HGA3 0
 ATOM H3 HGA3 0
 ATOM H4 HGA3 0
-IMPR H1 H2 H3 H4
+BOND C1 H1 C1 H2 C1 H3 C1 H4
+IMPR C1 H1 H2 H3
 END
 read para card flex append
 IMPROPERS
-HGA3 HGA3 HGA3 HGA3 10.0 0 35.264
+CG331 HGA3 HGA3 HGA3 10.0 0 35.264
 END
 """)
     template = prepare_cgenff_molecule("LIG", mol2, stream, "charmm36m", tmp_path / "out")

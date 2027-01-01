@@ -131,14 +131,14 @@ class SystemVerificationModule(BaseModule):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _compute_metrics(system: System) -> dict:
+    def _compute_metrics(system: System, *, structure=None) -> dict:
         """Extract key geometric properties from the built system.
 
         Uses only CA (backbone) atoms for protein metrics so that comparison
         is robust against protonation / hydrogen addition / ACE capping,
         which change side-chain atom identities but not backbone geometry.
         """
-        struct = system.structure
+        struct = system.structure if structure is None else structure
         coords = struct.coordinates
         box_dims = struct.dimensions().tolist()  # [a, b, c]
 
@@ -177,9 +177,10 @@ class SystemVerificationModule(BaseModule):
 
         membrane = None
         if memb_coords is not None and len(memb_coords) > 0:
+            # Match the builder and water box even for unequal leaflet atom counts.
             z_vals = memb_coords[:, 2]
             membrane = {
-                "midplane_z_nm": round(float(z_vals.mean()), 3),
+                "midplane_z_nm": round(float(z_vals.min() + z_vals.max()) / 2, 3),
                 "min_z_nm": round(float(z_vals.min()), 3),
                 "max_z_nm": round(float(z_vals.max()), 3),
                 "thickness_nm": round(float(z_vals.max() - z_vals.min()), 3),
@@ -203,7 +204,6 @@ class SystemVerificationModule(BaseModule):
         except Exception:
             return None
 
-        coords = gro_struct.coordinates
         box_dims = gro_struct.dimensions().tolist()
         if gro_struct.num_atoms != system.num_atoms:
             return {
@@ -213,53 +213,13 @@ class SystemVerificationModule(BaseModule):
                 "membrane": None,
             }
 
-        # Classify atoms by component using System metadata
-        prot_indices: list[int] = []
-        memb_indices: list[int] = []
         for comp in system.components:
-            indices = [int(i) for i in comp.atom_indices]
-            if any(index < 0 or index >= gro_struct.num_atoms for index in indices):
+            if any(int(i) < 0 or int(i) >= gro_struct.num_atoms for i in comp.atom_indices):
                 raise ValueError(
                     f"component {comp.name!r} contains an atom index outside the GRO file"
                 )
-            if comp.kind == ComponentKind.PROTEIN:
-                prot_indices.extend(indices)
-            elif comp.kind == ComponentKind.MEMBRANE:
-                memb_indices.extend(indices)
-
-        prot_coords = coords[prot_indices] if prot_indices else None
-        memb_coords = coords[memb_indices] if memb_indices else None
-
-        protein = None
-        if prot_coords is not None and len(prot_coords) > 0:
-            com = prot_coords.mean(axis=0).tolist()
-            pmin = prot_coords.min(axis=0).tolist()
-            pmax = prot_coords.max(axis=0).tolist()
-            protein = {
-                "center_of_mass_nm": [round(v, 3) for v in com],
-                "min_nm": [round(v, 3) for v in pmin],
-                "max_nm": [round(v, 3) for v in pmax],
-                "extent_nm": [round(pmax[i] - pmin[i], 3) for i in range(3)],
-                "n_atoms": len(prot_indices),
-            }
-
-        membrane = None
-        if memb_coords is not None and len(memb_coords) > 0:
-            z_vals = memb_coords[:, 2]
-            membrane = {
-                "midplane_z_nm": round(float(z_vals.mean()), 3),
-                "min_z_nm": round(float(z_vals.min()), 3),
-                "max_z_nm": round(float(z_vals.max()), 3),
-                "thickness_nm": round(float(z_vals.max() - z_vals.min()), 3),
-                "n_atoms": len(memb_indices),
-            }
-
-        return {
-            "box_dimensions_nm": [round(v, 3) for v in box_dims],
-            "total_atoms": int(gro_struct.num_atoms),
-            "protein": protein,
-            "membrane": membrane,
-        }
+        # Use the same CA selection and membrane envelope in both frames.
+        return SystemVerificationModule._compute_metrics(system, structure=gro_struct)
 
     # ------------------------------------------------------------------
     # Comparison
@@ -273,7 +233,7 @@ class SystemVerificationModule(BaseModule):
         the builder shifts everything to the box center, we compare:
           - Box dimensions: absolute (should match)
           - Protein extent: absolute (should match — shape is invariant)
-          - Protein COM relative to membrane midplane: relative (should be ~0)
+          - Protein CA centre relative to the membrane midplane (signed)
           - Membrane midplane relative to box center: relative
         """
         errors: list[str] = []
@@ -303,7 +263,7 @@ class SystemVerificationModule(BaseModule):
             built_memb_z = built_memb.get("midplane_z_nm", 0)
             preview_memb_z = preview_memb.get("midplane_z_nm", 0)
 
-            # Protein COM Z relative to membrane midplane (should be near 0)
+            # Protein Z relative to the midplane can be asymmetric. Compare like frames.
             built_rel_z = built_com[2] - built_memb_z
             preview_rel_z = preview_com[2] - preview_memb_z
             if abs(built_rel_z - preview_rel_z) > MEMBRANE_Z_TOLERANCE_NM:
@@ -376,6 +336,8 @@ class SystemVerificationModule(BaseModule):
         # Protein COM
         sys_prot = sys_metrics.get("protein")
         gro_prot = gro_metrics.get("protein")
+        if (sys_prot or {}).get("n_atoms", 0) != (gro_prot or {}).get("n_atoms", 0):
+            errors.append("GRO protein CA count differs from the checked system")
         if sys_prot and gro_prot:
             sys_com = sys_prot.get("center_of_mass_nm", [0, 0, 0])
             gro_com = gro_prot.get("center_of_mass_nm", [0, 0, 0])

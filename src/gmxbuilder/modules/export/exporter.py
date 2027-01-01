@@ -30,8 +30,14 @@ from gmxbuilder.modules.export.naming import (
     record_authoritative_archive,
     validated_system_name,
 )
+from gmxbuilder.modules.export.replicas import (
+    prepare_replicas,
+    replica_count,
+    replica_instructions,
+)
+from gmxbuilder.modules.export.single import write_single_script
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
-from gmxbuilder.pipeline.provenance import build_manifest, file_inventory, readable_summary
+from gmxbuilder.pipeline.provenance import build_manifest, readable_summary, write_package_manifest
 
 
 @register_module
@@ -45,6 +51,7 @@ class ExportModule(BaseModule):
     """
 
     name = "export"
+    pipeline_type = "membrane-bilayer"
     description = "Write complete GROMACS simulation package (.gro, .top, .ndx, .itp, .mdp)"
 
     def validate_config(self, config: dict) -> bool:
@@ -57,9 +64,22 @@ class ExportModule(BaseModule):
                 "mdp_params",
                 "simparams",
                 "execution_hardware",
+                "replica_count",
+                "replica_equilibration",
+                "ion_restraints",
                 "seed",
             },
         )
+        replica_count(config)
+        if "ion_restraints" in config:
+            from gmxbuilder.modules.ions.structural import checked_ids
+
+            try:
+                checked_ids(config["ion_restraints"])
+            except ValueError as exc:
+                raise ModuleConfigError(str(exc)) from exc
+            if config["ion_restraints"] and not config.get("write_mdp", True):
+                raise ModuleConfigError("Ion restraints require equilibration MDP files")
         if "write_mdp" in config and not isinstance(config["write_mdp"], bool):
             raise ModuleConfigError("export.write_mdp must be true or false")
         for key in ("mdp_params", "simparams", "execution_hardware"):
@@ -78,6 +98,10 @@ class ExportModule(BaseModule):
         output_dir = Path(config.get("output_dir", "./output"))
         system_name = validated_system_name(config.get("system_name"), default="system")
         write_mdp = config.get("write_mdp", True)
+        count = replica_count(config)
+        equilibration = config.get("replica_equilibration", "independent")
+        replica_plan = None
+        extra_files = []
         log = []
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -88,15 +112,18 @@ class ExportModule(BaseModule):
             directory.mkdir(parents=True, exist_ok=True)
 
         # ---- 0. Write index (.ndx) file ----
-        report_progress(0.05, "Writing the index file")
+        report_progress(0.02, "Writing the index file")
         ndx_path = structure_dir / "index.ndx"
         self._write_index(system, ndx_path)
         log.append("Wrote index.ndx")
 
         # ---- 1. Write .gro + .pdb (input.gro + input.pdb) ----
-        report_progress(0.15, "Writing coordinates")
+        report_progress(0.05, "Writing coordinates")
         gro_path = structure_dir / "input.gro"
         GROWriter.write(system.structure, gro_path, title=f"GMXBUILDER: {system_name}")
+        from gmxbuilder.modules.membrane.galactose_rings import validate_export
+
+        validate_export(system, gro_path)
         log.append("Wrote input.gro")
         # Optional visual reference: both serials and residue IDs must fit.
         # Use the writer's own check so a PDB limit cannot block a GRO package.
@@ -111,7 +138,7 @@ class ExportModule(BaseModule):
             )
 
         # ---- 2. Write topology and flat root-level parameter files ----
-        report_progress(0.35, "Writing the topology and parameter files")
+        report_progress(0.10, "Writing the topology and parameter files")
         top_path = topology_dir / "topol.top"
         # Read the force field from system metadata (set by ForceFieldAssigner)
         ff_name = system.metadata.get("force_field", config.get("protein", "amber14sb"))
@@ -124,12 +151,12 @@ class ExportModule(BaseModule):
             "ligand_parameters": system.metadata.get("ligand_parameters", {}),
             "native_nucleic_topologies": system.metadata.get("native_nucleic_topologies", []),
         }
-        tw = TopologyWriter(force_field=ff_name, ff_config=ff_config)
+        tw = TopologyWriter(force_field=ff_name, ff_config=ff_config, simulation_restraints=True)
         tw.write_top(system.structure, top_path, system_name=system_name, topology=system.topology)
         log.append("Wrote topol.top")
 
         # ---- 3. Write MDP files ----
-        report_progress(0.55, "Writing the MDP protocol")
+        report_progress(0.15, "Writing the MDP protocol")
         written: list[Path] = []
         execution_hardware: dict[str, object] = {}
         if write_mdp:
@@ -145,11 +172,7 @@ class ExportModule(BaseModule):
             has_protein = bool(system.component_by_kind(ComponentKind.PROTEIN))
             has_nucleic = bool(system.component_by_kind(ComponentKind.NUCLEIC_ACID))
             lipid_ff = str(system.metadata.get("lipid_ff", "")).lower()
-            has_lipid_dihedral_restraints = has_membrane and lipid_ff not in {
-                "gaff2",
-                "lipid21",
-                "amber-mixed",
-            }
+            has_lipid_dihedral_restraints = has_membrane and tw.has_lipid_dihedrals
             # Workflow metadata, execution hardware, and per-stage MDP values
             # are separate contracts. The completed system supplies only the
             # scientific context that a browser must not be allowed to forge.
@@ -175,6 +198,7 @@ class ExportModule(BaseModule):
                 **self._scientific_geometry_context(system, has_membrane=has_membrane),
             }
             raw_sim = {**requested, **dict(sim or {})}
+            self._validate_override_keys(raw_sim)
             normalized_sim = mdp_writer.normalize_simulation_config(raw_sim, mdp_context)
             minimization = normalized_sim["minimization"]
             eq_stages = normalized_sim["eq_stages"]
@@ -183,14 +207,6 @@ class ExportModule(BaseModule):
             for stage in [*eq_stages, *prod_iters]:
                 if int(stage.get("gen_seed", -1)) == -1:
                     stage["gen_seed"] = derived_velocity_seed
-            velocity_seed = next(
-                (
-                    int(stage["gen_seed"])
-                    for stage in [*eq_stages, *prod_iters]
-                    if stage.get("enabled", True)
-                ),
-                derived_velocity_seed,
-            )
             requested_dih = eq_stages or []
             if eq_stages:
                 enabled_indices = [
@@ -226,15 +242,23 @@ class ExportModule(BaseModule):
                 prod_iters=prod_iters,
                 minimization=minimization,
             )
-            if mdp_writer.last_velocity_seed is not None:
-                velocity_seed = mdp_writer.last_velocity_seed
+            velocity_seed = mdp_writer.last_velocity_seed
             log.append(f"Wrote {len(written)} .mdp files to {MDP_DIR}/")
             from gmxbuilder.runtime.hardware import normalize_simulation_hardware
 
-            execution_hardware = normalize_simulation_hardware(config.get("execution_hardware"))
+            execution_hardware = normalize_simulation_hardware(
+                config.get("execution_hardware"), replicas=count > 1
+            )
+
+        ion_plan = None
+        if config.get("ion_restraints"):
+            from gmxbuilder.modules.export.structural_ions import apply_ion_restraints
+
+            ion_plan = apply_ion_restraints(system, config["ion_restraints"], top_path, written)
+            log.append(f"Equilibration restraints for {len(ion_plan['atoms'])} uploaded ions")
 
         # ---- 3.5 Write run script + README (one-click launcher) ----
-        report_progress(0.75, "Writing the run script")
+        report_progress(0.19, "Writing the run script")
         readme_path = output_dir / "README.txt"
         self._write_readme(
             readme_path,
@@ -246,7 +270,14 @@ class ExportModule(BaseModule):
             execution_hardware,
             velocity_seed=velocity_seed if write_mdp else None,
             build_summary=readable_summary(system),
+            count=count,
+            equilibration=equilibration,
         )
+        advice = system.metadata.get("membrane_composition_warnings") or []
+        if advice:
+            with readme_path.open("a", encoding="utf-8") as handle:
+                for item in advice:
+                    handle.write(f"\nMembrane warning: {item['message']}\n")
         log.append("Wrote README.txt")
         research_ligands = [
             name
@@ -270,7 +301,17 @@ class ExportModule(BaseModule):
             encoding="utf-8",
         )
         log.append("Wrote CITATIONS.json")
-        if write_mdp:
+        if count > 1:
+            replica_plan, extra_files = prepare_replicas(
+                output_dir,
+                written,
+                count,
+                execution_hardware,
+                atomistic=True,
+                equilibration=equilibration,
+            )
+
+        elif write_mdp:
             run_script_path = output_dir / "run_md.sh"
             self._write_run_script(
                 run_script_path,
@@ -281,33 +322,67 @@ class ExportModule(BaseModule):
             )
             log.append("Wrote run_md.sh")
 
+        if write_mdp:
+            from gmxbuilder.core.enums import ComponentKind
+
+            if system.component_by_kind(ComponentKind.SOLVENT):
+                preflight = self._preflight(
+                    output_dir,
+                    [*written, *(f for f in extra_files if f.suffix == ".mdp")],
+                )
+            else:
+                preflight = {"status": "not_run", "reason": "Dry coordinate export"}
+            message = "GROMACS input preflight: " + (
+                str(preflight["unique_inputs"]) + " distinct stage inputs passed"
+                if preflight["status"] == "passed"
+                else "NOT VERIFIED - " + preflight["reason"]
+            )
+            log.append(message)
+            with readme_path.open("a") as fp:
+                fp.write("\n" + message + "\n")
+
         # ---- 3.9 Write the replayable manifest ----
         # After every other file exists so the inventory is complete, and
         # before the archive so the manifest is inside it.
-        report_progress(0.82, "Recording how the system was built")
-        manifest_path = output_dir / "manifest.json"
+        report_progress(0.91, "Recording how the system was built")
         manifest = build_manifest(
             system,
             system_name=system_name,
             seed=int(system.metadata.get("seed", config.get("seed", 42))),
-            files=file_inventory(output_dir),
+            files=[],
         )
-        manifest["membrane_composition_warnings"] = system.metadata.get(
-            "membrane_composition_warnings", []
-        )
-        manifest_path.write_text(json.dumps(manifest, indent=2, default=str) + "\n", "utf-8")
-        log.append("Wrote manifest.json")
+        manifest["pipeline_type"] = self.pipeline_type
+        manifest["modules"]["export"] = {"write_mdp": write_mdp}
+        if write_mdp:
+            manifest["modules"]["export"]["execution_hardware"] = execution_hardware
+            manifest["provenance"]["initial_velocity_seed"] = velocity_seed
+            manifest["grompp_preflight"] = preflight
+            manifest["modules"]["simparams"] = normalized_sim
+        if replica_plan:
+            manifest["independent_replicas"] = replica_plan
+            manifest["modules"]["export"].update(
+                replica_count=count,
+                replica_equilibration=equilibration,
+            )
+        if ion_plan:
+            manifest["structural_ions"] = ion_plan
+            manifest["modules"]["export"]["ion_restraints"] = config["ion_restraints"]
+        manifest["membrane_composition_warnings"] = advice
+        if diagnostics := system.metadata.get("galactose_ring_diagnostics"):
+            manifest["galactose_ring_diagnostics"] = diagnostics
 
         # ---- 4. Write ZIP archive ----
-        report_progress(0.85, "Packing the download archive")
+        report_progress(0.95, "Packing the download archive")
         zip_path = confined_archive_path(output_dir, system_name)
         self._write_archive(
             output_dir,
             zip_path,
             written,
+            manifest=manifest,
             include_run_script=write_mdp,
+            extra_files=extra_files,
         )
-        log.append(f"Wrote {zip_path.name}")
+        log.extend(["Wrote manifest.json", f"Wrote {zip_path.name}"])
 
         return ModuleResult(
             success=True,
@@ -326,6 +401,49 @@ class ExportModule(BaseModule):
         )
 
     @staticmethod
+    def _validate_override_keys(value):
+        """Detect aliases before the stage writer combines them into a single spelling."""
+        if isinstance(value, list):
+            for item in value:
+                ExportModule._validate_override_keys(item)
+        elif isinstance(value, dict):
+            for key, items in value.items():
+                if key in ("mdp_overrides", "em_overrides") and isinstance(items, dict):
+                    names = {str(k).lower().replace("_", "-") for k in items}
+                    if len(names) != len(items):
+                        raise ModuleConfigError(f"Duplicate MDP key aliases in {key}")
+                elif isinstance(items, (list, dict)):
+                    ExportModule._validate_override_keys(items)
+
+    @staticmethod
+    def _preflight(root, mdps):
+        """Compile final inputs, including branch MDPs, without any dynamics."""
+        from gmxbuilder.modules.export.preflight import check_inputs
+        from gmxbuilder.runtime.hardware import find_gromacs_executable
+
+        executable = find_gromacs_executable()
+        if not executable:
+            return {"status": "not_run", "reason": "GROMACS executable unavailable"}
+        seen = set()
+        stages = []
+        unique = []
+        for path in mdps:
+            stage = str(path.relative_to(root))
+            stages.append(stage)
+            # Replica seed substitutions are the only permitted numeric difference.
+            content = re.sub(
+                r"(?im)^([ \t]*(?:gen|ld)[-_]seed[ \t]*=[ \t]*)[0-9]+[ \t]*$",
+                r"\g<1>1",
+                path.read_text(),
+            )
+            if content in seen:
+                continue
+            seen.add(content)
+            unique.append(stage)
+        check_inputs(root, executable, unique, atomistic=True)
+        return {"status": "passed", "unique_inputs": len(unique), "stages": stages, "maxwarn": 0}
+
+    @staticmethod
     def _clear_previous_export(output_dir: Path) -> None:
         """Remove what an earlier export left in the package root.
 
@@ -336,6 +454,7 @@ class ExportModule(BaseModule):
         ``grompp`` had actually read. Only the flat artefacts of an earlier
         export are removed -- never a subdirectory a user may have added.
         """
+        (output_dir / "replica_runner.py").unlink(missing_ok=True)
         for name in LEGACY_ROOT_ARTIFACTS:
             (output_dir / name).unlink(missing_ok=True)
         for path in output_dir.glob("*"):
@@ -425,7 +544,9 @@ class ExportModule(BaseModule):
         zip_path: Path,
         written_mdp: list[Path],
         *,
+        manifest: dict,
         include_run_script: bool,
+        extra_files=(),
     ) -> None:
         """Archive the current run manifest, never unrelated stale files."""
         topology_members = cls._topology_members(output_dir)
@@ -434,7 +555,6 @@ class ExportModule(BaseModule):
             output_dir / STRUCTURE_DIR / "input.pdb",
             output_dir / STRUCTURE_DIR / "index.ndx",
             output_dir / "README.txt",
-            output_dir / "manifest.json",
             output_dir / "CITATIONS.json",
             *topology_members,
             # Only reports beside molecule ITPs reachable from this topology.
@@ -444,12 +564,14 @@ class ExportModule(BaseModule):
                 if path.suffix == ".itp" and path.parent == (output_dir / TOPOLOGY_DIR).resolve()
             ),
             *written_mdp,
+            *extra_files,
         }
         if include_run_script:
             candidates.add(output_dir / "run_md.sh")
         members = sorted(
             path.resolve() for path in candidates if path.is_file() and not path.is_symlink()
         )
+        members.append(write_package_manifest(output_dir, manifest, members))
         zip_path.unlink(missing_ok=True)
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in members:
@@ -519,6 +641,8 @@ class ExportModule(BaseModule):
         *,
         velocity_seed: int | None = None,
         build_summary: str = "",
+        count: int = 1,
+        equilibration: str = "independent",
     ) -> None:
         """Generate a README with usage instructions and file descriptions."""
         mdp_listing = (
@@ -571,6 +695,26 @@ class ExportModule(BaseModule):
         mpi_mode = str(hardware.get("mode", "thread-mpi"))
         gpu_ids = ",".join(str(value) for value in hardware.get("gpu_ids", []))
         gpu_description = gpu_ids if hardware.get("use_gpu") else "disabled"
+        quick_start = (
+            replica_instructions(count, equilibration).rstrip()
+            if count > 1
+            else f"""  1. Make the run script executable:
+       chmod +x run_md.sh
+
+  2. Run the full simulation pipeline:
+       ./run_md.sh
+
+     An interactive terminal opens the simulation monitor. Q stops this run.
+     Position restraints reference structure/input.gro at every stage.
+     Run the script again to continue, or choose Archive & restart.
+     The generated hardware defaults can be overridden with the
+     environment variables listed below.
+
+  3. Inspect progress without starting a simulation:
+       ./run_md.sh --status
+     Or follow the production log:
+       tail -f {final_production}.log"""
+        )
         readme = f"""==================================================================
   GMXBUILDER — GROMACS Simulation Package
 ==================================================================
@@ -586,17 +730,7 @@ class ExportModule(BaseModule):
   Quick Start
 ==================================================================
 
-  1. Make the run script executable:
-       chmod +x run_md.sh
-
-  2. Run the full simulation pipeline:
-       ./run_md.sh
-
-     The generated hardware defaults can be overridden with the
-     environment variables listed below.
-
-  3. Monitor progress:
-       tail -f {final_production}.log
+{quick_start}
 
 ==================================================================
   How This System Was Built
@@ -605,7 +739,8 @@ class ExportModule(BaseModule):
 {build_summary or "  (no build record was available)"}
 
   Per-file sizes and the full machine-readable record are in
-  manifest.json, which also replays this build:
+  manifest.json. Restore the original inputs under the names recorded
+  there, beside the manifest. Replay with:
 
     gmxbuilder build -c manifest.json
 
@@ -635,7 +770,9 @@ class ExportModule(BaseModule):
                               gmxbuilder build -c manifest.json
     CITATIONS.json        — What to cite for this system
 
-==================================================================
+"""
+        if count == 1:
+            readme += f"""==================================================================
   Running Individual Stages
 ==================================================================
 
@@ -682,224 +819,9 @@ class ExportModule(BaseModule):
         _mdp_paths: list[Path],
         execution_hardware: dict[str, object] | None = None,
     ) -> None:
-        """Generate a one-click bash script.
-
-        The script runs the full workflow:
-          1. Energy minimization
-          2. Every generated equilibration stage
-          3. Every generated production iteration
-
-        Thread-MPI and external-MPI launch paths are intentionally separate:
-        ``-ntmpi`` is valid only for the thread-MPI GROMACS executable.
-        """
-        from gmxbuilder.runtime.hardware import normalize_simulation_hardware
-
-        hardware = normalize_simulation_hardware(execution_hardware)
-        gpu_ids = ",".join(str(value) for value in hardware["gpu_ids"])
-        # The launcher runs from the package root, so every path it hands
-        # GROMACS is relative to that root and the sorted layout is visible
-        # in the commands themselves.
-        gro = f"{STRUCTURE_DIR}/input.gro"
-        top = f"{TOPOLOGY_DIR}/topol.top"
-        ndx = f"{STRUCTURE_DIR}/index.ndx"
-
-        script = f"""#!/usr/bin/env bash
-# =============================================================================
-#  GMXBUILDER — One-click MD simulation script
-#  System:  {system_name}
-#  Seed:    {seed}
-#  Date:    {__import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M")}
-# =============================================================================
-#
-#  Usage:
-#    chmod +x run_md.sh
-#    ./run_md.sh
-#
-#  Environment variables (optional):
-#    CPU_THREADS=8            total CPU threads
-#    MPI_RANKS=2              MPI ranks
-#    OMP_THREADS=4            OpenMP threads per rank
-#    MPI_MODE="thread-mpi"    thread-mpi | external-mpi
-#    GPU_COUNT=1               number of selected GPUs
-#    GPU_IDS="0"              comma-separated logical GPU IDs
-#    USE_GPU=1                expose GPU_IDS to mdrun
-# =============================================================================
-
-set -euo pipefail
-
-# ---- Configuration ----
-DEFAULT_CPU_THREADS={hardware["cpu_threads"]}
-DEFAULT_MPI_RANKS={hardware["mpi_ranks"]}
-DEFAULT_GPU_COUNT={hardware["gpu_count"]}
-GMX_BIN="${{GMX_BIN:-{hardware["gmx_command"]}}}"
-MPI_MODE="${{MPI_MODE:-{hardware["mode"]}}}"
-MPI_LAUNCHER="${{MPI_LAUNCHER:-{hardware["mpi_launcher"]}}}"
-MPI_RANKS="${{MPI_RANKS:-${{NTMPI:-$DEFAULT_MPI_RANKS}}}}"
-OMP_THREADS="${{OMP_THREADS:-${{NTOMP:-}}}}"
-CPU_THREADS="${{CPU_THREADS:-}}"
-GPU_IDS="${{GPU_IDS:-{gpu_ids}}}"
-GPU_COUNT="${{GPU_COUNT:-$DEFAULT_GPU_COUNT}}"
-USE_GPU="${{USE_GPU:-{1 if hardware["use_gpu"] else 0}}}"
-PIN="${{PIN:-{hardware["pin"]}}}"
-
-if ! [[ "$MPI_RANKS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "MPI_RANKS must be a positive integer" >&2
-    exit 2
-fi
-if [ -z "$CPU_THREADS" ]; then
-    if [ -n "$OMP_THREADS" ]; then
-        CPU_THREADS=$((MPI_RANKS * OMP_THREADS))
-    else
-        CPU_THREADS=$DEFAULT_CPU_THREADS
-    fi
-fi
-if ! [[ "$CPU_THREADS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "CPU_THREADS must be a positive integer" >&2
-    exit 2
-fi
-if [ -z "$OMP_THREADS" ]; then
-    if (( CPU_THREADS % MPI_RANKS != 0 )); then
-        echo "MPI_RANKS must divide CPU_THREADS exactly" >&2
-        exit 2
-    fi
-    OMP_THREADS=$((CPU_THREADS / MPI_RANKS))
-fi
-if ! [[ "$OMP_THREADS" =~ ^[1-9][0-9]*$ ]] ||
-   (( MPI_RANKS * OMP_THREADS != CPU_THREADS )); then
-    echo "CPU_THREADS must equal MPI_RANKS times OMP_THREADS" >&2
-    exit 2
-fi
-if [[ "$MPI_MODE" != "thread-mpi" && "$MPI_MODE" != "external-mpi" ]]; then
-    echo "MPI_MODE must be thread-mpi or external-mpi" >&2
-    exit 2
-fi
-if [[ "$PIN" != "auto" && "$PIN" != "on" && "$PIN" != "off" ]]; then
-    echo "PIN must be auto, on, or off" >&2
-    exit 2
-fi
-
-MDRUN=("$GMX_BIN" mdrun -ntomp "$OMP_THREADS" -pin "$PIN")
-if [ "$MPI_MODE" = "thread-mpi" ]; then
-    MDRUN+=(-ntmpi "$MPI_RANKS")
-else
-    case "$MPI_LAUNCHER" in
-        mpirun|mpiexec)
-            MDRUN=("$MPI_LAUNCHER" -np "$MPI_RANKS" "${{MDRUN[@]}}")
-            ;;
-        srun)
-            MDRUN=(srun -n "$MPI_RANKS" "${{MDRUN[@]}}")
-            ;;
-        *)
-            echo "MPI_LAUNCHER must be mpirun, mpiexec, or srun" >&2
-            exit 2
-            ;;
-    esac
-fi
-if [ "$USE_GPU" = "1" ]; then
-    if ! [[ "$GPU_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-        echo "GPU_IDS must be a comma-separated list of logical IDs" >&2
-        exit 2
-    fi
-    if ! [[ "$GPU_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-        echo "GPU_COUNT must be a positive integer when GPU execution is enabled" >&2
-        exit 2
-    fi
-    IFS=',' read -r -a GPU_ID_ARRAY <<< "$GPU_IDS"
-    if (( ${{#GPU_ID_ARRAY[@]}} != GPU_COUNT )); then
-        echo "GPU_COUNT must equal the number of entries in GPU_IDS" >&2
-        exit 2
-    fi
-    if (( MPI_RANKS < GPU_COUNT )); then
-        echo "MPI_RANKS must be at least GPU_COUNT; one rank cannot drive multiple GPUs" >&2
-        exit 2
-    fi
-    declare -A SEEN_GPU_IDS=()
-    for GPU_ID in "${{GPU_ID_ARRAY[@]}}"; do
-        if [[ -n "${{SEEN_GPU_IDS[$GPU_ID]+x}}" ]]; then
-            echo "GPU_IDS must not contain duplicate IDs" >&2
-            exit 2
-        fi
-        SEEN_GPU_IDS[$GPU_ID]=1
-    done
-    MDRUN+=(-gpu_id "$GPU_IDS")
-elif [ "$USE_GPU" != "0" ]; then
-    echo "USE_GPU must be 0 or 1" >&2
-    exit 2
-fi
-
-TOP="${{1:-{top}}}"
-GRO="${{2:-{gro}}}"
-NDX="${{3:-{ndx}}}"
-
-echo "============================================"
-echo " GMXBUILDER — MD Simulation"
-echo " System:      {system_name}"
-echo " MPI mode:    $MPI_MODE"
-echo " CPU threads: $CPU_THREADS"
-echo " MPI ranks:   $MPI_RANKS"
-echo " OMP threads: $OMP_THREADS"
-if [ "$USE_GPU" = "1" ]; then
-    echo " GPUs:        $GPU_COUNT ($GPU_IDS)"
-else
-    echo " GPUs:        disabled"
-fi
-echo "============================================"
-echo ""
-
-# ---- Stage 0: Energy Minimisation ----
-echo "[Stage 0] Energy Minimisation (steepest descent)"
-$GMX_BIN grompp -f mdp/mini.mdp -c $GRO -r $GRO -p $TOP -o mini.tpr -po mini_out.mdp
-"${{MDRUN[@]}}" -deffnm mini -c mini.gro
-echo "  → mini.gro"
-echo ""
-
-# ---- Generated equilibration stages ----
-PREV_GRO="mini.gro"
-PREV_CPT=""
-shopt -s nullglob
-EQ_MDPS=(mdp/equili_*.mdp)
-IFS=$'\n' EQ_MDPS=($(printf '%s\n' "${{EQ_MDPS[@]}}" | sort -V)); unset IFS
-for MDP in "${{EQ_MDPS[@]}}"; do
-    STAGE=$(basename "$MDP" .mdp)
-    echo "[Equilibration] $STAGE"
-    CPT_ARGS=()
-    if [ -n "$PREV_CPT" ]; then CPT_ARGS=(-t "$PREV_CPT"); fi
-    $GMX_BIN grompp -f "$MDP" -c "$PREV_GRO" -r "$GRO" "${{CPT_ARGS[@]}}" \
-        -p "$TOP" -n "$NDX" -o "$STAGE.tpr" -po "${{STAGE}}_out.mdp"
-    "${{MDRUN[@]}}" -deffnm "$STAGE"
-    PREV_GRO="$STAGE.gro"
-    PREV_CPT="$STAGE.cpt"
-done
-
-# ---- Generated production iterations ----
-PROD_MDPS=(mdp/production*.mdp)
-IFS=$'\n' PROD_MDPS=($(printf '%s\n' "${{PROD_MDPS[@]}}" | sort -V)); unset IFS
-for MDP in "${{PROD_MDPS[@]}}"; do
-    STAGE=$(basename "$MDP" .mdp)
-    echo "[Production] $STAGE"
-    CPT_ARGS=()
-    if [ -n "$PREV_CPT" ]; then CPT_ARGS=(-t "$PREV_CPT"); fi
-    $GMX_BIN grompp -f "$MDP" -c "$PREV_GRO" "${{CPT_ARGS[@]}}" \
-        -p "$TOP" -n "$NDX" -o "$STAGE.tpr" -po "${{STAGE}}_out.mdp"
-    "${{MDRUN[@]}}" -deffnm "$STAGE"
-    PREV_GRO="$STAGE.gro"
-    PREV_CPT="$STAGE.cpt"
-done
-
-echo "============================================"
-echo " Simulation complete!"
-echo ""
-echo " Output files:"
-echo "   *.gro        — coordinates at each stage"
-echo "   *.xtc        — compressed trajectory"
-echo "   *.edr        — energy data"
-echo "   *.log        — GROMACS log"
-echo "   *.cpt        — checkpoint (for restart)"
-echo ""
-echo " To restart from a checkpoint:"
-echo "   gmx mdrun -s ${{STAGE}}.tpr -cpi ${{STAGE}}.cpt -append"
-echo "============================================"
-"""
-        path.write_text(script)
-        # Make executable
-        path.chmod(0o755)
+        write_single_script(
+            path,
+            [(p.stem, p.name) for p in _mdp_paths],
+            execution_hardware,
+            atomistic=True,
+        )

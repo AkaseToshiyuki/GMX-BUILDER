@@ -6,6 +6,9 @@ water molecules.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from math import ceil
+
 import numpy as np
 
 from gmxbuilder.core.chemistry import WATER_VOLUME_NM3
@@ -15,18 +18,70 @@ from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.geometry.overlap import find_overlapping_atoms
+from gmxbuilder.geometry.periodic import wrap_periodic_coordinates
+from gmxbuilder.io.mdp import _nonbond_defaults
 from gmxbuilder.modules import register_module
+from gmxbuilder.modules.solvation.layer_padding import LAYER_KEYS, layer_padding
 from gmxbuilder.modules.solvation.membrane_exclusion import (
     GRO_ROUNDING_GUARD_NM,
     SURFACE_MARGIN_NM,
     assert_membrane_water_free,
     atoms_in_membrane,
+    membrane_slab,
 )
 from gmxbuilder.modules.solvation.water_models import WaterRegistry
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
 
 # Approximate volume per water molecule (nm^3)
 _WATER_VOLUME_PER_MOLECULE = WATER_VOLUME_NM3
+
+
+@dataclass(frozen=True)
+class MembranePadding:
+    lower: float
+    upper: float
+    lower_protrusion: float
+    upper_protrusion: float
+    cutoff: float
+
+    @property
+    def protrusion(self):
+        return max(self.lower_protrusion, self.upper_protrusion)
+
+    def side_metrics(self):
+        return {
+            side: {
+                "minimum_nm": max(1.0, ceil((extent + self.cutoff - 1e-9) * 10) / 10),
+                "protrusion_nm": extent,
+                "cutoff_nm": self.cutoff,
+            }
+            for side, extent in (("lower", self.lower_protrusion), ("upper", self.upper_protrusion))
+        }
+
+    @property
+    def web_minimum(self) -> float:
+        """Round up to the form's 0.1 nm step with the exporter's tolerance."""
+        return ceil((self.protrusion + self.cutoff - 1e-9) * 10) / 10
+
+    def metrics(self) -> dict[str, float]:
+        return {
+            "minimum_nm": self.web_minimum,
+            "protrusion_nm": self.protrusion,
+            "cutoff_nm": self.cutoff,
+        }
+
+
+def membrane_z_padding(system: System) -> MembranePadding:
+    """Size both water layers from the dry checkpoint, before any translation."""
+    lower, upper, _ = membrane_slab(system)
+    # Lipid atoms are inside [lower, upper] by definition. Including them
+    # gives zero protrusion for a pure bilayer or a fully embedded solute.
+    z = system.coordinates[:, 2]
+    defaults = _nonbond_defaults(system.metadata)
+    cutoff = max(float(defaults[key]) for key in ("rlist", "rvdw", "rcoulomb"))
+    return MembranePadding(
+        lower, upper, max(lower - float(z.min()), 0.0), max(float(z.max()) - upper, 0.0), cutoff
+    )
 
 
 @register_module
@@ -74,6 +129,7 @@ class SolvationBuilder(BaseModule):
             {
                 "water_model",
                 "box_padding",
+                *LAYER_KEYS,
                 "overlap_scale",
                 "box_size",
                 "remove_overlap",
@@ -81,6 +137,7 @@ class SolvationBuilder(BaseModule):
                 "seed",
             },
         )
+        layer_padding(config, maximum=20)
         water_model = str(config.get("water_model", "tip3p")).strip().lower()
         try:
             WaterRegistry.get(water_model)
@@ -146,7 +203,11 @@ class SolvationBuilder(BaseModule):
         membrane_comps = system.component_by_kind(ComponentKind.MEMBRANE)
         membrane_box_set = bool(membrane_comps)
 
+        layers = layer_padding(config, maximum=20)
+        if layers and not membrane_box_set:
+            raise ModuleConfigError("Separate water layers require a bilayer.")
         if membrane_box_set:
+            lower_pad, upper_pad = layers or (box_padding, box_padding)
             # XY comes from the membrane checkpoint.  Z padding is measured
             # from the two outer lipid molecular surfaces,
             # not from an asymmetric protein/solute bounding box.
@@ -155,17 +216,40 @@ class SolvationBuilder(BaseModule):
                 raise ModuleConfigError("Membrane checkpoint has invalid box dimensions")
             box_x, box_y = map(float, existing_dims[:2])
 
-            membrane_coords = np.concatenate(
-                [coords[component.atom_indices] for component in membrane_comps]
-            )
-            membrane_mid_z = float(
-                (membrane_coords[:, 2].min() + membrane_coords[:, 2].max()) / 2.0
-            )
-            interface_lower = float(membrane_coords[:, 2].min())
-            interface_upper = float(membrane_coords[:, 2].max())
-            interface_thickness = interface_upper - interface_lower
-            if not np.isfinite(interface_thickness) or interface_thickness <= 0.0:
+            padding = membrane_z_padding(system)
+            membrane_mid_z = (padding.lower + padding.upper) / 2.0
+            interface_thickness = padding.upper - padding.lower
+            if interface_thickness <= 0.0:
                 raise ModuleConfigError("Membrane checkpoint has invalid lipid Z surfaces")
+            clearances = dict(
+                lower=lower_pad - padding.lower_protrusion,
+                upper=upper_pad - padding.upper_protrusion,
+            )
+            clearance = min(clearances.values())
+            if layers:
+                for side, gap in clearances.items():
+                    if gap + 1e-9 < padding.cutoff:
+                        required = padding.side_metrics()[side]["minimum_nm"]
+                        raise ModuleConfigError(
+                            f"The {side} water layer leaves {gap:.3f} nm clearance. "
+                            f"The {padding.cutoff:.3f} nm cutoff requires at least "
+                            f"{required:.1f} nm "
+                            f"of padding on the {side} side."
+                        )
+            if clearance + 1e-9 < padding.cutoff:
+                remedy = (
+                    f"Increase Z Padding to at least {padding.web_minimum:.1f} nm "
+                    "and check solvation again."
+                    if padding.web_minimum <= 20
+                    else f"The required Z Padding ({padding.web_minimum:.1f} nm) exceeds "
+                    "the 20 nm limit. Review the structure and orientation."
+                )
+                raise ModuleConfigError(
+                    f"Z Padding of {box_padding:g} nm leaves {clearance:.3f} nm of clearance "
+                    f"at the nearest Z box face. The solute protrudes {padding.protrusion:.3f} nm "
+                    f"beyond the lipid surface and the default cutoff requires "
+                    f"{padding.cutoff:.3f} nm of clearance. {remedy}"
+                )
 
             cmin = coords.min(axis=0)
             cmax = coords.max(axis=0)
@@ -173,20 +257,7 @@ class SolvationBuilder(BaseModule):
             for component in membrane_comps:
                 nonmembrane_mask[component.atom_indices] = False
             nonmembrane_z = coords[nonmembrane_mask, 2]
-            required_padding = max(
-                interface_lower - float(nonmembrane_z.min()) if len(nonmembrane_z) else 0.0,
-                float(nonmembrane_z.max()) - interface_upper if len(nonmembrane_z) else 0.0,
-                0.0,
-            )
-            if box_padding + 1e-6 < required_padding:
-                raise ModuleConfigError(
-                    f"Z Padding is measured from the lipid-water interfaces, but "
-                    f"the protein/solute extends {required_padding:.2f} nm beyond an "
-                    f"interface. Increase Z Padding to at least "
-                    f"{required_padding:.2f} nm to keep every atom inside the box"
-                )
-
-            box_z = interface_thickness + 2.0 * box_padding
+            box_z = interface_thickness + (lower_pad + upper_pad)
             solute_z_image_gap = (
                 box_z - float(np.ptp(nonmembrane_z)) if len(nonmembrane_z) else None
             )
@@ -197,8 +268,7 @@ class SolvationBuilder(BaseModule):
                 )
             box_dims = np.array([box_x, box_y, box_z])
             box_vectors = np.diag(box_dims)
-            # Shift the membrane midplane to the box centre.  Protein
-            # asymmetry must never change the two requested solvent layers.
+            # Translate the entire dry structure together, preserving the checked pose.
             if len(coords) > 0:
                 # Whole lipids may extend across XY periodic boundaries.
                 # Their raw bounds must not move an already centred solute.
@@ -210,7 +280,7 @@ class SolvationBuilder(BaseModule):
                     [
                         box_x / 2.0 - centre_xy[0],
                         box_y / 2.0 - centre_xy[1],
-                        box_z / 2.0 - membrane_mid_z,
+                        lower_pad - padding.lower if layers else box_z / 2.0 - membrane_mid_z,
                     ]
                 )
                 system.structure.translate(shift)
@@ -220,7 +290,7 @@ class SolvationBuilder(BaseModule):
             log.append(
                 f"Solvation box: {box_x:.1f}×{box_y:.1f}×{box_z:.1f} nm "
                 f"(XY from membrane, lipid Z span {interface_thickness:.2f} "
-                f"+ 2×{box_padding:.1f} nm interface padding)"
+                f"+ {lower_pad:g} lower + {upper_pad:g} upper nm interface padding)"
             )
         elif len(coords) == 0:
             # Empty system — use explicit box_size or existing dimensions
@@ -349,7 +419,7 @@ class SolvationBuilder(BaseModule):
         # disabled. Remove whole molecules if any site enters the lipid slab.
         slab_removed = 0
         if membrane_box_set and n_molecules:
-            slab = (box_padding, box_padding + interface_thickness, box_dims[2])
+            slab = (lower_pad, lower_pad + interface_thickness, box_dims[2])
             excluded = (
                 atoms_in_membrane(
                     water_coords, slab, margin_nm=SURFACE_MARGIN_NM + GRO_ROUNDING_GUARD_NM
@@ -367,39 +437,41 @@ class SolvationBuilder(BaseModule):
                 "(all XY positions, including pores; construction-only exclusion)"
             )
 
+        water_coords, water_contacts = self._repair_water_contacts(
+            water_coords, water_model.n_atoms, box_dims
+        )
+        n_molecules = len(water_coords) // water_model.n_atoms
+        if water_contacts["removed_molecules"]:
+            log.append(
+                f"Removed {water_contacts['removed_molecules']} whole water molecules "
+                "to resolve periodic water-water contacts"
+            )
+
         # ---- 4. Build water Structure ----
         report_progress(0.8, "Building the solvent structure")
         n_water_atoms = len(water_coords)
-        atom_names = []
-        resnames = []
-        resids = []
-        elements = []
-
-        for m in range(n_molecules):
-            for a in range(water_model.n_atoms):
-                atom_names.append(water_model.atom_names[a])
-                resnames.append("SOL")
-                resids.append(m + 1)
-                # Derive element from atom name: "OW"→"O", "HW1"→"H", "MW"→""
-                aname = water_model.atom_names[a]
-                if aname.startswith("O"):
-                    elem = "O"
-                elif aname.startswith("H"):
-                    elem = "H"
-                elif aname.upper().startswith("M") and "W" in aname.upper():
-                    elem = ""  # virtual site — no real element
-                else:
-                    # Strip digits for multi-letter elements (e.g. "Na1"→"Na")
-                    elem = "".join(ch for ch in aname if not ch.isdigit())
-                elements.append(elem)
+        site_names = (
+            [water_model.atom_names[i] for i in range(water_model.n_atoms)] if n_molecules else []
+        )
+        site_elements = []
+        for name in site_names:
+            if name.startswith("O"):
+                element = "O"
+            elif name.startswith("H"):
+                element = "H"
+            elif name.upper().startswith("M") and "W" in name.upper():
+                element = ""  # virtual site
+            else:
+                element = "".join(ch for ch in name if not ch.isdigit())
+            site_elements.append(element)
 
         water_structure = Structure(
             coordinates=water_coords,
             box_vectors=box_vectors,
-            atom_names=atom_names,
-            resnames=resnames,
-            resids=resids,
-            elements=elements,
+            atom_names=site_names * n_molecules,
+            resnames=["SOL"] * n_water_atoms,
+            resids=np.repeat(np.arange(1, n_molecules + 1), water_model.n_atoms).tolist(),
+            elements=site_elements * n_molecules,
         )
 
         water_system = System(structure=water_structure)
@@ -428,9 +500,14 @@ class SolvationBuilder(BaseModule):
         merged.metadata["solvation"] = {
             "water_model": water_model_name,
             "n_molecules": int(n_molecules),
-            "box_padding": box_padding,
+            **(
+                dict(zip(LAYER_KEYS, layers, strict=True))
+                if layers
+                else {"box_padding": box_padding}
+            ),
             "overlap_scale": overlap_scale,
             "box_dimensions_nm": box_dims.tolist(),
+            "water_contacts": water_contacts,
         }
         if membrane_box_set:
             merged.metadata["solvation"]["membrane_water_exclusion"] = {
@@ -438,9 +515,12 @@ class SolvationBuilder(BaseModule):
                 "removed_molecules": slab_removed,
             }
             merged.metadata["solvation"]["membrane_interface_z_nm"] = [
-                box_padding,
-                box_padding + interface_thickness,
+                lower_pad,
+                lower_pad + interface_thickness,
             ]
+            merged.metadata["solvation"]["z_face_clearances_nm"] = clearances
+            merged.metadata["solvation"]["z_face_clearance_nm"] = clearance
+            merged.metadata["solvation"]["z_padding"] = padding.metrics()
             merged.metadata["solvation"]["solute_z_envelope_image_gap_nm"] = solute_z_image_gap
             if solute_z_image_gap is not None:
                 log.append(
@@ -456,6 +536,36 @@ class SolvationBuilder(BaseModule):
             system=merged,
             log=log,
         )
+
+    @staticmethod
+    def _repair_water_contacts(coords, sites, box):
+        """Resolve oxygen clashes after fitting a water lattice to its final box.
+
+        Preserve whole water molecules. Greedy removal in descending conflict
+        degree covers all close pairs while retaining non-conflicting neighbours.
+        The oxygen is the first site in each supported explicit water model.
+        """
+        from scipy.spatial import cKDTree
+
+        molecules = coords.reshape(-1, sites, 3)
+        oxygen = wrap_periodic_coordinates(molecules[:, 0], box)
+        # Rounding two GRO coordinates can shorten a 3-D minimum-image
+        # separation by sqrt(3) * 0.001 nm, plus rounding of the box.
+        threshold = 0.24 + 0.002
+        pairs = cKDTree(oxygen, boxsize=box).query_pairs(threshold, output_type="ndarray")
+        neighbours = {}
+        for i, j in pairs:
+            neighbours.setdefault(i, []).append(j)
+            neighbours.setdefault(j, []).append(i)
+        keep = np.ones(len(oxygen), dtype=bool)
+        for i in sorted(neighbours, key=lambda index: (-len(neighbours[index]), index)):
+            if any(keep[j] for j in neighbours[i]):
+                keep[i] = False
+        return molecules[keep].reshape(-1, 3), {
+            "initial_pairs": len(pairs),
+            "removed_molecules": int(np.sum(~keep)),
+            "oxygen_clearance_nm": threshold,
+        }
 
     def _generate_water_grid(
         self,

@@ -191,7 +191,7 @@ def test_admission_only_policy_compatibility_is_exact_and_file_scoped(tmp_path):
     assert provenance._implementation_hash(changed, relative) != expected
 
 
-def test_timestamp_only_gaff_compatibility_preserves_exact_parameter_identity(tmp_path):
+def test_ligand_only_gaff_changes_preserve_exact_lipid_parameter_identity(tmp_path):
     import hashlib
 
     from gmxbuilder.modules.membrane import parameter_provenance as provenance
@@ -199,14 +199,26 @@ def test_timestamp_only_gaff_compatibility_preserves_exact_parameter_identity(tm
     relative = "modules/forcefield/gaff_backend.py"
     source = Path(provenance.__file__).resolve().parents[2] / relative
     expected = "6a4ee9aa3953a370d5fe24482d331823a1b9d5effa0eb03cd2f2dc9937653ab5"
-    # Reconstruct the immutable pre-fix source: only the equivalent UTC spelling
-    # may differ. Parameter construction must not change under this alias.
+    # Byte-pin the shared code and lipid path (including the cache reader)
+    # against the historical 6a4ee9aa source, independently of the compatibility
+    # table. Only the UTC spelling is normalized. The full-file guard below
+    # still invalidates *any* unreviewed edit, even a ligand-only change.
     historical = (
         source.read_text()
         .replace("from datetime import datetime, timezone", "from datetime import UTC, datetime")
         .replace("datetime.now(timezone.utc)", "datetime.now(UTC)")
     )
-    assert hashlib.sha256(historical.encode()).hexdigest() == expected
+    sections = [
+        ("DEFAULT_GAFF_ENV =", "@dataclass(frozen=True)\nclass GAFFChargeSuggestion"),
+        ("def _bounded_atom_indices(", "def estimate_gaff_net_charge("),
+        ("def _safe_name(", "def _molecule_cache_target("),
+    ]
+    shared = "".join(
+        historical[historical.index(start) : historical.index(end)] for start, end in sections
+    )
+    assert hashlib.sha256(shared.encode()).hexdigest() == (
+        "268d22c32c0b0fb65f3623bae7c6effab74b2530d3725fb6d51ee51a5c7baf8a"
+    )
     assert provenance._implementation_hash(source, relative) == expected
     assert provenance._implementation_hash(source, "io/top.py") == provenance.file_hash(source)
     changed = tmp_path / "gaff_backend.py"

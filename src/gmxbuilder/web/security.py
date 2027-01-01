@@ -122,13 +122,14 @@ class SecurityConfig:
             errors.append("GMXBUILDER_AUTH_USER and GMXBUILDER_AUTH_PASSWORD must be set together")
 
         if mode in {"public", "public-anonymous"}:
-            if mode == "public" and not (
-                (auth_user and len(auth_password) >= 16) or len(access_token) >= 32
-            ):
+            if mode == "public" and not auth_user and not access_token:
+                errors.append("public mode requires a Basic password or GMXBUILDER_ACCESS_TOKEN")
+            if auth_user and len(auth_password) < 16:
                 errors.append(
-                    "public mode requires a Basic password of at least 16 characters "
-                    "or GMXBUILDER_ACCESS_TOKEN of at least 32 characters"
+                    "public Basic authentication requires a password of at least 16 characters"
                 )
+            if access_token and len(access_token) < 32:
+                errors.append("public access tokens must be at least 32 characters")
             if not trusted:
                 errors.append(
                     "public mode requires GMXBUILDER_TRUSTED_PROXIES for the TLS reverse proxy"
@@ -357,7 +358,7 @@ def _basic_credentials(header: str) -> tuple[str, str] | None:
     if not header.lower().startswith("basic "):
         return None
     try:
-        decoded = base64.b64decode(header.split(None, 1)[1], validate=True).decode("utf-8")
+        decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
         return tuple(decoded.split(":", 1)) if ":" in decoded else None
     except (ValueError, UnicodeDecodeError):
         return None
@@ -367,23 +368,43 @@ def request_authenticated(request: Request, config: SecurityConfig) -> bool:
     authorization = request.headers.get("Authorization", "")
     basic = _basic_credentials(authorization)
     if basic and config.auth_user and config.auth_password:
-        return secrets.compare_digest(basic[0], config.auth_user) and secrets.compare_digest(
-            basic[1], config.auth_password
-        )
+        return secrets.compare_digest(
+            basic[0].encode(), config.auth_user.encode()
+        ) and secrets.compare_digest(basic[1].encode(), config.auth_password.encode())
 
     supplied_token = ""
     if authorization.lower().startswith("bearer "):
-        supplied_token = authorization.split(None, 1)[1]
+        supplied_token = authorization[7:].strip()
     elif request.headers.get("X-GMXBUILDER-Token"):
         supplied_token = request.headers["X-GMXBUILDER-Token"]
     return bool(
         config.access_token
         and supplied_token
-        and secrets.compare_digest(config.access_token, supplied_token)
+        and secrets.compare_digest(config.access_token.encode(), supplied_token.encode())
     )
 
 
-def apply_security_headers(response: Response, *, public_mode: bool = False) -> Response:
+def private_api_request(method: str, path: str) -> bool:
+    if not path.startswith("/api/"):
+        return False
+    endpoint = path.split("/", 3)[2]
+    return method in _UNSAFE_METHODS or endpoint in {
+        "tasks",
+        "task",
+        "operations",
+        "status",
+        "download",
+        "step",
+        "steps",
+        "build",
+        "propka-status",
+        "ligand-prep",
+    }
+
+
+def apply_security_headers(
+    response: Response, *, public_mode: bool = False, private_data: bool = False
+) -> Response:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
@@ -395,12 +416,45 @@ def apply_security_headers(response: Response, *, public_mode: bool = False) -> 
         "font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; "
         "frame-ancestors 'none'",
     )
+    if private_data:
+        response.headers["Cache-Control"] = "no-store"
     if public_mode:
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
         )
         response.headers.setdefault("Cache-Control", "no-store")
     return response
+
+
+_SQLITE_WAIT_SECONDS = 0.25
+
+
+def _database_busy(exc: sqlite3.Error) -> bool:
+    # Extended result codes retain the primary error in the low byte.
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
+def _enable_wal(connection: sqlite3.Connection) -> None:
+    # Concurrent first opens can fail the journal lock upgrade immediately
+    # without calling SQLite's busy handler. Only repeat this idempotent
+    # pragma, before any migration or request transaction has started.
+    deadline = time.monotonic() + _SQLITE_WAIT_SECONDS
+    while True:
+        try:
+            connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            return
+        except sqlite3.OperationalError as exc:
+            remaining = deadline - time.monotonic()
+            if not _database_busy(exc) or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+
+
+class RateLimitBusy(Exception):
+    """The durable budget could not be checked within the contention limit."""
 
 
 class DurableRateLimiter:
@@ -417,30 +471,68 @@ class DurableRateLimiter:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        self._init_lock = threading.Lock()
-        self._initialized = False
+        # Serialize the entire read/check/write transaction. Closing the last
+        # WAL handle on every request races the next writer during checkpoint.
+        self._lock = threading.Lock()
+        self._connection: sqlite3.Connection | None = None
+        self._identity: tuple[int, int] | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._disconnect()
+
+    def _disconnect(self) -> None:
+        connection, self._connection = self._connection, None
+        self._identity = None
+        if connection is not None:
+            connection.close()
+
+    def _file_identity(self) -> tuple[int, int]:
+        stat = self.path.stat()
+        return stat.st_dev, stat.st_ino
 
     def _connect(self) -> sqlite3.Connection:
+        if self._connection is not None:
+            try:
+                if self._identity == self._file_identity():
+                    return self._connection
+            except FileNotFoundError:
+                pass
+            self._disconnect()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        connection = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
-        if not self._initialized:
-            with self._init_lock:
-                if not self._initialized:
-                    connection.execute("PRAGMA journal_mode=WAL")
-                    connection.execute("PRAGMA synchronous=NORMAL")
-                    connection.execute(
-                        "CREATE TABLE IF NOT EXISTS rate_hits ("
-                        "client_hash TEXT NOT NULL, bucket TEXT NOT NULL, ts REAL NOT NULL)"
-                    )
-                    connection.execute(
-                        "CREATE INDEX IF NOT EXISTS rate_hits_lookup "
-                        "ON rate_hits(client_hash, bucket, ts)"
-                    )
-                    self._initialized = True
+        connection = sqlite3.connect(
+            self.path, timeout=_SQLITE_WAIT_SECONDS, isolation_level=None, check_same_thread=False
+        )
         try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+            identity = self._file_identity()
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+            _enable_wal(connection)
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS rate_hits ("
+                "client_hash TEXT NOT NULL, bucket TEXT NOT NULL, ts REAL NOT NULL)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS rate_hits_lookup ON rate_hits(client_hash, bucket, ts)"
+            )
+            # API budgets retain at most an hour. Store the deadline of
+            # each new hit so longer custom windows are preserved too.
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(rate_hits)")}
+            if "expires" not in columns:
+                connection.execute("ALTER TABLE rate_hits ADD COLUMN expires REAL")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS rate_hits_expiry "
+                "ON rate_hits(COALESCE(expires, ts + 3600))"
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.close()
+            raise
+        self._identity = identity
+        self._connection = connection
         return connection
 
     def allow(
@@ -451,39 +543,61 @@ class DurableRateLimiter:
         window_seconds: float,
         *,
         now: float | None = None,
+        record: bool = True,
+    ) -> tuple[bool, int]:
+        if not self._lock.acquire(timeout=0.35):
+            raise RateLimitBusy
+        try:
+            connection = self._connect()
+            return self._transaction(connection, client, bucket, limit, window_seconds, now, record)
+        except sqlite3.Error as exc:
+            # Drop any unfinished transaction, including after a failed COMMIT.
+            # Never replay an uncertain write or grant access without a check.
+            self._disconnect()
+            if _database_busy(exc):
+                raise RateLimitBusy from exc
+            raise
+        except BaseException:
+            self._disconnect()
+            raise
+        finally:
+            self._lock.release()
+
+    @staticmethod
+    def _transaction(
+        connection: sqlite3.Connection,
+        client: str,
+        bucket: str,
+        limit: int,
+        window_seconds: float,
+        now: float | None,
+        record: bool,
     ) -> tuple[bool, int]:
         now = time.time() if now is None else float(now)
         threshold = now - window_seconds
         client_hash = hashlib.sha256(client.encode("utf-8")).hexdigest()
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        connection.execute("BEGIN IMMEDIATE" if record else "BEGIN")
+        if record:
             connection.execute(
-                "DELETE FROM rate_hits WHERE client_hash=? AND bucket=? AND ts<=?",
-                (client_hash, bucket, threshold),
+                "DELETE FROM rate_hits WHERE rowid IN ("
+                "SELECT rowid FROM rate_hits WHERE COALESCE(expires, ts + 3600)<=? "
+                "ORDER BY COALESCE(expires, ts + 3600) LIMIT 128)",
+                (now,),
             )
-            row = connection.execute(
-                "SELECT COUNT(*), MIN(ts) FROM rate_hits WHERE client_hash=? AND bucket=?",
-                (client_hash, bucket),
-            ).fetchone()
-            count = int(row[0] or 0)
-            oldest = float(row[1] or now)
-            if limit <= 0 or count >= limit:
-                connection.execute("COMMIT")
-                retry_after = max(1, int(oldest + window_seconds - now + 0.999))
-                return False, retry_after
-            connection.execute(
-                "INSERT INTO rate_hits(client_hash, bucket, ts) VALUES (?, ?, ?)",
-                (client_hash, bucket, now),
-            )
+        row = connection.execute(
+            "SELECT COUNT(*), MIN(ts) FROM rate_hits WHERE client_hash=? AND bucket=? AND ts>?",
+            (client_hash, bucket, threshold),
+        ).fetchone()
+        count = int(row[0] or 0)
+        oldest = float(row[1] or now)
+        if limit <= 0 or count >= limit:
             connection.execute("COMMIT")
-            return True, 0
-        except Exception:
-            if connection.in_transaction:
-                try:
-                    connection.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass  # Preserve the original database error.
-            raise
-        finally:
-            connection.close()
+            retry_after = max(1, int(oldest + window_seconds - now + 0.999))
+            return False, retry_after
+        if record:
+            connection.execute(
+                "INSERT INTO rate_hits(client_hash, bucket, ts, expires) VALUES (?, ?, ?, ?)",
+                (client_hash, bucket, now, now + window_seconds),
+            )
+        connection.execute("COMMIT")
+        return True, 0

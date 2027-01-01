@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import pytest
 
+from gmxbuilder.core.chemistry import PROTEIN_RESNAMES
 from gmxbuilder.modules.modifications.protonation import (
     assign_all_protonations,
     assign_protonation,
@@ -28,6 +29,16 @@ FORCE_FIELDS = ("amber14sb", "charmm36m")
 
 # --------------------------------------------------------------------------
 # Against the force fields themselves
+
+
+@pytest.mark.parametrize("force_field", ["amber14sb", "charmm36", "charmm36m", "oplsaa"])
+def test_offered_protonation_states_remain_protein_residues(force_field):
+    names = {
+        state.residue_name
+        for states in get_titratable_residues(force_field).values()
+        for state in states
+    }
+    assert names <= PROTEIN_RESNAMES
 
 
 @pytest.mark.parametrize("force_field", FORCE_FIELDS)

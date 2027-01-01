@@ -4,23 +4,31 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | 1.0.0 |
-| 适用软件 | GMXBUILDER 1.0.0 |
+| 文档版本 | 1.0.50 |
+| 适用软件 | GMXBUILDER 1.0.50 |
 | 编写人 | Haochen Yang |
-| 发布日期 | 2026-10-08 |
-| 文档状态 | 正式发布 |
+| 发布日期 | 2027-01-01 |
+| 文档状态 | 公开版手册 |
 
 ## 变更日志
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| 1.0.50 | 2026-12-26 | 更新 CHARMM 糖脂的起始构象抽样，暂缓当前 MGDG 库的新构建，保留来源可核对的旧清单回放。 |
+| 1.0.49 | 2026-12-26 | 应用和安装器要求 Python 3.13 或更高版本，CI 统一使用 Python 3.13。 |
+| 1.0.48 | 2026-12-26 | 修正蛋白拓扑与化学状态，保持任务确认和导出一致，完善重建、安装与队列恢复。 |
+| 1.0.47 | 2026-12-24 | 工程导出按 CPU 配额并行预检，实时显示通过组数。 |
+| 1.0.46 | 2026-12-21 | 增加逐链穿膜、带电侧链深度检查、跨膜拓扑约束与分侧水层。 |
+| 1.0.45 | 2026-12-20 | 修正不对称蛋白的自动插膜深度和盒高预览。 |
+| 1.0.44 | 2026-12-17 | 首页增加手册入口，默认英文，可切换简体中文，精简各流程的操作说明 |
+| 1.0.43 | 2026-12-17 | 新增随服务提供的双语手册，更新跨膜定位、构建与 API 示例 |
 | 1.0.0 | 2026-10-08 | 正式版；更新 V4 脂质库、五类工作流、异步 API、最终结构确认、安装要求与输出目录 |
-
-本手册对应软件 1.0.0。V4 脂质库包含 37 个已验收组合、134,000 个初始化构象，另附 67 份 GAFF2/AM1-BCC 参数缓存。参数缓存不等于构象验收，初始化可用也不等于膜体系已达平衡。完整组合见[发布支持清单](release-support.zh-CN.md)。
 
 ## 1. 认识 GMXBUILDER
 
 GMXBUILDER 为 GROMACS 准备膜蛋白、纯脂质双分子层和溶液相体系。网页、CLI 和 HTTP API 共用同一套模块与验证规则。
+
+在首页的 GitHub 链接左侧点击 Documentation 可打开英文手册。点击页头的“简体中文”切换到本页，或直接访问 `/docs?lang=zh-CN`。V4 脂质库的可用组合以当前安装的查询结果为准。
 
 ### 1.1 可用工作流
 
@@ -32,7 +40,7 @@ GMXBUILDER 为 GROMACS 准备膜蛋白、纯脂质双分子层和溶液相体系
 | Martini 3 Bilayer Builder | 按明确叶片数量和组分构建平面膜或蛋白–膜粗粒化体系 |
 | Martini 3 Solvent Builder | 构建标准蛋白水相粗粒化体系 |
 
-页面显示但灰色禁用的工作流不属于当前可用能力。以主页和 `GET /api/task-types` 的运行时结果为准。
+可在主页或通过 `GET /api/task-types` 查看当前安装已启用的工作流。
 
 ### 1.2 Check、Viewer 和 Build
 
@@ -40,29 +48,29 @@ GMXBUILDER 为 GROMACS 准备膜蛋白、纯脂质双分子层和溶液相体系
 
 原子级湿体系最终 Build 读取 Ion Check 的坐标；干纯膜读取 Membrane Check 的坐标。Martini 3 读取用户已经在 Final Structure Review Viewer 中确认的 `cg_system` 检查点。Build 不会重新运行结构处理、定向、铺膜、加水或离子放置，只完成拓扑、索引、MDP、运行脚本和 ZIP 打包。因此 Check 后 Viewer 和下载包共享同一坐标来源。
 
-### 1.3 科学边界
+### 1.3 模拟前检查
 
-1. 力场必须属于明确兼容的同一参数家族，不能因为文件能 include 就任意混用。
+1. 选择同一参数家族内相互兼容的力场。
 2. 自动质子化、净电荷建议、蛋白朝向和默认 MDP 都需要结合研究体系复核。
-3. “构建成功”表示体系可进入最小化和平衡，不表示已经完成生产级平衡或采样。
-4. 不支持或不完整的脂质、修饰、配体参数会明确报错或禁用，不会静默忽略。
+3. 构建完成后，先进行能量最小化，再按阶段平衡体系。
+4. 遇到禁用项或参数缺失提示时，按提示核对脂质、修饰和配体。
 
-以下两条边界会在构建过程中主动报告，而不是留待事后发现。
+构建时，程序会根据 pH 和所选力场检查游离端基及水模型。
 
 #### 1.3.1 游离蛋白端基
 
-未封端的端基按标准带电模板 NH3+ / COO− 构建，未实现中性端基微观状态。边界由模型 pKa 推导而来，而非人为选定：pH 4.45–7.05 之间两种标准态占比均不低于 90%，构建静默通过；pH 3.50–8.00 之间标准态仍是多数物种，构建继续并报告实际占比——因为分子动力学必须为每个可滴定基团指定一个离散状态，惯例是指定优势态；超出 pKa 之后标准带电态成为少数物种，构建中止。
+游离端基使用 NH3+ 和 COO− 带电模板。程序根据模型 pKa 估算占比。在 pH 4.45–7.05 范围内，两种标准态的占比均至少为 90%。在 pH 3.50–8.00 范围内的其余区间，构建继续并报告占比。超出该范围时，构建中止。
 
-模型 pKa 是构建策略的近似输入，不是特定蛋白端基的实验测量。ACE/FOR/NME 会改变分子化学身份，只应在实验构建体或建模目标需要相应封端时选择。封端不是绕过未支持 pH 或中性游离端基状态的通用办法。
+ACE、FOR 和 NME 封端会改变分子化学身份。请根据实验构建体或建模目标选择。当前仅支持带电游离端基。
 
 #### 1.3.2 水模型
 
-力场与水模型的组合在使用前会被分级。仅仅"文件存在"而非力场默认、也未被回归测试覆盖的组合，会被判定为 expert-unvalidated，需显式设置 `allow_unvalidated_water_model: true` 才能继续。分级结果及其策略版本会写入导出的体系元数据。
+构建器会检查力场与水模型的组合。对于仅随力场提供、缺少回归验证的非默认组合，程序会标记为 expert-unvalidated。确认组合适用后，显式设置 `allow_unvalidated_water_model: true` 才可继续。导出元数据会记录分级结果和策略版本。
 
 
 ### 1.4 支持的输入边界
 
-以下是当前构建实现的边界，不是对科学有效性的判断。超出时会报错并指出具体数值。
+输入超出下列限值时，构建器会报告具体数值。
 
 | 输入项 | 边界 |
 |---|---|
@@ -73,30 +81,45 @@ GMXBUILDER 为 GROMACS 准备膜蛋白、纯脂质双分子层和溶液相体系
 | GAFF2 或 CGenFF 配体原子数 | 2048 |
 | 上传结构 | 32 MB，250000 原子（见下） |
 
-上传限制可通过环境变量调整，超出硬上限时会**钳到上限**而不是静默回落到默认值：请求高于上限则取上限，低于下限则取下限，两种情况都会写入服务日志。
+可通过环境变量调整上传限制。程序将超出范围的设置调整到最近的允许值，并在服务日志中记录调整结果。
+
+### 随包脂质和在线可用范围
+
+1.0.50 随包提供 31 个脂质与后端组合，共 123,720 个初始化构象。另附 67 份 GAFF2 参数缓存。混合膜需逐一核对各组分。运行 `gmxbuilder lipid-library status` 或查看所用服务的 V4 列表，确认当前可用的组合。下述糖脂需要另行安装经审核的库。
+
+### 糖脂起始构象
+
+当前 CHARMM36 和 CHARMM36m 库共用糖脂构象。新构建可抽取 2,371 份 DGDG 构象，另有 69 份因糖环构象不适合作为起点而隔离。MGDG 排除 64 份反向椅式后，第一副本下叶尾链端距的变化超过原有验收限值，当前两套库的 MGDG 均暂缓用于新构建。原始文件保持不变。
+
+使用 `gmxbuilder build -c manifest.json` 回放记录有糖环来源的历史工程。旧抽样路径可能重现不适合初始化的糖环。请先核对清单中的 `galactose_ring_diagnostics` 和平衡后坐标，再决定是否沿用。若原始库或来源记录不一致，请使用匹配的原始资产复核。
 
 ## 2. 安装与启动
 
 ### 2.1 引导环境要求
 
-1. Linux x86-64，Python 3.10 或更高版本；
+1. Linux x86-64，Python 3.13 或更高版本；
 2. Git、CMake、C++17 编译器及 Python `venv` 模块；
 3. 首次安装时能够访问网络；
-4. 仅当自动构建的 GROMACS 需要 CUDA 加速时，才需要包含 `nvcc` 的 NVIDIA CUDA
-  Toolkit。
+4. 构建 GPU 加速版时，NVIDIA 使用含 nvcc 的 CUDA，AMD 使用含 amdclang++ 和 rocPRIM 的 ROCm。
 
 安装脚本会管理必需的 GROMACS 运行时、Python 环境、GAFF2/AM1-BCC 工具、力场数据和已验证的预构建脂质资产。因此用户不需要另行安装 GROMACS、AmberTools、ACPYPE、Open Babel、Martini 3 数据或 Python 包。完整自动安装的 GAFF 工件锁目前仅验证 Linux x86-64；其他平台需要单独验证的科学运行时。受管理 Web 服务还需要 systemd 用户管理器、cgroup v2、Landlock ABI 3+、FUSE3、`fusermount3`、`/dev/fuse`，以及构建所需的 `libfuse3-dev` 和 `pkg-config`。系统前置条件由管理员安装后，应用及科学运行时可安装在用户目录。详见[资源配置](anonymous-resources.md)。
 
 
 ### 2.2 一键安装本地服务
 
-在仓库根目录运行：
+下载与本手册匹配的公开版本并运行安装器。
 
 ```bash
+git clone --branch v1.0.50 --depth 1 https://github.com/AkaseToshiyuki/GMX-BUILDER.git
+cd GMX-BUILDER
 ./install-local.sh
 ```
 
-不带参数时脚本全程无人值守：缺省监听回环地址的 7788 端口，分配检测到的 CPU 核心数的一半，推导可整除的并发队列数并启动用户级服务。脚本优先复用用户明确指定或 PATH 中可见的 GROMACS 2026.0 及以上版本；否则下载官方 GROMACS 2026.3 源码归档，校验固定的 SHA-256 后，在用户的 GMXBUILDER 数据目录内构建私有运行时。检测到 `nvcc` 时启用 CUDA，否则构建功能完整的 CPU 版本。
+如果默认的 `python3` 低于 3.13，可用 `PYTHON_BIN=python3.13 ./install-local.sh` 指定解释器。
+
+不带参数时脚本全程无人值守：缺省监听回环地址的 7788 端口，分配检测到的 CPU 核心数的一半，推导可整除的并发队列数并启动用户级服务。脚本优先复用用户明确指定或 PATH 中可见的 GROMACS 2026.0 及以上版本；否则下载官方 GROMACS 2026.3 源码归档，校验固定的 SHA-256 后，在用户的 GMXBUILDER 数据目录内构建私有运行时。自动构建依次检测 CUDA、ROCm HIP 和 CPU。双工具链主机可以用 `GMXBUILDER_GROMACS_GPU_BACKEND=HIP` 指定 HIP，用 `ROCM_PATH` 指定工具链位置。按需将 `GMXBUILDER_HIP_TARGET_ARCH` 设为目标 GPU 的 gfx 架构。
+
+在 Build 中勾选 GPU 后，可在 AMD 计算节点上运行导出的 `./run_md.sh`，并用 `GMX_BIN` 指向启用 HIP 的 GROMACS。脚本通过 rocminfo 或 Linux KFD 枚举设备。内核提供 DRM 传感器时，监控界面会显示 GPU 利用率与温度。
 
 脚本同时建立私有 GAFF2/AM1-BCC 环境，从 conda-forge 安装固定版本的 AmberTools、ACPYPE 和 Open Babel；随后下载 `scripts/external_assets.json` 列出的单独分发力场及清单固定的 V4 脂质归档（资产包修订号 7，schema 4）并校验摘要，再建立锁定的 Python 环境并写入用户缓存。安装不要求 Git LFS、GitHub Token 或 root 权限。运行 `./install-local.sh --help` 可查看命令行覆盖项，运行 `./install-local.sh --interactive` 才会逐项询问。任何无登录保护的非回环地址（含 `0.0.0.0`/`::` 通配地址）都必须通过 `--allow-unsafe-deployment` 显式选择。
 
@@ -117,7 +140,7 @@ GMXBUILDER_GROMACS_FORCE_CPU=1 ./install-local.sh
 #### 2.3.1 安装运行时、软件与资产
 
 ```bash
-git clone https://github.com/AkaseToshiyuki/GMX-BUILDER.git
+git clone --branch v1.0.50 --depth 1 https://github.com/AkaseToshiyuki/GMX-BUILDER.git
 cd GMX-BUILDER
 python3 scripts/install_gromacs.py
 python3 scripts/install_gaff_runtime.py
@@ -168,7 +191,7 @@ curl -fsS http://127.0.0.1:7788/health
 
 缺省监听地址和端口是 `127.0.0.1:7788`。在 `local` / `trusted-lan` 模式下，没有全局认证的非回环监听必须显式启用 `--allow-unsafe-deployment`。公网部署另有 `public`（全局认证）和 `public-anonymous`（受管理的匿名访问）两种模式；两者均要求配置可信 TLS 代理和明确的 HTTPS 来源，匿名模式还要求受管理资源隔离。
 
-IPv4/IPv6 通配地址同样适用这条规则。选择通配地址本身不构成许可——它是暴露面最广、也最容易被误选的一种——未显式允许时服务将拒绝启动：
+IPv4 和 IPv6 通配地址也需要显式授权，否则服务拒绝启动。
 
 ```bash
 gmxbuilder serve --host 0.0.0.0 --port 7788 --allow-unsafe-deployment
@@ -220,7 +243,7 @@ GMXBUILDER_ALLOW_UNSAFE_DEPLOYMENT=1 \
 
 页面包含 Protonation、Termini 和 Modifications。
 
-Protonation 的 pH 改变后需重新点击 Calculate。PROPKA 给出结构相关 pKa 建议，用户可逐位点复核 HIS tautomer 和其他可滴定残基。它不等同于 constant-pH MD，金属、催化位点和埋藏氢键网络尤其需要人工判断。
+修改 Protonation 的 pH 后，请重新点击 Calculate。PROPKA 根据当前静态结构估算 pKa。逐位点复核 HIS 互变异构体和其他可滴定残基，尤其注意金属配位、催化位点和埋藏氢键网络。
 
 Termini 只显示目标力场原子完整的选项。标准 NH3+/COO− 以及受支持的 ACE/NME 可以使用；灰色项不能通过同名近似代替。
 
@@ -228,15 +251,21 @@ Modifications 会自动显示 Step 1 识别的候选位点。逐一核对类型�
 
 #### Step 4 — Protein Orientation
 
+定位时膜中面固定在 Z = 0 nm。Z 位移为正时，蛋白向 +Z 方向移动。当连续疏水段给出一致的膜法线时，本地 PPM-like 搜索会参考这些片段选择插入深度。请核对两侧界面并检查进入膜芯的环区。
+
 自动方法给出本地 PPM-like、疏水矩或跨膜区域近似结果。观察灰色膜边界平面与蛋白的跨膜段、胞内外结构。如果自动角度不合理，切换 Manual Adjustment 修改 Z offset、tilt 和 rotation。
 
-手动调整后的 Viewer 就是 Check 将保存的坐标。灰色球平面表示近似水相/疏水区边界，用于判断蛋白暴露，不等同于弛豫膜中特定原子层的精确 DHH。
+点击 Check 会保存手动调整后的预览坐标。灰色球面标出水相与疏水区的近似边界，可据此检查蛋白暴露情况。
+
+新任务的手动角度以自动姿态为零点。拖动滑块可预览膜的位置，点击 Check 才会保存。使用实验性的 TM-guided 时，先指定跨膜残基范围和方向，再点击 Optimize。复核两侧界面和非跨膜区域，确认后点击 Check。修改范围后要重新优化。定位时整套结构只做刚体变换。拓扑选项按 N 端到 C 端定义方向，胞外侧为 +Z，胞质侧为 −Z。使用 Extracellular 或 Cytosolic 可将选区内所有主链位点限定在指定一侧的膜芯外。无可行解时请复核端点和链方向。
+
+展开 Chain topology 可查看逐链穿膜范围。检查沿连续的 Cα 或 BB 轨迹寻找贯穿整个膜芯的片段。若膜芯内少于一半位点属于所选跨膜段或自动检测的疏水窗口，界面用星号标记。带电侧链按标准离子化残基的带电基团中心或 Martini 拓扑中的带电侧链珠子计算深度。距中面小于膜芯半厚度一半的位点标为深埋。请结合水通道、局部相互作用与预期拓扑判断。
 
 #### Step 5 — Membrane Builder
 
 设置上、下叶组成、比例和起始数量（64–5000）。Check 根据两叶各自的目标 APL、膜片层内的蛋白占据面积，以及蛋白 XY padding，计算共同的 XY 盒面积，再分别填充两叶可用面积。因此即使组成相同，实际上下叶数量也可以不同，且可高于起始数。若任一叶需要超过 5000 个脂质，则明确拒绝构建。
 
-Check 前只显示估计；Check 后展示保存结构的实际上下叶总数及各物种数量，恢复任务时也保留这些结果。编辑输入会使旧结果失效。目标面积只用于构建，不能证明平衡态 APL 或膜稳定性。每种脂质仍须通过所选力场的支持和构象检查。
+Check 前显示估算值。Check 后显示实际上下叶总数和各脂质数量，恢复任务时会保留这些结果。编辑输入会使旧结果失效。目标面积用于计算初始装膜数量。每种脂质都须通过所选力场的支持和构象检查。
 
 Check 后检查 Viewer 和质量报告：所有头部应朝溶剂、上下叶尾部相对、疏水核心贴合、蛋白周围无严重冲突、XY 周期边界密封且没有大面积空隙。
 
@@ -246,13 +275,13 @@ Check 后检查 Viewer 和质量报告：所有头部应朝溶剂、上下叶尾
 
 #### Step 6 — Solvent & Box
 
-`Z Padding` 表示从上下脂质分子外表面分别向水相延伸的距离，与蛋白外形无关。蛋白如果伸出太远，程序会要求增大 padding，而不是让上下水层不对称。膜体系 X/Y 由 Membrane Check 锁定。
+`Z Padding` 表示从上下脂质分子外表面分别向水相延伸的距离，与蛋白外形无关。默认上下等厚。选择 Set each side separately 可单独设置上侧（+Z）和下侧（−Z），每侧至少 1 nm，并保留相应的净距要求。全原子体系每侧上限 20 nm，Martini 为 8 nm，Martini 蛋白距两侧盒面各至少 1.5 nm。API 使用成对的 `padding_upper_nm` 和 `padding_lower_nm` 替换单一厚度字段。膜体系 X/Y 由 Membrane Check 锁定。
 
-设置 padding 和 overlap scale 后点击 Check。Viewer 盒线应包围并居中显示完整体系，统计表中的水数和盒尺寸来自已保存检查点。
+先核对页面给出的最小 Z Padding。该下限考虑了两侧的溶质突出距离和力场要求的净距。设置 padding 和 overlap scale 后点击 Check。Viewer 盒线应包围完整体系，水层不等厚时膜会偏离盒中心，统计表中的水数和盒尺寸来自已保存检查点。
 
 #### Step 7 — Ions
 
-设置盐浓度、中和选项和离子种类。固定种子的均匀随机替换是已验证且推荐的缺省方法，离子使用被替换完整水分子的氧坐标。形式电荷排序和无量纲 Metropolis 位点优化也替换完整水分子，但属于明确标记的实验性启发式方法；它们不是平衡态离子采样，不能解释为预测的离子氛围。离子不应在盒角或溶质局部形成非物理堆积。
+设置盐浓度、中和选项和离子种类。固定种子的均匀随机替换是已验证且推荐的缺省方法，离子使用被替换完整水分子的氧坐标。形式电荷排序和无量纲 Metropolis 位点优化也替换完整水分子，但属于明确标记的实验性启发式方法；这些方法只用于生成初始离子位置。离子不应在盒角或溶质局部形成非物理堆积。
 
 点击 Check Ion Counts 后，进入独立的 Final Structure Review 步骤。
 
@@ -268,7 +297,9 @@ Check 后检查 Viewer 和质量报告：所有头部应朝溶剂、上下叶尾
 
 Hardware 只决定生成的 `run_md.sh`。可选择 GPU、逻辑 GPU ID、CPU threads、MPI ranks 和运行模式；这些字段不会改变 MDP 物理参数。
 
-点击 Build 后可能立即开始或进入 FIFO 队列。保存 Task ID；队列预计开始时间是调度提示，不是完成保证。Build 完成后下载 ZIP。
+若启用独立重复，可设置 2–100 个副本。独立平衡在平衡阶段分开各副本，共同平衡后分支则共享平衡终点。
+
+点击 Build 后请保存 Task ID。队列显示预计开始时间，构建完成后可下载 ZIP。
 
 ### 3.3 Pure Bilayer System
 
@@ -280,7 +311,7 @@ Hardware 只决定生成的 `run_md.sh`。可选择 GPU、逻辑 GPU ID、CPU th
 
 Solvator 执行 Input Structure、Force Field、Structure Processing、Solvent & Box、Ions、Final Structure Review、Simulation Parameters 和 Build，不包含膜与 Orientation。box padding 从溶质在六个方向的外形计算；压力耦合缺省为 isotropic。
 
-标准线性 DNA/RNA 会显示为链而不是小分子。选择 CHARMM36m 或已安装的 Amber14SB + OL24；Structure Processing 使用 GROMACS 原生数据库补氢、设置 5′/3′ 羟基末端、连接 O3′–P 聚合物键并核对链净电荷。纯 DNA/RNA、蛋白–核酸复合物和带有已提供 CGenFF 参数的非共价小分子均可进入水化和离子步骤。修饰核苷、共价配体、金属配位、其他 Amber 核酸组合及膜内核酸当前会明确阻断，不能以普通小分子方式绕过。该操作会将上传的核酸坐标替换为补全氢原子的 `pdb2gmx` 输出；继续流程前必须在 Step 3 Viewer 中逐链复核。
+标准线性 DNA/RNA 按聚合物链显示。选择 CHARMM36m 或已安装的 Amber14SB + OL24；Structure Processing 使用 GROMACS 原生数据库补氢、设置 5′/3′ 羟基末端、连接 O3′–P 聚合物键并核对链净电荷。纯 DNA/RNA、蛋白–核酸复合物和带有已提供 CGenFF 参数的非共价小分子均可进入水化和离子步骤。修饰核苷、共价配体、金属配位、其他 Amber 核酸组合及膜内核酸当前会明确阻断，不能以普通小分子方式绕过。该操作会将上传的核酸坐标替换为补全氢原子的 `pdb2gmx` 输出；继续流程前必须在 Step 3 Viewer 中逐链复核。
 
 ### 3.5 Martini 3 Builders
 
@@ -288,9 +319,9 @@ Solvator 执行 Input Structure、Force Field、Structure Processing、Solvent &
 
 Final CG System Check 会一次性组装实际导出的完整体系，并检查净电荷、盐浓度、脂质朝向、头基间距、双侧水层和适用的跨膜范围。先在 Viewer 中检查蛋白的生物学朝向，再进入 Final Structure Review 点击确认；确认不会重建或移动坐标。Simulation Parameters 使用 Martini 专用 Reaction-Field、20 fs 生产步长和按环境选择的压力耦合。
 
-首版不支持配体、PTM、糖链、核酸、自定义 CG 分子、曲面膜和 backmapping；这些对象会明确阻断而不是被删除。精确边界和脂质列表可查询 `GET /api/coarse-grained/capabilities`。
+首版不支持配体、PTM、糖链、核酸、自定义 CG 分子、曲面膜和 backmapping；检查到这些对象时程序会停止并提示处理。精确边界和脂质列表可查询 `GET /api/coarse-grained/capabilities`。
 
-周期盒由定位后的 CG 包络、溶剂 padding，以及膜体系的保守初始装箱面积与明确脂质数量自动推导，不要求用户输入盒长。装箱面积不是平衡 APL，周期面积由后续 NPT 松弛。当前随附且构型后端可建立的官方 PC/PE/PG/PS/SM/甾醇条目会显示在选择器中。Simulation Parameters 分别管理最小化、可选 NVT、可选 NPT、生产、输出/COM 去除和执行硬件；各阶段保持严格串行，并固定 Martini 3 兼容的非键相互作用缺省值。
+周期盒由定位后的 CG 包络、溶剂 padding，以及膜体系的保守初始装箱面积与明确脂质数量自动推导，不要求用户输入盒长。程序按初始装箱面积建盒，周期面积在 NPT 阶段松弛。当前随附且构型后端可建立的官方 PC/PE/PG/PS/SM/甾醇条目会显示在选择器中。Simulation Parameters 分别管理最小化、可选 NVT、可选 NPT、生产、输出/COM 去除和执行硬件；各阶段保持严格串行，并固定 Martini 3 兼容的非键相互作用缺省值。
 
 ## 4. CLI
 
@@ -387,7 +418,7 @@ gmxbuilder build --config build.yaml --output ./other-output
 
 `--output` 覆盖 YAML 的 `output_dir`，不修改源文件。
 
-YAML/CLI 构建中的执行硬件位于 `export.execution_hardware`，而不是 `simparams`。它只改变生成的运行脚本，不会改变已确认的分子坐标或 MDP 物理设置。HTTP Build 请求使用已安装 OpenAPI schema 中单独的 `modules.execution` 对象。
+YAML/CLI 构建中的执行硬件位于 `export.execution_hardware`。它只改变生成的运行脚本，不会改变已确认的分子坐标或 MDP 物理设置。HTTP Build 请求使用已安装 OpenAPI schema 中单独的 `modules.execution` 对象。
 
 ### 4.3 Bilayer 差异
 
@@ -420,18 +451,19 @@ YAML/CLI 构建中的执行硬件位于 `export.execution_hardware`，而不是 
 
 ### 5.1 接口发现与错误处理
 
-服务启动后访问：
+请在当前服务地址下打开以下路径。下方命令中的 `http://127.0.0.1:7788` 仅用于本机默认安装。连接已部署的服务器时，请将 API 变量设为浏览器地址栏中的协议、主机和端口，去掉 `/docs`。
 
-- Swagger UI：`http://127.0.0.1:7788/docs`
-- OpenAPI：`http://127.0.0.1:7788/openapi.json`
+- 英文手册 `/docs`，中文手册 `/docs?lang=zh-CN`
+- 中文 HTTP API 章节 `/docs?lang=zh-CN#api`
+- 接口定义 `/openapi.json`
 - 健康检查：`GET /health`
 - 匿名最小存活检查：`GET /health/live`
 
-先查询 `/api/task-types`、`/api/options` 和 `/api/hardware`，不要把选项固定在客户端。非 2xx 响应都必须视为失败：`400` 为输入无效，`404` 为任务/结果不存在，`409` 为步骤/检查点/兼容性冲突，`503` 为队列暂时不能接收。
+先查询 `/api/task-types`、`/api/options` 和 `/api/hardware`，不要把选项固定在客户端。即使返回 HTTP 200，也要检查 JSON 中的业务状态和错误信息。非 2xx 响应都必须视为失败：`400` 为输入无效，`404` 为任务/结果不存在，`409` 为步骤/检查点/兼容性冲突，`503` 为队列暂时不能接收。
 
 ### 5.1.1 受管理的异步操作
 
-受管理服务的上传、Check、Viewer 准备及 Build 等耗时请求可能先返回 **202**，响应头含 `X-GMXBUILDER-Operation`，JSON 中含 `operation_id`。202 表示已接收，不表示该步骤成功。轮询操作状态，直到 `response_ready` 为 true，再读取原请求的结果并检查其 HTTP 状态；成功后才能进行下一步。浏览器会自动完成这一过程。
+受管理服务的上传、Check、Viewer 准备及 Build 等耗时请求可能先返回 **202**，响应头含 `X-GMXBUILDER-Operation`，JSON 中含 `operation_id`。202 表示请求已进入队列。轮询操作状态，直到 `response_ready` 为 true，再读取原请求的结果并检查其 HTTP 状态；成功后才能进行下一步。浏览器会自动完成这一过程。
 
 ```bash
 API=http://127.0.0.1:7788
@@ -505,11 +537,15 @@ curl -sS -X POST "$API/api/build" \
   }'
 
 curl -sS "$API/api/build/$TASK_ID/queue-status"
-curl -sS "$API/api/build/$TASK_ID/log?since=0"
+```
+
+若 Build 返回 `started`，请继续查询 `queue-status`。遇到 `failed` 时停止并核实原因。只有收到 `completed` 才可下载。也可用 `GET /api/task/{task_id}` 的 `build_status` 复核。
+
+```bash
 curl -fL "$API/api/task/$TASK_ID/download" -o result.zip
 ```
 
-通过 `GET /api/steps/{task_id}` 查询检查点，通过 `GET /api/task/{task_id}/resume` 获取恢复 URL。`GET /api/tasks` 是管理接口，需要 `X-Admin-Token`；Task ID 本身不是管理员令牌。
+通过 `GET /api/steps/{task_id}` 查询检查点，通过 `GET /api/task/{task_id}/resume` 获取恢复 URL。`GET /api/tasks` 是管理接口，需要 `X-Admin-Token`。列表返回 JSON 数组。任务数量较多时可用 `?limit=100` 分页（最多 500）。将响应头 `X-Next-Offset` 作为下一页的 `offset` 参数，直到响应不再带有该头。过期或未写完的任务可能产生不足一页或空页；目录按名称实时排序，其间新增或删除任务可能使偏移量发生变化。
 
 ### 5.4 Martini 3 最小调用顺序
 
@@ -521,7 +557,7 @@ curl -sS -X POST "$API/api/tasks" \
   -d '{"task_type":"martini3-bilayer"}'
 ```
 
-膜体系按 `input → cg_model → cg_mapping → cg_orientation → cg_environment → cg_solvation → cg_system` 依次调用 `/api/step/{task_id}/{step}`；`cg_orientation` 缺省使用本地 PPM-like 转移自由能扫描，并要求用户根据灰色疏水核心边界复核构象。盒尺寸由定位后的蛋白外包络、精确脂质数和保守初始装箱面积自动确定；该面积不是平衡 APL，后续 NPT 会松弛周期面积。`input` 使用 `{"include_protein":false,"environment":"bilayer"}`。蛋白体系先通过 `/api/upload-pdb` 将文件附加到同一 Task。Final Viewer 检查后调用 `GET /api/step/{task_id}/cg_system/viewer.json` 获取并查看当前结构，将返回的 `source_step` 和 `revision` 提交给 `POST /api/task/{task_id}/final-review`，再提交 `/api/build`。所有布尔值必须使用 JSON `true` 或 `false`。
+膜体系按 `input → cg_model → cg_mapping → cg_orientation → cg_environment → cg_solvation → cg_system` 依次调用 `/api/step/{task_id}/{step}`；`cg_orientation` 缺省使用本地 PPM-like 转移自由能扫描，并要求用户根据灰色疏水核心边界复核构象。盒尺寸由定位后的蛋白外包络、精确脂质数和保守初始装箱面积自动确定；后续 NPT 会松弛周期面积。`input` 使用 `{"include_protein":false,"environment":"bilayer"}`。蛋白体系先通过 `/api/upload-pdb` 将文件附加到同一 Task。Final Viewer 检查后调用 `GET /api/step/{task_id}/cg_system/viewer.json` 获取并查看当前结构，将返回的 `source_step` 和 `revision` 提交给 `POST /api/task/{task_id}/final-review`，再提交 `/api/build`。所有布尔值必须使用 JSON `true` 或 `false`。
 
 ## 6. 输出包与运行
 
@@ -548,7 +584,9 @@ mdp/
 
 `topology/topol.top` 是参数 include 清单。Martini 3 的固定参数与蛋白 ITP 放在 `topology/toppar/`。所有工作流均提供 `manifest.json` 和 `CITATIONS.json`；具体组分、索引组与文件名由体系决定。干 Pure Bilayer 不含水、离子、MDP 或运行脚本。
 
-清单记录版本、输入哈希、构建设置、输出文件及校验值。原始上传文件不随包分发；需要重建时应保留原始输入、配置与匹配的参数来源。先核对清单，再运行模拟。安装包目录与下载项见[1.0.0 发布文件](RELEASE.zh-CN.md)。
+清单记录版本、输入哈希、构建设置、输出文件及校验值。原始上传文件不随包分发；需要重建时应保留原始输入、配置与匹配的参数来源。先核对清单，再运行模拟。安装包目录与下载项见[1.0.50 发布文件](RELEASE.zh-CN.md)。
+
+全原子和 Martini 工程在执行 `grompp` 预检时，Build 会显示已通过的组数和总组数。全原子体系中，相同的 MDP 以及仅速度种子或随机动力学种子数值不同的 MDP 共用一次检查。每个任务按 CPU 配额同时检查最多四组。任一组失败时，构建停止，错误信息会指出对应的 MDP。
 
 ### 6.2 一键运行
 
@@ -559,13 +597,13 @@ chmod +x run_md.sh
 ./run_md.sh
 ```
 
-脚本依次执行最小化、用户启用的平衡阶段和生产分段，不并行执行阶段。按自己的集群环境修改脚本的 GROMACS 命令、MPI launcher、CPU 和 GPU 映射，但不要因此改变 MDP 科学参数。
+每个副本内，最小化、启用的平衡阶段和生产分段按顺序衔接。多个副本可根据可用硬件并行。交互终端可显示进度，检测到旧任务时请核对续跑或重跑选项。按自己的集群环境修改脚本的 GROMACS 命令、MPI launcher、CPU 和 GPU 映射，但不要因此改变 MDP 科学参数。
 
 运行前先阅读包内 `README.txt`，检查 `topology/topol.top`、`structure/index.ndx`、总电荷、盒尺寸、膜/溶剂/离子分布及每阶段 MDP。
 
-`README.txt` 同时记录构建种子与速度种子。速度种子由构建种子推导，并以显式正整数 `gen-seed` 写入 MDP，而不是运行时随机的 `gen-seed = -1`，因此一个包的初始速度是可复现的：只改种子的两次构建会得到不同的初始速度，用同一种子重跑则得到相同结果。
+`README.txt` 记录构建种子和速度种子。程序由构建种子推导速度种子，将其作为正整数 `gen-seed` 写入 MDP。相同条件下可用同一种子复现初速度。
 
-每个生成的 MDP 文件都会在**应用完全部高级覆盖之后**再做校验，也就是说被检查的是最终交付的文件，而不是浏览器表单。校验涵盖积分器、时间步与当前约束方案的匹配、截断半径的排序关系、CHARMM force-switch 要求，以及溶质到周期面的净距离。协议被拒绝时，构建在写出任何 MDP 之前就中止，因此不会留下"改了一半"的参数集。
+程序在应用高级覆盖后校验全部 MDP，检查积分器、时间步与约束方案、截断半径顺序、CHARMM force-switch 及溶质到周期面的净距。校验失败时，构建会在写入 MDP 前停止。
 
 ## 7. 常见问题
 
@@ -587,7 +625,7 @@ Z padding 从脂质外表面计算。先检查 Viewer 透视和膜是否居中�
 
 ### 7.5 Ion Viewer 不显示水或离子聚集
 
-确认查看的是 Final Structure Review 中的最终体系，而非旧预览。统计水数应非零，离子应位于被替换水位点。保留 Task ID 和截图，不要继续 Build。
+确认查看的是 Final Structure Review 中的最终体系。统计水数应非零，离子应位于被替换水位点。保留 Task ID 和截图，不要继续 Build。
 
 ### 7.6 ZIP 缺少 MDP 或运行脚本
 
@@ -603,11 +641,11 @@ Task 可能已过保留期或 ID 输入错误。任务私有自定义脂质也�
 
 ### 7.9 pH 被拒绝，或构建对端基发出警告
 
-见 1.3 节。pH 3.50–8.00 之间构建继续并给出实际占比；超出该范围构建中止。根据实际实验构建体与研究目标选择游离端基或受支持的封端。截短本身不自动授权为每条链封端；不要通过改变分子身份来规避未支持的端基状态。
+见 1.3 节。在 pH 3.50–8.00 内，构建器会在任一端基的带电比例低于 90% 时报告占比。超出该 pH 范围时，构建停止。请逐链核对实验构建体的实际端基，选择游离端基或相应的封端基团。
 
 ### 7.10 水模型被判定为 expert-unvalidated
 
-该组合的拓扑文件存在，但既不是力场默认，也未被回归测试覆盖。要么改用力场默认水模型，要么在确认该组合适用于你的体系后设置 `allow_unvalidated_water_model: true`。无论选哪种，判定结果都会写入导出的元数据。
+这是随力场提供、尚未经过回归验证的非默认组合。要么改用力场默认水模型，要么在确认该组合适用于你的体系后设置 `allow_unvalidated_water_model: true`。无论选哪种，判定结果都会写入导出的元数据。
 
 ### 7.11 报告了尺寸限制
 
@@ -641,7 +679,7 @@ curl -fsS http://127.0.0.1:7788/api/task-types
 4. 公网匿名模式为 `GMXBUILDER_DEPLOYMENT_MODE=public-anonymous`，要求受管理存储与计算隔离；保持 `GMXBUILDER_ALLOW_UNSAFE_DEPLOYMENT=0`。
 5. 两种公网模式都配置明确的 HTTPS `GMXBUILDER_CORS_ORIGINS` 和可信代理地址 `GMXBUILDER_TRUSTED_PROXIES`；代理必须覆盖外来转发头。设置空 `FORWARDED_ALLOW_IPS=`，保留真实连接对端供应用校验。
 6. 配置独立的高强度 `GMXBUILDER_ADMIN_TOKEN`。Task ID、操作 ID 和令牌均不应写入公开日志。
-7. `GET /health/ready` 用于就绪检查；首页可访问或 `/health/live` 成功不代表配额存储可写。
-8. 受管理安装的默认上限为每操作 16 GiB 内存、每任务 2 GiB 存储、总存储 100 GiB、创建起 24 小时有效期。实际值见 `/api/resource-policy`；普通开发服务器不宣称具备生产隔离。
+7. 使用 `GET /health/ready` 检查服务及配额存储的就绪状态，使用 `GET /health/live` 检查进程存活。
+8. 受管理安装的默认上限为每操作 16 GiB 内存、每任务 2 GiB 存储、总存储 100 GiB、创建起 24 小时有效期。实际值见 `/api/resource-policy`。
 
 安装、迁移与维护步骤见[匿名资源配置](anonymous-resources.md)和 [Web 就绪与恢复](WEB_RELIABILITY.md)。这些服务操作不会授权或启动离线脂质模拟队列。

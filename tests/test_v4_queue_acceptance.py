@@ -129,6 +129,27 @@ def test_camp_disagreement_is_reported_without_extending_the_queue(tmp_path, ent
     assert "disagree" in result["area_rejection"]
 
 
+@pytest.mark.parametrize("damage", ["truncated", "wrong-container"])
+def test_damaged_archive_is_reported_without_interrupting_other_entries(
+    tmp_path, entry, caplog, damage
+):
+    damaged, _ = write_pair(tmp_path, entry)
+    archive = damaged / "conf_0000.npz"
+    if damage == "truncated":
+        archive.write_bytes(archive.read_bytes()[:-22])
+    else:
+        with archive.open("wb") as handle:
+            np.save(handle, np.zeros((2, 3)))
+    partial = archive.read_bytes()
+    healthy = {**entry, "lipid": "OTHER"}
+    write_pair(tmp_path, healthy)
+    assert [queue.entry_done(tmp_path, candidate, 2) for candidate in (entry, healthy)] == [
+        False,
+        True,
+    ]
+    assert str(archive) in caplog.text and archive.read_bytes() == partial
+
+
 def test_matching_converged_pair_is_done(tmp_path, entry):
     write_pair(tmp_path, entry)
     assert queue.entry_done(tmp_path, entry, 2)

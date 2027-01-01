@@ -1,8 +1,7 @@
 # Local CHARMM coverage — GMXBUILDER 1.0.0
 
-Automatic identification can recognize chemistry beyond this parameter catalog.
-It does not imply that a corresponding local CHARMM model is available.
-Coverage means the exact molecular state below, not every molecule with the same functional group.
+After identification, check the exact molecular state against the local
+CHARMM parameter catalog below.
 Use the research checkbox only within the separately documented [research domains](README.md).
 Both releases were exercised with real GROMACS preprocessing and static topology checks.
 Atom-mapped SMILES may be required to distinguish protonation/tautomer sites.
@@ -70,7 +69,7 @@ Atom-mapped SMILES may be required to distinguish protonation/tautomer sites.
 | phenylacetate | BZAC | `O=C([O-])Cc1ccccc1` | Supported | Supported |
 | N,N-prime-dimethylurea | 12MU | `CNC(=O)NC` | Supported | Supported |
 
-“Supported” establishes complete topology construction, not independent physical validation.
+“Supported” denotes complete topology construction for the specified state.
 Native HDB is used where reliable. Legacy ligands and the Jul2022 ETAC/ETSH
 HDB naming defects use RDKit hydrogen coordinates only when hydrogens on each
 parent have equal types/charges. Explicit RTP atom names bypass legacy ARN
@@ -79,6 +78,6 @@ parameter with research analogy.
 
 New-scaffold research examples include S/R amphetamine (+1), propylammonium,
 propylbenzene and 3-phenylpropylammonium, in addition to the earlier linear
-C/O examples. They have complete construction checks, but no physical QA.
-A new heterocyclic/amide/sulfur/phosphate scaffold does **not** inherit coverage
-from this catalog: it currently requires a matching full template or CGenFF import.
+C/O examples. Construction checks are complete and physical QA remains pending.
+New heterocyclic, amide, sulfur or phosphate scaffolds require a matching
+full template or CGenFF import.

@@ -8,6 +8,7 @@ import shutil
 import time
 from pathlib import Path
 
+from gmxbuilder.modules.membrane.v4_budget import policy_compatible
 from gmxbuilder.modules.membrane.v4_stationarity import METHOD, analysis_policy
 
 LEGACY_METHOD = "joint-circular-block-bootstrap-1"
@@ -49,10 +50,10 @@ def analysis_upgrade_allowed(previous, current):
     # arbitrary policy edit, changed geometry, temperature or molecular identity.
     if current.get("construction_policy") != construction_policy():
         return False
-    if previous.get("construction_policy") not in (
-        None,
-        legacy_construction_policy(),
-        construction_policy(),
+    previous_policy = previous.get("construction_policy")
+    if previous_policy is not None and not any(
+        policy_compatible(previous_policy, policy)
+        for policy in (legacy_construction_policy(), construction_policy())
     ):
         return False
     from gmxbuilder.modules.membrane.v4_atom_selection import METHOD as selection_method
@@ -93,6 +94,8 @@ def archive_analysis(work: Path, output: Path):
             "trajectory_geometry.npz",
             "trajectory_unmeasurable_frames.json",
             "trajectory_local_conformations.npz",
+            "trajectory_galactose.npz",
+            "collection-diagnostics.json",
         ):
             if (work / name).is_file():
                 shutil.copy2(work / name, archive / name)

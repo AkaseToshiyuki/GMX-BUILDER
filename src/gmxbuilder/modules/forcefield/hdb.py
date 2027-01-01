@@ -110,6 +110,10 @@ class HDBHydrogenAdder:
                     }
                 )
 
+        from gmxbuilder.modules.forcefield.rtp_parser import apply_opls_residue_names
+
+        apply_opls_residue_names(path, self._rules)
+
     def add_hydrogens(
         self,
         atom_names: list[str],

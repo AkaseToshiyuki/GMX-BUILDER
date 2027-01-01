@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import re
 import sys
@@ -11,7 +12,28 @@ from pathlib import Path
 
 from gmxbuilder.web.resource_policy import ResourcePolicy
 
+STOPPED_STATES = {"inactive", "failed", "missing"}
 UNIT_PATTERN = re.compile(r"gmxbuilder-op-[0-9a-f]{32}\.service\Z")
+
+
+def _process_descriptor(pid):
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    # Some Python distributions were built against older Linux headers.
+    # Use the running system's libc when its public interface is available.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    open_pid = getattr(libc, "pidfd_open", None)
+    if open_pid is None:
+        raise OSError(errno.ENOSYS, "pidfd_open unavailable")
+    open_pid.argtypes = [ctypes.c_int, ctypes.c_uint]
+    open_pid.restype = ctypes.c_int
+    descriptor = open_pid(pid, 0)
+    if descriptor < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return descriptor
 
 
 class SystemdWorkers:
@@ -68,20 +90,82 @@ class SystemdWorkers:
         self._quotas[unit] = threads * 100
         return unit
 
+    async def watch_exit(self, unit, notify):
+        """Wake admission on exit. The next tick still verifies the unit and lease."""
+        if not UNIT_PATTERN.fullmatch(unit):
+            return None
+        _, output, _ = await self.command(
+            "systemctl", "--user", "show", unit, "--property=MainPID", "--value"
+        )
+        if not output.strip().isdigit() or int(output) <= 0:
+            notify()
+            return None
+        loop = asyncio.get_running_loop()
+        descriptor = _process_descriptor(int(output))
+
+        def close():
+            nonlocal descriptor
+            if descriptor is not None:
+                loop.remove_reader(descriptor)
+                os.close(descriptor)
+                descriptor = None
+
+        def exited():
+            close()
+            notify()
+            # systemd can publish its final state just after the main PID exits.
+            loop.call_later(0.15, notify)
+
+        try:
+            loop.add_reader(descriptor, exited)
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+        return close
+
     async def state(self, unit):
         if not UNIT_PATTERN.fullmatch(unit or ""):
-            return "missing"
-        _, output, _ = await self.command(
-            "systemctl", "--user", "show", unit, "--property=ActiveState", "--value"
+            return "unknown"
+        code, output, _ = await self.command(
+            "systemctl",
+            "--user",
+            "show",
+            unit,
+            "--all",
+            "--property=LoadState,ActiveState,MainPID,ControlPID,ControlGroup",
         )
-        return output.strip()
+        properties = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        state = properties.get("ActiveState")
+        # Transient units are collected. A failed D-Bus query alone is never
+        # proof of collection, even when systemctl wrote nothing to stdout.
+        if code in {0, 4} and properties.get("LoadState") == "not-found" and state == "inactive":
+            return "missing"
+        if code or properties.get("LoadState") != "loaded":
+            return "unknown"
+        if state not in {"inactive", "failed"}:
+            return state or "unknown"
+        if any(properties.get(key) != "0" for key in ("MainPID", "ControlPID")):
+            return "unknown"
+        group = properties.get("ControlGroup")
+        if group is None:
+            return "unknown"
+        if group:
+            events = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events"
+            try:
+                if "populated 0" not in events.read_text().splitlines():
+                    return "deactivating"
+            except FileNotFoundError:
+                pass  # The entire cgroup has already been removed.
+            except OSError:
+                return "unknown"
+        return state
 
     async def stop(self, unit):
         if not UNIT_PATTERN.fullmatch(unit or ""):
             raise ValueError("Refusing to stop a unit outside the Web operation namespace")
+        # The coordinator verifies exit independently after each stop request.
         await self.command("systemctl", "--user", "stop", unit)
-        if await self.state(unit) in {"active", "activating", "deactivating"}:
-            raise RuntimeError("Worker has not stopped; its files must remain protected")
 
     async def memory_current(self, unit):
         if not UNIT_PATTERN.fullmatch(unit or ""):
@@ -124,7 +208,7 @@ class SystemdWorkers:
             )
             if not code:
                 self._quotas[unit] = quota
-            if code and await self.state(unit) == "active":
+            if code and await self.state(unit) not in STOPPED_STATES:
                 raise RuntimeError("Cannot adjust worker CPU quota")
 
 

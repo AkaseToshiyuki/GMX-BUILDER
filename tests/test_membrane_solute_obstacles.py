@@ -29,7 +29,6 @@ from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.modules.membrane.builder import MembraneBuilder, _seat_lipids_against_solute
-from tests.prerequisites import requires_lfs_assets
 
 MIN_CONTACT = MembraneBuilder._LIPID_PROTEIN_MIN_DIST
 
@@ -65,8 +64,13 @@ def _system_with(solute: np.ndarray, kind: ComponentKind) -> System:
     return system
 
 
-@cache
 def _build(kind: ComponentKind, requested: int = 64):
+    # Omitted defaults and explicit keyword arguments must share a cache key.
+    return _build_once(kind, requested)
+
+
+@cache
+def _build_once(kind: ComponentKind, requested: int):
     """Build once per (kind, count) and share it.
 
     Every case here needs a whole membrane, and the same three builds were
@@ -89,7 +93,6 @@ def _build(kind: ComponentKind, requested: int = 64):
 # L1 -- obstacles are chosen by presence, not by kind
 
 
-@requires_lfs_assets
 @pytest.mark.slow
 @pytest.mark.parametrize(
     "kind",
@@ -104,7 +107,6 @@ def test_every_kind_of_solute_is_an_obstacle(kind):
     assert closest >= MIN_CONTACT, f"a lipid was built into the {kind.name}"
 
 
-@requires_lfs_assets
 @pytest.mark.slow
 def test_the_kinds_are_not_merely_all_accepted_but_all_identical():
     """The obstacle rule must not depend on the kind at all."""
@@ -136,7 +138,6 @@ def test_orientation_and_embedding_stay_protein_specific():
 # M1 -- the count is the contract, in the configuration where it used to break
 
 
-@requires_lfs_assets
 @pytest.mark.slow
 def test_the_explicit_count_holds_with_a_solute_present():
     """The coverage hole: this contract was only ever tested on an empty system."""
@@ -145,7 +146,6 @@ def test_the_explicit_count_holds_with_a_solute_present():
     assert membrane.metadata["n_lipids_lower"] == 64
 
 
-@requires_lfs_assets
 @pytest.mark.slow
 def test_the_count_is_settled_after_the_last_removal_not_before_it():
     """Enforcing it earlier is what let a later filter violate it silently."""
@@ -165,7 +165,6 @@ def test_the_count_is_settled_after_the_last_removal_not_before_it():
         )
 
 
-@requires_lfs_assets
 def test_an_unmeetable_count_is_refused_with_the_number_that_would_work(monkeypatch):
     """D1: a shortfall is the user's decision, not a quiet difference.
 

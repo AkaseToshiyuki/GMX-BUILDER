@@ -5,13 +5,11 @@ builder** by default. Each retained ligand defaults to **Identify automatically*
 The interface displays its chemical identity, net charge and information source.
 Use **Provide MOL2** or **Provide SMILES** when identification needs clarification,
 or to override the proposed chemical state. The alternative **CGenFF / ParamChem import**
-still accepts the matched MOL2 + STR package. Selecting an installed family is
-not a claim that every molecule is covered; Check evaluates the chemistry.
+accepts a matching MOL2 + STR package. Run Check to assess the selected state.
 
-This is an independent implementation, not official CGenFF output. It is **not
-currently a general replacement for CGenFF**. Complete-molecule recognition and
-new-scaffold assignment have different coverage; see [COVERAGE.md](COVERAGE.md).
-A residue name such as AMP never establishes chemical identity.
+The local builder uses an independent implementation. See [COVERAGE.md](COVERAGE.md)
+for complete-molecule recognition and new-scaffold assignment. Confirm the
+molecular graph and charge when a residue name such as AMP is ambiguous.
 
 ## Automatic chemical identification
 
@@ -29,9 +27,9 @@ Automatic chemistry uses Open Babel's solution-pH model at the requested pH
 and pH ±0.5 (clamped to 1–13). Different resulting states require clarification.
 Coordinate-only inputs with multiple enumerated tautomers, ambiguous graph maps,
 undefined/inconsistent stereochemistry, malformed valence, disconnected atoms
-or explicit PDB links to another residue/metal are not silently accepted.
-These gates do not constitute a universal ambiguity detector or bound-state pKa
-prediction. The interface identifies coordinate-derived results as predictions.
+or explicit PDB links to another residue/metal require review. The interface
+labels coordinate-derived assignments as predictions. Check bound-state
+protonation independently.
 
 Explicit MOL2/SMILES overrides take priority and are not re-protonated by pH.
 MOL2 supplies chemical bonds/types and the intended state; its partial charges
@@ -44,8 +42,7 @@ preserved exactly. Uploaded MOL2 coordinates never replace the bound pose.
 
 Identification previews and Check share the resolver. Check repeats the mapping
 against every actual ligand instance, then runs the existing CHARMM parameter
-coverage/completeness checks. Recognizing a new molecule does not extend the
-force-field model's domain. A changed pH, input mode or task invalidates old
+coverage and completeness checks. A changed pH, input mode or task invalidates old
 preview responses. MOL2 files are validated before saving; a failed replacement
 cannot silently reuse the previously selected file. Resume restores input modes,
 SMILES overrides and the selected validated MOL2.
@@ -66,9 +63,8 @@ References: [wwPDB CCD](https://www.wwpdb.org/data/ccd),
 
 The catalog contains **61 reviewed identities** spanning alcohols/ethers,
 amines/ammonium ions, aromatics, aldehydes/ketones, nitriles, amides/urea,
-esters, acids/carboxylates, N/O/S heterocycles and phosphate states. These are
-specific complete molecular states, not generic typing rules for every molecule
-containing those functional groups. All types/charges and parameters come from
+esters, acids/carboxylates, N/O/S heterocycles and phosphate states. Coverage
+is specific to each complete molecular state. All types/charges and parameters come from
 the selected installed release; no parameter values are embedded in the catalog.
 Native generation, coordinate mapping and numerical/preprocessing checks still
 gate every actual build. Version-specific exclusions are in the coverage table.
@@ -76,33 +72,34 @@ gate every actual build. Version-specific exclusions are in the coverage table.
 The existing `linear-neutral-co-bci-v1` research model covers neutral unbranched
 acyclic saturated C/O molecules (one oxygen, 24 heavy atoms). Its eight fitted
 bond increments reproduce the training MEOH/ETOH/PRPA/DMEE/DETE references and
-held-out PROH/METE homologues. This is reference reproduction, not physical QA.
+held-out PROH/METE homologues.
 
 The `aryl-primary-ammonium-tied-bci-v1` model covers saturated acyclic C/H
 skeletons, optionally one monosubstituted benzene and one primary alkyl NH3+
 group, up to 24 heavy atoms, with explicit stereochemistry. Unsupported local
 type environments or missing parameters still block export. The reported AMP
 is S-amphetamine at +1, supplied as `C[C@H]([NH3+])Cc1ccccc1`. Its 24-atom model
-has been constructed under both releases. This does not imply support for
-neutral amphetamine, secondary amines, arbitrary heterocycles, fused-ring new
-scaffolds, polyfunctional drugs or covalent/metal-bound ligands.
+has been constructed under both releases. The scope of this model excludes
+neutral amphetamine, secondary amines, heterocycles, fused rings, polyfunctional
+drugs and covalent or metal-bound ligands. Check the complete-template catalogue
+for other supported states.
 
 Types are learned from reviewed local valence environments in MAMM, EAMM, BENZ,
-EBEN and CUME. ALAI supplies the ammonium-adjacent CH type, **not its zwitterionic
-charges**. Six identifiable bond-transfer coefficients are fitted to the five
+EBEN and CUME. ALAI supplies only the ammonium-adjacent CH type.
+Six identifiable bond-transfer coefficients are fitted to the five
 training references. Formal atomic charge is the baseline; antisymmetric
 transfers conserve the exact molecular charge without uniform corrections.
 CH/CH2/CH3 substitution states share declared charge classes. Adjacent-N carbon
 hydrogen transfers remain distinct and are fitted separately for each release.
 AMP's alpha CH and its hydrogen are explicitly reported as charge-environment
-extrapolations. This class sharing is a research hypothesis, not an AMP QM fit.
+extrapolations. The model transfers these classes by analogy. An AMP-specific QM fit remains open.
 
 TOLU, BZAM and PRPA are withheld from typing/charge training. Toluene/propane
 charges reproduce, but benzylammonium has maximum errors of **0.09 e in 4.6**
-and **0.13 e in 4.1** (RMSE 0.0260/0.0407 e). These nonzero errors expose missing
-longer-range polarization. They are recorded as diagnostic errors, not an
-accuracy acceptance test or an official CGenFF penalty. Independent QM,
-interaction-energy, torsion-profile and condensed-phase validation remain open.
+and **0.13 e in 4.1** (RMSE 0.0260/0.0407 e). These deviations illustrate the effect of missing
+longer-range polarization.
+Independent QM, interaction-energy, torsion-profile and condensed-phase
+validation remain open.
 
 Bonded lookup first retains native exact/wildcard terms. Only the new research
 model can fill a missing term with a documented **single substitution**:
@@ -116,8 +113,8 @@ uncalibrated research transfer, never silently applied to complete templates.
 No general substitution search or invented force constants are used.
 
 The public algorithmic reference is [CGenFF Automation II](https://doi.org/10.1021/ci3003649).
-It describes a broader charge-increment/analogy approach; this implementation
-neither reproduces the official rule base nor establishes equivalent accuracy.
+It describes the broader CGenFF charge-increment and analogy approach.
+The local builder implements the rules documented here.
 
 ## Solution pH and explicit molecular state
 
@@ -164,9 +161,8 @@ torsions. Research analogies are resolved explicitly before label adaptation; th
 LJ, pair types and NBFIX. An [OpenMM GromacsTopFile](https://docs.openmm.org/latest/api-python/generated/openmm.app.gromacstopfile.GromacsTopFile.html)
 static energy/force comparison checks native versus adapted topology at identical
 coordinates on the Reference platform (absolute tolerances 1e-6 kJ/mol and
-1e-5 kJ/mol/nm). This is a conversion check using one engine, not an independent
-cross-engine force-field benchmark. Native `grompp -maxwarn 0` must also pass.
-No integrator steps, GROMACS minimization or MD trajectory are executed.
+1e-5 kJ/mol/nm). This single-engine conversion test also requires native
+`grompp -maxwarn 0`. The test ends before integration.
 
 `topology/<ligand>_assignment.json` travels in the downloadable ZIP. It contains
 source/model/software identities, charge contributions for research assignments,
@@ -183,8 +179,8 @@ gmxbuilder charmm-compat inspect --ff charmm36m --smiles CCCCO
 ```
 
 `inspect` produces a research report without coordinates or simulation files.
-It does not certify topology completeness before the actual coordinate-based
-Check. A build configuration uses:
+Run the coordinate-based Check to verify topology completeness.
+Use the following build configuration.
 
 ```yaml
 modules:

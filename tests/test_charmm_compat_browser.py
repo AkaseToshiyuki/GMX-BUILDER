@@ -63,6 +63,28 @@ def test_local_default_inputs_research_toggle_and_upload_preservation(page):
         "const done=arguments[0]; refreshForceFieldCompatibility().then(done);"
     )
     assert selector.first_selected_option.get_attribute("value") == "cgenff"
+    page.execute_script("""
+        _cgenffUploads.LIG = {ready: true, force_field: 'charmm36m'};
+        const original = window.fetch;
+        const errorBody = JSON.stringify({error: 'Validation queue is full'});
+        window.fetch = (url, options) => String(url).includes('/api/cgenff-upload/')
+          ? Promise.resolve(new Response(errorBody, {status: 503}))
+          : original(url, options);
+        const inputs = [['[data-cgenff-mol2]', 'LIG.mol2'], ['[data-cgenff-str]', 'LIG.str']];
+        for (const [selector, filename] of inputs) {
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(['candidate'], filename));
+          document.querySelector(selector).files = transfer.files;
+        }
+        document.querySelector('[data-cgenff-status="LIG"]').previousElementSibling.click();
+    """)
+    WebDriverWait(page, 5).until(
+        lambda _: (
+            "Last confirmed package"
+            in page.find_element(By.CSS_SELECTOR, '[data-cgenff-status="LIG"]').text
+        )
+    )
+    assert page.execute_script("return collectCGenFFParameters()") == {"LIG": {"uploaded": True}}
     selector.select_by_value("charmm_compat")
     page.execute_script("_cgenffUploads.LIG = {ready: true, force_field: 'charmm36m'};")
     assert (
@@ -205,3 +227,108 @@ def test_automatic_default_and_late_identification_cannot_replace_override(page)
         )
         == {}
     )
+
+
+def test_cgenff_download_and_review_require_explicit_confirmation(page):
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    page.execute_script("""
+        state.taskId = 'test-download';
+        initSimParams();
+        state.taskType = {pipeline: 'solvator', visible_modules: ['forcefield']};
+        const panel = document.getElementById('panel-forcefield');
+        panel.classList.add('active'); panel.style.display = 'block';
+        document.getElementById('ff-protein').value = 'charmm36m';
+        document.getElementById('ff-ligand').replaceChildren(new Option('CGenFF','cgenff'));
+        window._ffCompatibility={ligand_names:['LIG']};
+        setLigandEnvironmentPH(7.4);
+        _cgenffUploads.LIG={ready:true,force_field:'charmm36m'};
+        const original = window.fetch;
+        window.fetch=async (url,options)=>{
+          if (!String(url).includes('/api/ligand-chemistry/')) return original(url,options);
+          const {backend,ligand_pH}=JSON.parse(options.body);
+          const result=backend==='cgenff_prepare' ?
+            {mol2:'candidate',filename:'LIG.mol2',net_charge:1,smiles:'[NH4+]'} :
+            {review:{status:'mismatch',mol2_residue:'MOL',str_residue:'S-EXT',
+              net_charge:0,predicted_charge:1,pH:ligand_pH,confirmation:'token'+ligand_pH,
+              differences:[{atom:'N1',uploaded_h:2,predicted_h:3}]}};
+          return new Response(JSON.stringify(result));
+        };
+        document.addEventListener('click', e=>{
+          if (e.target.download) { e.preventDefault(); window.downloaded = e.target.download; }
+        });
+        renderLigandChargeInputs();
+    """)
+    wait = WebDriverWait(page, 5)
+    check = '[data-cgenff-confirm="LIG"]'
+    wait.until(lambda _: page.find_elements(By.CSS_SELECTOR, check))
+    assert "S-EXT" in page.find_element(By.CSS_SELECTOR, "[data-cgenff-review]").text
+
+    def selected():
+        return page.execute_script(
+            "return buildModuleConfig('forcefield').forcefield.cgenff_confirmations;"
+        )
+
+    assert selected() == {}
+    page.find_element(By.CSS_SELECTOR, "[data-cgenff-download]").click()
+    wait.until(lambda _: page.execute_script("return window.downloaded") == "LIG.mol2")
+    assert selected() == {}
+    page.find_element(By.CSS_SELECTOR, check).click()
+    assert selected() == {"LIG": "token7.4"}
+    page.execute_script("setLigandEnvironmentPH(7)")
+    assert selected() == {}
+    wait.until(lambda _: page.find_elements(By.CSS_SELECTOR, check))
+    assert not page.find_element(By.CSS_SELECTOR, check).is_selected()
+
+
+def test_multi_ligand_opt_in_and_gaff_explicit_state_payload(page):
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import Select, WebDriverWait
+
+    page.execute_script("""
+        state.taskId='ligand-state-browser';
+        state.taskType={pipeline:'solvator',visible_modules:['forcefield']};
+        document.getElementById('panel-forcefield').classList.add('active');
+        initSimParams();
+        const select=document.getElementById('ff-ligand');
+        select.replaceChildren(new Option('Local','charmm_compat'),new Option('GAFF2','gaff2'));
+        window._ffCompatibility={family:'charmm',ligand_names:['LIG','ABC']};
+        window.requests=[];
+        window.fetch=async (url,options) => {
+          if (String(url).includes('/api/ligand-charge-suggestions/')) {
+            const inputs=JSON.parse(options.body);
+            requests.push(inputs);
+            const manual=!!inputs.charmm_compat_smiles.LIG;
+            return {ok:true,json:async()=>({pH:7,suggestions:{LIG:{pH:7,status:'ok',
+              method:manual?'user_smiles':'auto',net_charge:manual?-1:0,
+              formula:manual?'C2H5O-':'C2H6O'}}})};
+          }
+          return {ok:true,json:async()=>({ligands:{}})};
+        };
+        renderLigandChargeInputs();
+    """)
+    assert not page.find_element(By.ID, "ff-amber-hint").is_displayed()
+    page.find_element(By.ID, "ff-charmm-research-1").click()
+    config = page.execute_script("return buildModuleConfig('forcefield').forcefield")
+    assert config["charmm_compat_research_ligands"] == ["ABC"]
+    page.execute_script("""
+        window._ffCompatibility.family='amber';
+        document.getElementById('ff-ligand').value='gaff2';
+        renderLigandChargeInputs();
+    """)
+    Select(
+        page.find_element(By.CSS_SELECTOR, '[data-charmm-identity-source="LIG"]')
+    ).select_by_value("smiles")
+    page.find_element(By.CSS_SELECTOR, '[data-charmm-smiles="LIG"]').send_keys("CC[O-]")
+    WebDriverWait(page, 5).until(
+        lambda d: (
+            d.find_element(By.CSS_SELECTOR, '[data-ligand-charge="LIG"]').get_attribute("value")
+            == "-1"
+        )
+    )
+    config = page.execute_script("return buildModuleConfig('forcefield').forcefield")
+    assert config["charmm_compat_smiles"] == {"LIG": "CC[O-]"}
+    assert config["charmm_compat_allow_research"] is False
+    assert "charmm_compat_research_ligands" not in config
+    assert page.execute_script("return requests.at(-1).charmm_compat_smiles.LIG") == "CC[O-]"

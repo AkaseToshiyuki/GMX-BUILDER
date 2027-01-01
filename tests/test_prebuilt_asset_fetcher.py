@@ -136,3 +136,49 @@ def test_checkout_fetches_only_its_verified_asset_from_origin_lfs(tmp_path, monk
     assert "lfs.fetchexclude=" in fetched
     assert "lfs.url=https://example.invalid/private/project.git/info/lfs" in fetched
     assert fetched[-2:] == ["smudge", "assets.tar.xz"]
+
+
+def test_martini_bootstrap_and_cached_digest(tmp_path, monkeypatch):
+    import io
+
+    name = "martini_v3.0.0.itp"
+    directory = SCRIPT.parents[1] / "src/gmxbuilder/data/martini3"
+    payload = (directory / "v3.0.0" / name).read_bytes()
+    (tmp_path / "manifest.json").write_bytes((directory / "manifest.json").read_bytes())
+    target = tmp_path / "v3.0.0" / name
+    target.parent.mkdir()
+    pointer = b"version https://git-lfs.github.com/spec/v1\n"
+    target.write_bytes(pointer)
+    monkeypatch.setattr(fetcher, "_checkout_lfs_object", lambda *_: False)
+    monkeypatch.setattr(fetcher, "urlopen", lambda *_, **__: io.BytesIO(payload))
+    assert fetcher.fetch_martini(tmp_path) == f"downloaded: {name}"
+    assert target.read_bytes() == payload
+    monkeypatch.setattr(fetcher, "urlopen", lambda *_, **__: io.BytesIO(payload[:-1] + b"x"))
+    assert fetcher.fetch_martini(tmp_path) == f"present: {name}"
+    target.write_bytes(pointer)
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        fetcher.fetch_martini(tmp_path)
+    assert target.read_bytes() == pointer
+
+
+def test_release_documents_check_both_locales_before_staging(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+
+    stage = runpy.run_path(str(SCRIPT.with_name("release_documents.py")))["stage_documents"]
+    output = tmp_path / "output"
+    for suffix in ("", ".zh-CN"):
+        (tmp_path / f"USER_MANUAL{suffix}.pdf").touch()
+        (tmp_path / f"RELEASE_NOTES_2.3.4{suffix}.md").write_text("# GMXBUILDER 2.3.4\n")
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda cmd, **_: "2.3.1" if "zh-CN" in cmd[-2] else "2.3.4"
+    )
+    with pytest.raises(ValueError, match="cover"):
+        stage("v2.3.4", output, tmp_path)
+    assert not output.exists()
+    monkeypatch.setattr(subprocess, "check_output", lambda *_, **__: "2.3.4")
+    stage("v2.3.4", output, tmp_path)
+    assert len(list(output.iterdir())) == 4
+    (tmp_path / "RELEASE_NOTES_2.3.4.md").write_text("# GMXBUILDER 2.3.3\n")
+    with pytest.raises(ValueError, match="notes"):
+        stage("v2.3.4", output, tmp_path)

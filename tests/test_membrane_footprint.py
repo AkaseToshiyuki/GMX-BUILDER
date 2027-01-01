@@ -8,7 +8,7 @@ from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.modules.membrane.builder import MembraneBuilder
-from tests.prerequisites import require_v4_entries, requires_lfs_assets
+from tests.prerequisites import require_v4_entries
 
 EXCLUSION = MembraneBuilder._PROTEIN_EXCLUSION_XY
 SPACING = MembraneBuilder._DENSE_GRID_SPACING
@@ -120,7 +120,6 @@ def rebuilt():
     )
 
 
-@requires_lfs_assets
 def test_periodic_clearance_automatically_adds_lipids_instead_of_leaving_holes(rebuilt):
     baseline, result, _ = rebuilt
     assert result.success
@@ -148,7 +147,6 @@ def test_different_leaflet_apls_are_balanced_without_diluting_the_smaller_lipid(
     assert counts == [134, 100]
 
 
-@requires_lfs_assets
 def test_the_solute_sits_at_the_centre_of_its_own_box(rebuilt):
     """Its distance to its periodic image is not a lipid tail's business.
 
@@ -163,7 +161,6 @@ def test_the_solute_sits_at_the_centre_of_its_own_box(rebuilt):
     assert np.allclose(centre, 0.0, atol=0.05)
 
 
-@requires_lfs_assets
 def test_checked_counts_and_species_survive_resume(rebuilt, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

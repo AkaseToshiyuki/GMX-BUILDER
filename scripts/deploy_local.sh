@@ -57,7 +57,7 @@ fi
 # matches the repository: an uncommitted change is served while both report the
 # same number. That is the same shape as the problem this script exists for,
 # so it is checked rather than assumed.
-dirty="$(git -C "$REPO_ROOT" status --porcelain -- src scripts 2>/dev/null || true)"
+dirty="$(git -C "$REPO_ROOT" status --porcelain -- src scripts)"
 if [[ -n "$dirty" ]]; then
     if (( allow_dirty )); then
         echo "Warning: deploying an uncommitted working tree." >&2
@@ -73,28 +73,42 @@ if [[ -n "$dirty" ]]; then
 fi
 
 if (( ! check_only )); then
-    worker_units="$(systemctl --user list-units --type=service --state=active,activating \
-        'gmxbuilder-op-*.service' --no-legend --plain 2>/dev/null || true)"
+    # Hold the same exclusive lock as install-local.sh until readiness is verified.
+    lock_path="${GMXBUILDER_INSTALL_LOCK:-${XDG_STATE_HOME:-$HOME/.local/state}/gmxbuilder/install.lock}"
+    mkdir -p "$(dirname "$lock_path")"
+    exec 9>>"$lock_path"
+    flock -n 9 || { echo "Refusing to restart: installation or submission in progress." >&2; exit 1; }
+    worker_units="$(systemctl --user list-units --type=service --state=active,activating,deactivating,reloading \
+        'gmxbuilder-op-*.service' gmxbuilder-local-v4.service gmxbuilder-v4-library.service --no-legend --plain)" ||
+        { echo "Refusing to restart: cannot query workers." >&2; exit 1; }
     if [[ -n "$worker_units" ]]; then
-        echo "Refusing to restart while isolated Web operations are active:" >&2
-        echo "$worker_units" >&2
+        echo "Refusing to restart while workers are active: $worker_units" >&2
         exit 1
     fi
-    # Refuse to interrupt work in progress. A restart drops in-flight builds,
-    # and a build can represent an hour of GROMACS time.
-    health="$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
-    if [[ -n "$health" ]]; then
-        active="$(sed -n 's/.*"builds_active"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' <<<"$health")"
-        queued="$(sed -n 's/.*"builds_queued"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' <<<"$health")"
-        operations="$(sed -n 's/.*"operations_active"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' <<<"$health")"
-        operation_queue="$(sed -n 's/.*"operations_queued"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' <<<"$health")"
-        if [[ "${active:-0}" != "0" || "${queued:-0}" != "0" || "${operations:-0}" != "0" || "${operation_queue:-0}" != "0" ]]; then
-            echo "Refusing to restart: ${active:-?} build(s) running, ${queued:-?} queued." >&2
-            echo "Wait for them to finish, or restart deliberately with systemctl." >&2
-            echo "Managed operations: ${operations:-0} running, ${operation_queue:-0} queued." >&2
-            exit 1
-        fi
-    fi
+    state="$(systemctl --user show "$SERVICE" -p ActiveState --value)" ||
+        { echo "Refusing to restart: cannot query service." >&2; exit 1; }
+    case "$state" in
+        inactive|failed) ;;
+        active)
+            health="$(curl -fsS --max-time 5 "$HEALTH_URL")" ||
+                { echo "Refusing to restart: check GMXBUILDER_HEALTH_URL for detailed health." >&2; exit 1; }
+            python3 -c '
+import json, sys
+try:
+    health = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Refusing to restart: invalid detailed health response.")
+if (not isinstance(health, dict) or health.get("status") != "ok"
+        or health.get("installation_lock_supported") is not True):
+    sys.exit("Refusing to restart: cannot verify service health or admission lock.")
+for key in ("builds_active", "builds_queued", "operations_active", "operations_queued"):
+    count = health.get(key)
+    if type(count) is not int or count != 0:
+        sys.exit(f"Refusing to restart: {key} is missing, invalid or nonzero.")
+' <<<"$health"
+            ;;
+        *) echo "Refusing to restart: unexpected service state $state." >&2; exit 1 ;;
+    esac
 
     # The unit runs a generated launcher, and install-local.sh is what
     # generates it. A restart therefore picks up source changes but never
@@ -131,8 +145,12 @@ if (( ! check_only )); then
 
     # Poll rather than sleep a fixed interval: start-up time varies with the
     # hardware probe, and a fixed wait is either too slow or occasionally short.
-    for _ in $(seq 1 30); do
-        [[ -n "$(live_version)" ]] && break
+    # Hardware discovery on a cold service can itself take more than 15s.
+    # Count wall time, including HTTP timeouts, and wait for the intended build.
+    startup_deadline=$((SECONDS + 60))
+    while (( SECONDS < startup_deadline )); do
+        [[ "$(live_version)" == "$expected" ]] && break
+        systemctl --user is-failed --quiet "$SERVICE" && break
         sleep 0.5
     done
 fi

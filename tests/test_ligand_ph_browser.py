@@ -115,3 +115,94 @@ def test_charmm_records_ph_without_silently_changing_explicit_state(page):
     assert "overrides retain their supplied state" in page.execute_script(
         "return document.getElementById('ff-ligand-charges').textContent;"
     )
+
+
+@pytest.mark.parametrize("workflow", ["membrane-bilayer", "solvator"])
+@pytest.mark.parametrize("ligand", ["none", "gaff2", "cgenff", "charmm_compat"])
+def test_protein_ph_change_respects_checked_ligand_dependency(page, workflow, ligand):
+    result = page.execute_async_script(
+        """
+        const [workflow,ligand,done]=arguments;
+        (async()=>{
+          const steps=['input','forcefield','structure',workflow==='solvator'?'solvation':'orient'];
+          Object.assign(state,{taskId:'pH',taskType:{id:workflow,visible_modules:steps},
+                               currentStepIdx:2,wizardSteps:steps});
+          document.querySelectorAll('.panel').forEach(el=>el.classList.toggle('active',el.id==='panel-structure'));
+          markStepComplete(0);markStepComplete(1);markStepComplete(2);
+          window._checkedConfig={forcefield:{ligand_ff:ligand,ligand_pH:7},structure:{pH:7}};
+          const input=document.getElementById('proc-pH');
+          for (const v of ['', '7.4']) {
+            input.value=v;
+            input.dispatchEvent(new Event('input',{bubbles:true}));
+          }
+          const prior=_checkedSteps.has('forcefield'),stale=_checkedSteps.has('structure');
+          // Isolate the navigation logic from the pKa engine.
+          window.validateStructureProtonationReady=()=>'';
+          const sent=[];
+          window._apiFetch=async(url, options)=>{
+            sent.push(JSON.parse(options.body).config.pH);
+            return {status:'ok',metrics:{}};
+          };
+          await _doCheckStep('structure','structure-check-status','structure-check-btn');
+          const panel=document.getElementById('panel-structure');
+          const next=panel.querySelector('.next-btn');
+          const enabled=!next.disabled, back=panel.querySelector('.missing-prerequisite button');
+          window.GMXOrientation.aa.enter=()=>{};
+          next.click();
+          return {prior,stale,sent,enabled,step:state.currentStepIdx,
+                  recovery:!!back?.textContent.includes('Step 2')};
+        })().then(done,e=>done({error:e.message}));
+        """,
+        workflow,
+        ligand,
+    )
+    free = ligand == "none"
+    assert result == dict(
+        prior=free,
+        stale=False,
+        sent=[7.4] if free else [],
+        enabled=free,
+        step=3 if free else 2,
+        recovery=not free,
+    )
+
+
+@pytest.mark.parametrize("workflow", ["membrane-bilayer", "solvator"])
+def test_revisiting_checked_structure_preserves_protonation_until_edit(page, workflow):
+    result = page.execute_async_script(
+        """
+        const [workflow,done]=arguments;
+        (async()=>{
+          const steps=['input','forcefield','structure',workflow==='solvator'?'solvation':'orient'];
+          Object.assign(state,{taskId:'test',taskType:{id:workflow,visible_modules:steps},
+                               currentStepIdx:2,wizardSteps:steps});
+          document.querySelectorAll('.panel').forEach(el=>el.classList.toggle('active',el.id==='panel-structure'));
+          markStepComplete(0);markStepComplete(1);
+          window._checkedConfig={forcefield:{ligand_ff:'none',ligand_pH:7}};
+          window.validateStructureProtonationReady=()=>'';
+          const calls=[];
+          window._apiFetch=async()=>{calls.push('check');return {status:'ok',metrics:{}}};
+          window.runProtonation=()=>calls.push('compute');
+          window.alert=()=>calls.push('alert');
+          window.GMXOrientation.aa.enter=()=>{};
+          await _doCheckStep('structure','structure-check-status','structure-check-btn');
+          const panel=document.getElementById('panel-structure');
+          const next=panel.querySelector('.next-btn');
+          goToWizardStep(2);
+          next.click();
+          const first=state.currentStepIdx;
+          goToWizardStep(2);
+          await new Promise(resolve=>setTimeout(resolve,650));
+          next.click();
+          const second=state.currentStepIdx;
+          goToWizardStep(2);
+          const input=document.getElementById('proc-pH');
+          input.value='8';input.dispatchEvent(new Event('input',{bubbles:true}));
+          next.click();
+          return {first,second,calls,edited:state.currentStepIdx,disabled:next.disabled,
+                  stale:!!panel.querySelector('.step-progress[data-state=done]')};
+        })().then(done,e=>done({error:e.message}));
+        """,
+        workflow,
+    )
+    assert result == dict(first=3, second=3, calls=["check"], edited=2, disabled=True, stale=False)

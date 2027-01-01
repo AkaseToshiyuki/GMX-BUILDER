@@ -7,6 +7,7 @@ import pytest
 from gmxbuilder.core.component import Component
 from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.exceptions import ModuleConfigError
+from gmxbuilder.core.step_metrics import compute_step_metrics
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.geometry.overlap import find_overlapping_atoms
@@ -19,6 +20,7 @@ from gmxbuilder.modules.export.layout import (
     TOPOLOGY_DIR,
 )
 from gmxbuilder.modules.forcefield.selector import ForceFieldSelector
+from gmxbuilder.modules.ions.add_ions import IonBuilder
 from gmxbuilder.modules.membrane.builder import MembraneBuilder
 from gmxbuilder.modules.modifications.processor import StructureProcessor
 from gmxbuilder.modules.solvation.solvate import SolvationBuilder
@@ -174,8 +176,30 @@ def test_membrane_padding_is_equal_from_both_lipid_water_interfaces():
     assert membrane_midpoint == pytest.approx(4.0)
 
 
+@pytest.mark.parametrize("protein_z", [(-2.5, 5.63), (-5.63, 2.5)])
+def test_solvation_enforces_asymmetric_charmm_cutoff_before_translation(protein_z):
+    system = _asymmetric_membrane_system(protein_z)
+    system.metadata["force_field"] = "charmm36m"
+    before = system.coordinates.copy()
+    limits = compute_step_metrics(system, "membrane")["membrane"]["z_padding"]
+    assert limits == pytest.approx({"minimum_nm": 4.9, "protrusion_nm": 3.63, "cutoff_nm": 1.2})
+    with pytest.raises(ModuleConfigError, match="Z Padding") as exc:
+        SolvationBuilder().run(system, {"box_padding": 4.0})
+    assert all(value in str(exc.value) for value in ("0.370 nm", "1.200 nm", "4.9 nm"))
+    np.testing.assert_array_equal(system.coordinates, before)
+
+    result = SolvationBuilder().run(system, {"box_padding": 4.9, "use_prebuilt_water": False})
+    solvation = result.system.metadata["solvation"]
+    assert solvation["z_face_clearance_nm"] == pytest.approx(1.27)
+    assert solvation["z_padding"] == limits
+    assert "clearance_warning" not in solvation
+    solvation["clearance_warning"] = "Legacy checkpoint needs more Z Padding"
+    with pytest.raises(ModuleConfigError, match="Legacy checkpoint"):
+        IonBuilder().run(result.system, {})
+
+
 def test_membrane_padding_rejects_protein_that_would_cross_box_boundary():
-    with pytest.raises(ModuleConfigError, match="Increase Z Padding to at least 1.00 nm"):
+    with pytest.raises(ModuleConfigError, match="Increase Z Padding to at least 2.0 nm"):
         SolvationBuilder().run(
             _asymmetric_membrane_system(),
             {
@@ -382,7 +406,7 @@ def test_complete_solvated_membrane_passes_grompp_and_mdrun(tmp_path, require_si
         .run(
             membrane,
             {
-                "box_padding": 0.6,
+                "box_padding": 1.5,
                 "overlap_scale": 0.8,
             },
         )
@@ -556,11 +580,47 @@ def test_solvation_keeps_protein_centred_when_lipid_atoms_cross_periodic_edges()
 
 
 def test_solvation_rejects_touching_protein_z_periodic_envelopes():
-    with pytest.raises(ModuleConfigError, match="envelopes touch"):
+    with pytest.raises(ModuleConfigError, match="Increase Z Padding to at least 1.0 nm"):
         SolvationBuilder().run(
             _asymmetric_membrane_system(protein_z=(-2, 2)),
             {
                 "box_padding": 0,
                 "remove_overlap": False,
             },
+        )
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_separate_water_layers_preserve_dry_coordinates_and_cutoff(sign):
+    system = _asymmetric_membrane_system((-2.5 * sign, 5.63 * sign))
+    system.metadata["force_field"] = "charmm36m"
+    limits = compute_step_metrics(system, "membrane")["membrane"]["z_padding_sides"]
+    bottom, top = (1.7, 4.9) if sign == 1 else (4.9, 1.7)
+    assert [limits[k]["minimum_nm"] for k in ("lower", "upper")] == [bottom, top]
+    config = {"padding_lower_nm": bottom, "padding_upper_nm": top, "use_prebuilt_water": False}
+    before = system.coordinates.copy()
+    for side in ("upper", "lower"):
+        key = f"padding_{side}_nm"
+        with pytest.raises(ModuleConfigError, match=side):
+            SolvationBuilder().execute(system, {**config, key: config[key] - 0.1})
+    wet = SolvationBuilder().execute(system, config).system
+    np.testing.assert_array_equal(before, system.coordinates)
+    assert wet.structure.dimensions()[2] == pytest.approx(10.6)
+    assert wet.metadata["solvation"]["membrane_interface_z_nm"] == pytest.approx(
+        [bottom, bottom + 4]
+    )
+    assert wet.metadata["solvation"]["z_face_clearance_nm"] == pytest.approx(1.2)
+    np.testing.assert_allclose(
+        wet.coordinates[: len(before)] - wet.coordinates[0], before - before[0], atol=1e-8
+    )
+    IonBuilder().run(wet, {})
+
+
+def test_separate_layers_validate_both_bounds_and_mode():
+    for upper in (None, 0.99, True, float("nan"), 20.01):
+        with pytest.raises(ModuleConfigError):
+            SolvationBuilder().validate_config({"padding_lower_nm": 2, "padding_upper_nm": upper})
+    with pytest.raises(ModuleConfigError):
+        SolvationBuilder().validate_config(
+            {"padding_lower_nm": 2, "padding_upper_nm": 3, "box_padding": 2}
         )

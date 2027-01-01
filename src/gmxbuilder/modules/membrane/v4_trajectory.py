@@ -8,7 +8,14 @@ import json
 import numpy as np
 from mdtraj.formats import XTCTrajectoryFile
 
+from gmxbuilder.geometry.inositol import (
+    PI_LIPIDS,
+    coordinate_mappings,
+    matches_headgroup,
+    ring_amplitudes,
+)
 from gmxbuilder.geometry.molecular_identity import validate_stereochemistry
+from gmxbuilder.modules.membrane.galactose_rings import RINGS, measure_rings, require_chairs
 from gmxbuilder.modules.membrane.lipid_ensemble import (
     orientation_population,
     orientation_summary,
@@ -68,6 +75,21 @@ class TrajectorySampler:
                     "selection": selection["record"],
                 }
             )
+            if name in RINGS:
+                from gmxbuilder.geometry.galactose import mapped_names
+                from gmxbuilder.geometry.molecular_identity import whole_molecule
+
+                initial = whole_molecule(
+                    structure.coordinates[indices[0]], bonds, structure.box_vectors
+                )
+                identity = validate_stereochemistry(lipid.smiles, elements, bonds, initial)
+                prepared[-1]["galactose_names"] = mapped_names(
+                    name, lipid.smiles, identity["mapping"]
+                )
+            if name in PI_LIPIDS:
+                prepared[-1]["inositol_mappings"] = coordinate_mappings(
+                    lipid.smiles, names, elements, bonds, force_field.startswith("charmm")
+                )
             for label, flag in (("upper", True), ("lower", False)):
                 composition[label][name] = int(np.sum(flags == flag))
         expected = {k: int(self.n_leaflet * v / 100) for k, v in protocol["composition"].items()}
@@ -91,6 +113,28 @@ class TrajectorySampler:
             ],
             dtype=int,
         )
+
+    @staticmethod
+    def ring_evidence(group, coordinates):
+        """Report native stereochemistry separately from instantaneous chair geometry."""
+        mappings = group["inositol_mappings"]
+        leaves = {
+            key: {"checked": 0, "stereo_failed": [], "chair_failed": []}
+            for key in ("upper", "lower")
+        }
+        for xyz, upper, molecule in zip(
+            coordinates, group["upper"], group["molecule_ids"], strict=True
+        ):
+            counts = leaves["upper" if upper else "lower"]
+            counts["checked"] += 1
+            q, rms = ring_amplitudes(xyz[list(mappings[0][0])])
+            for field, value in (("min_height_l2_nm", q), ("min_torsion_rms_deg", rms)):
+                counts[field] = min(counts.get(field, value), value)
+            if not any(matches_headgroup(xyz, m, chair=True) for m in mappings):
+                counts["chair_failed"].append(int(molecule))
+                if not any(matches_headgroup(xyz, m, chair=False) for m in mappings):
+                    counts["stereo_failed"].append(int(molecule))
+        return leaves
 
     @property
     def local_definition(self):
@@ -234,7 +278,20 @@ class TrajectorySampler:
             raise ValueError("Coordinate trajectory does not reach the recorded NPT end time")
         times, rows, valid, geometry, local_rows, errors = [], [], [], [], [], []
         target_index = next(i for i, g in enumerate(self.groups) if g is self.target_group)
+        ring_history = []
         for time, box, blocks, hydration in self.frames(path, include_hydration=True):
+            if labels := self.target_group.get("galactose_names"):
+                # Keep whole trajectory evidence separate from the pre-existing
+                # gate. A transient excursion must remain visible to reviewers.
+                ring_history.append(
+                    [
+                        [
+                            (r.get("theta_deg"), r.get("Q_nm"))
+                            for r in measure_rings(self.protocol["lipid"], labels, xyz)
+                        ]
+                        for xyz in blocks[target_index]
+                    ]
+                )
             metrics, passed, detail = self.metrics(box, blocks, allow_unmeasurable=True)
             if "measurement_error" in detail:
                 errors.append(
@@ -266,6 +323,14 @@ class TrajectorySampler:
             head_to_head_measurable=np.isfinite(series["head_to_head_nm"]),
             **series,
         )
+        if ring_history:
+            np.savez_compressed(
+                work / "trajectory_galactose.npz",
+                time_ps=times,
+                molecule_index=self.target_group["molecule_ids"],
+                rings=RINGS[self.protocol["lipid"]],
+                theta_Q=np.asarray(ring_history, dtype=float),
+            )
         result = assess_measured_series(times, series, errors)
         local_series = {key: np.array([row[key] for row in local_rows]) for key in local_rows[0]}
         result["local_conformations"] = local_evidence(times, local_series, self.local_definition)
@@ -301,18 +366,29 @@ class TrajectorySampler:
         np.savez_compressed(work / "trajectory_geometry.npz", time_ps=times, **geometry_series)
         return result
 
-    def collect(self, path, analysis, staging):
+    def collect(self, path, analysis, staging, *, evidence_path=None):
         target = self.protocol["lipid"]
         local = assess_local(analysis["local_conformations"])
         start, end = local["analysis_window_ps"]
         spacing = max(100.0, local["sample_spacing_ps"])
         next_time = start
         provenance, seen = [], set()
+        ring_reports = []
+        check_rings = target in RINGS
+        examined = rejected = unmeasurable = 0
+        gaps = []
         for time, box, blocks in self.frames(path):
             if time + 1e-3 < next_time or time > end:
                 continue
-            _, geometry_passed, _ = self.metrics(box, blocks, allow_unmeasurable=True)
+            examined += 1
+            _, geometry_passed, geometry = self.metrics(box, blocks, allow_unmeasurable=True)
+            gap = geometry.get("core_gap_nm")
+            if gap is not None and np.isfinite(gap):
+                gaps.append(float(gap))
+            else:
+                unmeasurable += 1
             if not geometry_passed:
+                rejected += 1
                 continue
             # A target conformer is sampled from this entire membrane. A
             # damaged host must not disappear behind target-only extraction.
@@ -326,8 +402,52 @@ class TrajectorySampler:
             for group, coordinates in zip(self.groups, blocks, strict=True):
                 if group["name"] != target:
                     continue
+                if "inositol_mappings" in group:
+                    rings = self.ring_evidence(group, coordinates)
+                    failed = sum(len(leaf["chair_failed"]) for leaf in rings.values())
+                    if failed:
+                        evidence = {
+                            "analysis_window_ps": [start, end],
+                            "first_failed_time_ps": time,
+                            "examined_frames": examined,
+                            "lipid": target,
+                            "inositol": rings,
+                            "disposition": "candidate_rejected",
+                        }
+                        if evidence_path is not None:
+                            evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
+                        raise ValueError(
+                            f"{target} native inositol geometry failed in "
+                            f"{failed}/{len(coordinates)} candidate molecules at {time:g} ps; "
+                            "candidate set rejected"
+                        )
                 for index, xyz in enumerate(coordinates):
                     xyz = canonical_coordinates(xyz, self.local_definition)
+                    if check_rings:
+                        rings = measure_rings(
+                            target, group.get("galactose_names", group["names"]), xyz
+                        )
+                        try:
+                            require_chairs(target, rings)
+                        except ValueError as exc:
+                            if evidence_path is not None:
+                                evidence_path.write_text(
+                                    json.dumps(
+                                        {
+                                            "disposition": "candidate_rejected",
+                                            "lipid": target,
+                                            "first_failed_time_ps": time,
+                                            "molecule_index": group["molecule_ids"][index],
+                                            "galactose_ring_diagnostics": rings,
+                                        },
+                                        indent=2,
+                                        allow_nan=False,
+                                    )
+                                    + "\n"
+                                )
+                            raise ValueError(
+                                f"{exc} at {time:g} ps, candidate set rejected"
+                            ) from exc
                     signature = hashlib.sha256(np.round(xyz, 5).tobytes()).hexdigest()
                     if signature in seen:
                         continue
@@ -344,9 +464,29 @@ class TrajectorySampler:
                             "leaflet": "upper" if group["upper"][index] else "lower",
                         }
                     )
+                    if check_rings:
+                        ring_reports.append({**provenance[-1], "rings": rings})
                     retained = True
             if retained:
                 next_time = time + spacing
+        evidence = {
+            "analysis_window_ps": [start, end],
+            "examined_frames": examined,
+            "geometry_rejected_frames": rejected,
+            "unmeasurable_core_frames": unmeasurable,
+            "core_gap_range_nm": [min(gaps), max(gaps)] if gaps else None,
+            "maximum_core_gap_nm": MAX_TAIL_CORE_GAP_NM,
+            "retained_conformers": len(provenance),
+        }
+        if ring_reports:
+            evidence["galactose_ring_diagnostics"] = ring_reports
+        if evidence_path is not None:
+            evidence_path.write_text(json.dumps(evidence, indent=2, allow_nan=False) + "\n")
         if not provenance:
-            raise ValueError("No real trajectory conformers passed V4 collection gates")
+            raise ValueError(
+                "No real trajectory conformers passed V4 collection gates: "
+                f"{rejected}/{examined} examined frames failed membrane geometry "
+                f"in [{start:g}, {end:g}] ps; core gap range {evidence['core_gap_range_nm']} nm; "
+                f"{unmeasurable} unmeasurable core frames"
+            )
         return provenance

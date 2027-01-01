@@ -1,6 +1,8 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
@@ -18,7 +20,6 @@ from gmxbuilder.modules.forcefield.lipid_policy import (
 )
 from gmxbuilder.modules.membrane.equilibrated_library import lipid_parameter_family
 from gmxbuilder.modules.membrane.lipid_orientation import infer_lipid_orientation
-from tests.prerequisites import requires_gaff_runtime
 
 
 def test_exact_lipid21_inventory_and_nonester_exclusion():
@@ -28,15 +29,36 @@ def test_exact_lipid21_inventory_and_nonester_exclusion():
     assert not lipid21_capability("PPCPL")[0]
 
 
-@requires_gaff_runtime
-def test_amber_backend_priority_and_coherent_fallback():
+def test_amber_backend_priority_and_coherent_fallback(
+    monkeypatch, unpopulated_default_lipid_library
+):
+    monkeypatch.setattr("gmxbuilder.modules.forcefield.gaff_backend.gaff_available", lambda: True)
     assert amber_lipid_backend(["DPPC"])[0] == "lipid21"
     assert amber_lipid_backend(["DPPC", "CHOL"])[0] == "lipid21"
     backend, reason = amber_lipid_backend(["DPPC", "DPPE"])
     assert backend == "lipid21"
     assert "exact Amber Lipid21" in reason
     assert amber_lipid_backend(["DPPC", "CER16"])[0] == "amber-mixed"
-    assert amber_lipid_backend(["DPPC", "GM1"])[0] is None
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [(None, None), ({}, None), ({"v4_protocol": {"revision": 4}}, "amber-mixed")],
+    ids=["missing", "legacy", "admitted"],
+)
+def test_amber_gm1_fallback_requires_v4(
+    metadata, expected, monkeypatch, unpopulated_default_lipid_library
+):
+    library = unpopulated_default_lipid_library
+    monkeypatch.setattr("gmxbuilder.modules.forcefield.gaff_backend.gaff_available", lambda: True)
+
+    def inspect(name, force_field, lipid_ff):
+        if (name, force_field, lipid_ff) == ("GM1", "amber14sb", "gaff2") and metadata is not None:
+            return SimpleNamespace(metadata=metadata)
+        return None
+
+    monkeypatch.setattr(library, "inspect", inspect)
+    assert amber_lipid_backend(["DPPC", "GM1"])[0] == expected
 
 
 def test_amber_candidates_include_exact_and_gaff_backends():

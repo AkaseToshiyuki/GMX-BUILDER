@@ -13,13 +13,8 @@ and it needs the network. This only checks that the files agree.
 from __future__ import annotations
 
 import re
-import sys
+import tomllib
 from pathlib import Path
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pragma: no cover - the 3.10 floor declared in pyproject
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -67,3 +62,21 @@ def test_the_slow_marker_is_registered():
     with (ROOT / "pyproject.toml").open("rb") as handle:
         markers = tomllib.load(handle)["tool"]["pytest"]["ini_options"]["markers"]
     assert any(marker.startswith("slow:") for marker in markers)
+
+
+def test_python_minimum_is_consistent_across_installation_and_ci():
+    import yaml
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    assert project["project"]["requires-python"] == lock["requires-python"] == ">=3.13"
+    assert project["tool"]["ruff"]["target-version"] == "py313"
+    installer = (ROOT / "install-local.sh").read_text()
+    assert "sys.version_info >= (3, 13)" in installer
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    assert workflow["env"]["UV_PYTHON"] == "3.13"
+    for name in ("test", "browser", "dependency-audit"):
+        job = workflow["jobs"][name]
+        assert "python-version" not in job.get("strategy", {}).get("matrix", {})
+        sync = [step["run"] for step in job["steps"] if step.get("run", "").startswith("uv sync")]
+        assert len(sync) == 1 and '--python "$UV_PYTHON"' in sync[0]

@@ -1,8 +1,8 @@
-"""Portable GROMACS, CPU and CUDA discovery.
+"""Portable GROMACS, CPU and GPU discovery.
 
 The web process has one explicit resource budget.  ``gmxbuilder serve``
 calculates it before importing the server, applies CPU affinity, and exposes
-only the requested CUDA devices to all child processes.
+only the requested GPU devices to all child processes.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 
-_gpu_probe_cache: dict[tuple[str, tuple[str, ...], int], tuple[bool, str | None]] = {}
+_gpu_probe_cache: dict[tuple[str, tuple[str, ...], int, str | None], tuple[bool, str | None]] = {}
 _COMMAND_TOKEN = re.compile(r"^[A-Za-z0-9_./+-]+$")
 
 
@@ -59,6 +59,8 @@ class HardwareCapabilities:
     configured_gpu_devices: tuple[str, ...]
     warnings: tuple[str, ...] = ()
 
+    hip_runtime_usable: bool = False
+
     @property
     def gmx_installed(self) -> bool:
         return self.gmx_path is not None
@@ -69,7 +71,7 @@ class HardwareCapabilities:
             self.gmx_installed
             and self.gmx_gpu_compiled
             and self.gmx_gpu_probe_passed
-            and self.cuda_runtime_usable
+            and (self.cuda_runtime_usable or self.hip_runtime_usable)
             and self.detected_gpu_count > 0
         )
 
@@ -91,6 +93,7 @@ class HardwareCapabilities:
             "gmx_gpu_probe_passed": self.gmx_gpu_probe_passed,
             "gmx_gpu_usable": self.gmx_gpu_usable,
             "cuda_runtime_usable": self.cuda_runtime_usable,
+            "hip_runtime_usable": self.hip_runtime_usable,
             "detected_gpu_count": self.detected_gpu_count,
             "detected_cpu_threads": self.detected_cpu_threads,
             "allowed_cpu_threads": self.allowed_cpu_threads,
@@ -165,6 +168,14 @@ def _gromacs_build_info(executable: str | None) -> tuple[str | None, str | None]
     gpu_match = re.search(r"GPU support:\s*([^\r\n]+)", output, re.IGNORECASE)
     version = version_match.group(1).strip() if version_match else None
     backend = gpu_match.group(1).strip() if gpu_match else None
+    if backend and "sycl" in backend.lower():
+        targets = re.search(r"^[ \t]*SYCL targets[ \t]*:(.*)$", output, re.I | re.M)
+        if targets:
+            target = targets[1].strip().lower()
+            if re.match(r"hip(?:[:;\s]|$)", target):
+                backend += " [HIP]"
+            elif re.fullmatch(r"cuda(?::[a-z0-9_,.+-]+)?", target):
+                backend += " [CUDA]"
     return version, backend
 
 
@@ -182,6 +193,35 @@ def _cuda_device_count() -> tuple[bool, int, str | None]:
     if status != 0:
         return False, 0, f"CUDA device enumeration failed with code {status}"
     return count.value > 0, max(0, int(count.value)), None
+
+
+def _amd_devices() -> tuple[list[str], str | None]:
+    """Use the exporter's ROCr-relative HIP ordinals, including inherited job masks."""
+    script = Path(__file__).resolve().parents[1] / "data/launchers/resources.bash"
+    try:
+        result = subprocess.run(
+            [
+                "bash",
+                "-eu",
+                "-c",
+                'source "$1"; visible=(); device=(); amd_devices; '
+                'for id in "${device[@]}"; do printf "%s\\n" "$id"; done',
+                "gmxbuilder",
+                str(script),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"ROCm enumeration failed: {exc}"
+    if result.returncode:
+        return [], f"ROCm enumeration failed: {result.stderr.strip()[-500:]}"
+    devices = result.stdout.splitlines()
+    if not devices or any(not token.isdecimal() for token in devices):
+        return [], "No usable AMD GPU was found in the ROCm allocation"
+    return devices, None
 
 
 def probe_gromacs_gpu(
@@ -381,7 +421,20 @@ def configure_runtime_resources(
 
     executable = find_gromacs_executable()
     version, gpu_backend = _gromacs_build_info(executable)
-    cuda_usable, visible_gpus, cuda_warning = _cuda_device_count()
+    hip = "hip" in (gpu_backend or "").lower() or "rocm" in (gpu_backend or "").lower()
+    mask_name = "HIP_VISIBLE_DEVICES" if hip else "CUDA_VISIBLE_DEVICES"
+    if hip:
+        available_devices, runtime_warning = _amd_devices()
+        visible_gpus = len(available_devices)
+        runtime_usable = bool(available_devices)
+    else:
+        runtime_usable, visible_gpus, runtime_warning = _cuda_device_count()
+        preconfigured = [
+            token.strip()
+            for token in os.environ.get(mask_name, "").split(",")
+            if token.strip() and token.strip() != "-1"
+        ]
+        available_devices = preconfigured or [str(index) for index in range(visible_gpus)]
     try:
         detected_gpus = max(0, int(os.environ.get("GMXBUILDER_DETECTED_GPU_COUNT", visible_gpus)))
     except ValueError:
@@ -389,7 +442,7 @@ def configure_runtime_resources(
     gpu_compiled = bool(
         gpu_backend and gpu_backend.strip().lower() not in {"disabled", "none", "no"}
     )
-    gpu_available = bool(executable and gpu_compiled and cuda_usable and visible_gpus)
+    gpu_available = bool(executable and gpu_compiled and runtime_usable and visible_gpus)
     requested_gpu = _nonnegative_int(
         gpu_count if gpu_count is not None else os.environ.get("GMXBUILDER_GPU_COUNT"),
         "GPU count",
@@ -399,29 +452,32 @@ def configure_runtime_resources(
         raise ValueError("GPU exposure was requested, but GROMACS was not found")
     if selected_gpu_count and not gpu_compiled:
         raise ValueError("GPU exposure was requested, but GROMACS has no GPU backend")
-    if selected_gpu_count and not cuda_usable:
-        raise ValueError("GPU exposure was requested, but the CUDA driver is unusable")
-
-    preconfigured = [
-        value.strip()
-        for value in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-        if value.strip() and value.strip() != "-1"
-    ]
-    available_devices = preconfigured or [str(index) for index in range(visible_gpus)]
+    runtime_name = "HIP" if hip else "CUDA"
+    if selected_gpu_count and not runtime_usable:
+        raise ValueError(
+            f"GPU exposure was requested, but the {runtime_name} driver is unusable: "
+            f"{runtime_warning}"
+        )
     if selected_gpu_count > len(available_devices):
         raise ValueError(
             f"Requested {selected_gpu_count} GPUs, but only "
-            f"{len(available_devices)} CUDA devices are available"
+            f"{len(available_devices)} {runtime_name} devices are available"
         )
     selected_devices = tuple(available_devices[:selected_gpu_count])
     warnings: list[str] = []
     gpu_probe_passed = False
     if selected_devices and executable:
-        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(selected_devices)
+        previous_mask = os.environ.get(mask_name)
+        os.environ[mask_name] = ",".join(selected_devices)
         gpu_probe_passed = True
         probe_error = None
         for logical_device in range(len(selected_devices)):
-            cache_key = (executable, selected_devices, logical_device)
+            cache_key = (
+                executable,
+                selected_devices,
+                logical_device,
+                os.environ.get("ROCR_VISIBLE_DEVICES") if hip else None,
+            )
             result = _gpu_probe_cache.get(cache_key)
             if result is None:
                 result = probe_gromacs_gpu(executable, logical_device)
@@ -433,6 +489,10 @@ def configure_runtime_resources(
                 break
         if not gpu_probe_passed:
             if requested_gpu is not None and requested_gpu > 0:
+                if previous_mask is None:
+                    os.environ.pop(mask_name, None)
+                else:
+                    os.environ[mask_name] = previous_mask
                 raise ValueError(probe_error or "GROMACS GPU probe failed")
             warnings.append(probe_error or "GROMACS GPU probe failed")
             selected_gpu_count = 0
@@ -444,6 +504,7 @@ def configure_runtime_resources(
     os.environ["GMXBUILDER_DETECTED_CPU_THREADS"] = str(detected_cpu_threads)
     os.environ["GMXBUILDER_DETECTED_GPU_COUNT"] = str(detected_gpus)
     os.environ["GMXBUILDER_CPU_IDS"] = ",".join(map(str, selected_cpu_ids))
+    os.environ["GMXBUILDER_GPU_RUNTIME"] = runtime_name
     os.environ["GMXBUILDER_GPU_COUNT"] = str(selected_gpu_count)
     os.environ["GMXBUILDER_GPU_IDS"] = ",".join(str(index) for index in range(selected_gpu_count))
     lipid_concurrency = min(2, selected_gpu_count) if selected_gpu_count else 1
@@ -451,7 +512,7 @@ def configure_runtime_resources(
         "GMXBUILDER_LIPID_THREADS",
         str(max(1, selected_cpu // lipid_concurrency)),
     )
-    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(selected_devices) if selected_devices else "-1"
+    os.environ[mask_name] = ",".join(selected_devices) if selected_devices else "-1"
     os.environ["GMXBUILDER_LIPID_LIBRARY_GPU"] = "1" if selected_gpu_count else "0"
     if executable:
         os.environ["GMX_BIN"] = executable
@@ -465,8 +526,8 @@ def configure_runtime_resources(
         warnings.append("GROMACS executable was not found")
     elif version is None:
         warnings.append("GROMACS version output could not be parsed")
-    if gpu_compiled and cuda_warning:
-        warnings.append(cuda_warning)
+    if gpu_compiled and runtime_warning:
+        warnings.append(runtime_warning)
     if executable and not gpu_compiled:
         warnings.append("Detected GROMACS build has no GPU backend")
 
@@ -477,7 +538,8 @@ def configure_runtime_resources(
         gmx_gpu_backend=gpu_backend,
         gmx_gpu_compiled=gpu_compiled,
         gmx_gpu_probe_passed=gpu_probe_passed,
-        cuda_runtime_usable=cuda_usable,
+        cuda_runtime_usable=runtime_usable and not hip,
+        hip_runtime_usable=runtime_usable and hip and gpu_probe_passed,
         detected_gpu_count=detected_gpus,
         detected_cpu_threads=detected_cpu_threads,
         allowed_cpu_threads=len(original_cpu_ids),
@@ -590,8 +652,16 @@ def configured_gpu_ids() -> tuple[int, ...]:
     return tuple(int(value) for value in raw.split(",") if value.strip())
 
 
+def gpu_visibility_variable() -> str:
+    return (
+        "HIP_VISIBLE_DEVICES"
+        if os.environ.get("GMXBUILDER_GPU_RUNTIME") == "HIP"
+        else "CUDA_VISIBLE_DEVICES"
+    )
+
+
 def configured_gpu_devices() -> tuple[str, ...]:
-    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    raw = os.environ.get(gpu_visibility_variable(), "")
     return tuple(
         value.strip() for value in raw.split(",") if value.strip() and value.strip() != "-1"
     )
@@ -606,7 +676,41 @@ def lipid_worker_threads(concurrency: int = 1) -> int:
     return min(budget, max(1, configured_cpu_cores() // max(1, int(concurrency))))
 
 
-def normalize_simulation_hardware(config: object | None) -> dict[str, object]:
+def cpu_allocation(available=None):
+    if available is None:
+        available = (
+            sorted(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else range(os.cpu_count() or 1)
+        )
+    # Prefer one hardware thread on each physical core.
+    physical = {}
+    for cpu in available:
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+        identity = topology.read_text().strip() if topology.is_file() else str(cpu)
+        physical.setdefault(identity, cpu)
+    cores = list(physical.values())
+    quota_path = Path("/sys/fs/cgroup/cpu.max")
+    if quota_path.is_file():
+        quota, period = quota_path.read_text().split()
+        if quota != "max":
+            cores = cores[: max(1, int(quota) // int(period))]
+    return cores
+
+
+def default_simulation_threads() -> int:
+    """Portable starting allocation per trajectory, capped by the builder's affinity."""
+    return _simulation_threads_for_affinity(available_cpu_ids())
+
+
+@lru_cache(maxsize=32)
+def _simulation_threads_for_affinity(cpu_ids: tuple[int, ...]) -> int:
+    return min(16, len(cpu_allocation(cpu_ids)))
+
+
+def normalize_simulation_hardware(
+    config: object | None, *, replicas: bool = False
+) -> dict[str, object]:
     """Validate portable execution defaults embedded in a generated package."""
     raw = {} if config is None else config
     if not isinstance(raw, dict):
@@ -630,7 +734,9 @@ def normalize_simulation_hardware(config: object | None) -> dict[str, object]:
     mode = str(raw.get("mode", "thread-mpi")).strip().lower()
     if mode not in {"thread-mpi", "external-mpi"}:
         raise ValueError("simulation hardware mode must be thread-mpi or external-mpi")
-    cpu_threads = _positive_int(raw.get("cpu_threads", 1), "Simulation CPU thread count")
+    cpu_threads = _positive_int(
+        raw.get("cpu_threads", default_simulation_threads()), "Simulation CPU thread count"
+    )
     mpi_ranks = _positive_int(raw.get("mpi_ranks", 1), "Simulation MPI rank count")
     assert cpu_threads is not None and mpi_ranks is not None
     if cpu_threads > 4096 or mpi_ranks > 4096:
@@ -659,16 +765,17 @@ def normalize_simulation_hardware(config: object | None) -> dict[str, object]:
     gpu_ids = [int(token) for token in gpu_tokens]
     if len(gpu_ids) != len(set(gpu_ids)):
         raise ValueError("simulation GPU IDs must not contain duplicates")
-    if use_gpu and not gpu_ids:
+    automatic = replicas and use_gpu and not gpu_ids and raw.get("gpu_count", 0) == 0
+    if use_gpu and not gpu_ids and not automatic:
         raise ValueError("select at least one GPU ID when GPU execution is enabled")
-    if use_gpu:
+    if use_gpu and not automatic:
         gpu_count = _positive_int(raw.get("gpu_count", len(gpu_ids)), "Simulation GPU count")
         assert gpu_count is not None
         if gpu_count > 256:
             raise ValueError("simulation GPU count must not exceed 256")
         if gpu_count != len(gpu_ids):
             raise ValueError("simulation gpu_count must equal the number of selected GPU IDs")
-        if gpu_count > mpi_ranks:
+        if not replicas and gpu_count > mpi_ranks:
             raise ValueError(
                 "simulation MPI rank count must be at least the selected GPU count; "
                 "one rank cannot drive multiple GPUs"

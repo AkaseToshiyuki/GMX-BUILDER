@@ -1488,12 +1488,23 @@ class StructureProcessor(BaseModule):
                     raise ModuleConfigError(
                         f"Protonation assignment targets non-titratable protein residue index {idx}"
                     )
-                allowed_names = {state.residue_name for state in titratable_states[original]}
+                allowed_names = {
+                    state.residue_name: state.charge for state in titratable_states[original]
+                }
                 assigned_name = entry["assigned_name"].strip().upper()
                 if assigned_name not in allowed_names:
                     raise ModuleConfigError(
                         f"Invalid protonation state {assigned_name!r} for {original} "
                         f"at residue index {idx}; expected one of {sorted(allowed_names)}"
+                    )
+                charge = allowed_names[assigned_name]
+                if (
+                    entry.get("charge", charge) != charge
+                    or system.residue_formal_charge(assigned_name) != charge
+                ):
+                    raise ModuleConfigError(
+                        f"Protonation charge mismatch for {assigned_name} at residue index {idx}. "
+                        "Recompute protonation with the selected force field."
                     )
             missing = [item for item in expected if item[0] not in assigned_set]
             if missing:
@@ -1979,5 +1990,24 @@ class StructureProcessor(BaseModule):
                     f"residue and were left in place"
                 )
         system.metadata["hydrogen_ordering"] = ordering
+
+        from gmxbuilder.modules.modifications.pocket_hydrogens import optimize_pocket_hydrogens
+
+        system.metadata.pop("pocket_hydrogens", None)
+        pocket = optimize_pocket_hydrogens(system, ff_name)
+        if pocket is not None:
+            system.metadata["pocket_hydrogens"] = pocket
+            remaining = pocket["after"]["count"]
+            log.append(
+                f"Protein–ligand short contacts: {pocket['before']['count']} to {remaining}, "
+                f"{len(pocket['rotations'])} hydrogen group(s) rotated"
+            )
+            if remaining:
+                pair = pocket["after"]["closest"][0]
+                log.append(
+                    f"WARNING: Review remaining short contacts before dynamics. Closest: "
+                    f"{pair['ligand']} and {pair['protein']} ({pair['nm']:.3f} nm). "
+                    "Heavy atoms and protonation were preserved."
+                )
 
         return ModuleResult(success=True, system=system, log=log)

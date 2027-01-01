@@ -4,6 +4,11 @@
   const readOnlyPosts = /^\/api\/(forcefield-compatibility|ligand-charge-suggestions|ligand-chemistry)\/[a-f0-9]+$/;
   const transientStatus = new Set([408, 502, 503, 504]);
 
+  function retryDelay(response, fallback) {
+    const seconds = response?.status === 503 ? Number(response.headers?.get('Retry-After')) : 0;
+    return seconds > 0 && seconds <= 5 ? Math.max(fallback, seconds * 1000) : fallback;
+  }
+
   async function requestJson(url, options = {}, contract = {}) {
     const method = String(options.method || 'GET').toUpperCase();
     const canRetry = method === 'GET' || (method === 'POST' && readOnlyPosts.test(String(url)));
@@ -11,8 +16,15 @@
     for (let attempt = 0; ; attempt++) {
       if (!current()) throw new DOMException('Superseded request', 'AbortError');
       let response, payload, failure, transient = false;
+      // Reserve time for one fresh connection if the first read stalls,
+      // including after headers. The outer deadline still covers both tries.
+      const first = canRetry && !attempt && contract.firstAttemptMs ? new AbortController() : null;
+      const abort = () => first.abort();
+      const timer = first ? setTimeout(abort, contract.firstAttemptMs) : null;
+      if (first) options.signal?.addEventListener('abort', abort, {once:true});
       try {
-        response = await fetch(url, options);
+        response = await fetch(url, first ? {...options, signal:first.signal} : options);
+        if (response.status === 304 && contract.cached && current()) return contract.cached;
         try { payload = await response.json(); }
         catch (error) {
           if (error.name === 'AbortError') throw error;
@@ -33,14 +45,27 @@
           }
         }
       } catch (error) {
-        if (error.name === 'AbortError') throw error;
+        if (error.name === 'AbortError' && !first?.signal.aborted) throw error;
         failure = new Error('The server could not complete the request. Please retry.');
-        transient = error instanceof TypeError || error instanceof SyntaxError;
+        transient = (!response || response.ok || transientStatus.has(response.status)) &&
+          (first?.signal.aborted || error instanceof TypeError || error instanceof SyntaxError);
+      } finally {
+        if (first) {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', abort);
+        }
       }
       if (!current()) throw new DOMException('Superseded request', 'AbortError');
-      if (!failure) return payload;
+      if (!failure) {
+        if (contract.onResponse) contract.onResponse(response);
+        return payload;
+      }
+      // Terminal domain failures must be distinguished from gateway pages
+      // and interrupted reads, even when they use the same HTTP status.
+      failure.status = response?.status;
+      failure.payload = payload;
       if (!canRetry || !transient || attempt >= 1) throw failure;
-      await new Promise(resolve => setTimeout(resolve, 300));
+      await new Promise(resolve => setTimeout(resolve, retryDelay(response, 300)));
     }
   }
   async function json(url, options = {}, contract = {}) {
@@ -63,7 +88,7 @@
       clearTimeout(timer); options.signal?.removeEventListener('abort', abort);
     }
   }
-  window.GMXHttp = { json };
+  window.GMXHttp = { json, retryDelay };
   const reads = new Map();
   // Concurrent widgets observing the same URL share one bounded read.
   window.GMXPoll = {

@@ -11,10 +11,10 @@ from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.modules.coarse_grained.assets import load_manifest
 from gmxbuilder.modules.coarse_grained.backend import build_with_coby, normalize_solvation
 from gmxbuilder.modules.coarse_grained.common import (
-    molecule_type_charges,
     molecules_table,
     strict_bool,
     system_from_gro,
+    verify_martini_topology,
 )
 from gmxbuilder.modules.coarse_grained.workflow import CGWorkflowAdmission
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
@@ -43,7 +43,7 @@ class CGSystemCheckModule(CGWorkflowAdmission, BaseModule):
             {
                 "include_solvent": previous.get("include_solvent", True),
                 "salt_molarity": config.get("salt_molarity", previous.get("salt_molarity", 0.15)),
-                "padding_nm": previous.get("padding_nm", 2.0),
+                **{k: v for k, v in previous.items() if k.startswith("padding_")},
             },
             output.metadata,
         )
@@ -64,7 +64,7 @@ class CGSystemCheckModule(CGWorkflowAdmission, BaseModule):
         if built.num_atoms == 0 or not np.isfinite(built.structure.coordinates).all():
             raise ModuleConfigError("Final CG system is empty or contains non-finite coordinates")
         lengths = np.linalg.norm(built.structure.box_vectors, axis=1)
-        if np.any(lengths < 4.0):
+        if not np.isfinite(lengths).all() or np.any(lengths < 4.0):
             raise ModuleConfigError("Final CG periodic box is physically too small")
         residue_counts = Counter(str(name).upper() for name in built.structure.resnames)
         molecule_counts: Counter[str] = Counter()
@@ -72,23 +72,7 @@ class CGSystemCheckModule(CGWorkflowAdmission, BaseModule):
             molecule_counts[name] += count
         if normalized["include_solvent"] and residue_counts["W"] == 0:
             raise ModuleConfigError("Solvated CG system contains no Martini water")
-        charge_by_type = {"W": 0.0, "NA": 1.0, "CL": -1.0}
-        charge_by_type.update(
-            {name: float(values["charge"]) for name, values in load_manifest()["lipids"].items()}
-        )
-        charge_by_type.update(
-            molecule_type_charges(dict(output.metadata.get("cg_topology_texts") or {}).values())
-        )
-        unknown_types = sorted(name for name in molecule_counts if name not in charge_by_type)
-        if unknown_types:
-            raise ModuleConfigError(
-                "Cannot verify final net charge for molecule type(s): " + ", ".join(unknown_types)
-            )
-        net_charge = sum(charge_by_type[name] * count for name, count in molecule_counts.items())
-        if abs(net_charge) > 1e-4:
-            raise ModuleConfigError(
-                f"Final Martini system is not neutral (net charge {net_charge:+.4f} e)"
-            )
+        net_charge = verify_martini_topology(built, topology_text)
 
         actual_salt = None
         if normalized["include_solvent"]:
@@ -317,12 +301,17 @@ class CGSystemCheckModule(CGWorkflowAdmission, BaseModule):
         bb_z = structure.coordinates[bb_indices, 2]
         lower = float(orientation["lower_headgroup_z_nm"])
         upper = float(orientation["upper_headgroup_z_nm"])
-        spans = bool(float(np.min(bb_z)) < lower and float(np.max(bb_z)) > upper)
+        from gmxbuilder.geometry.membrane_pose import backbone_runs
+
+        runs = backbone_runs(
+            structure.coordinates[bb_indices], [structure.chain_ids[i] for i in bb_indices], cg=True
+        )
+        spans = any(bb_z[run].min() < lower and bb_z[run].max() > upper for run in runs)
         mapping = dict(system.metadata.get("cg_mapping") or {})
         model = str(mapping.get("protein_model", "folded"))
         if model == "tm_helix" and not spans:
             raise ModuleConfigError(
-                "TM-helix mode requires protein backbone beads to span both membrane interfaces; "
+                "TM-helix mode requires a continuous backbone spanning both interfaces; "
                 "adjust rotation or Z offset"
             )
         return {

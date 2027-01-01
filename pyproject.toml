@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gmxbuilder"
-version = "1.0.0"
+version = "1.0.50"
 description = "Build GROMACS membrane protein simulation systems with automated topology and MD parameter generation"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
@@ -15,7 +15,7 @@ authors = [
 ]
 dependencies = [
     "numpy>=1.24,<2.5",
-    "scipy>=1.10",
+    "scipy==1.17.1",
     "gemmi==0.7.5",
     "rdkit>=2024.3",
     "openmm>=8.2",
@@ -24,6 +24,7 @@ dependencies = [
     "click>=8.0",
     "PyYAML>=6.0",
     "Jinja2>=3.0",
+    "markdown-it-py>=4.2,<5",
     "fastapi>=0.100",
     "uvicorn>=0.23",
     "python-multipart>=0.0.5",
@@ -60,11 +61,20 @@ docs = [
 [project.scripts]
 gmxbuilder = "gmxbuilder.app:main"
 
+[tool.uv]
+constraint-dependencies = [
+    "filelock>=4.2.1",
+    "pillow>=13.0.0",
+]
+
 [tool.setuptools.package-dir]
 "" = "src"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/gmxbuilder/docs" = ["docs/USER_MANUAL.md", "docs/USER_MANUAL.zh-CN.md"]
 
 [tool.setuptools.package-data]
 gmxbuilder = ["data/**/*", "web/static/**/*", "web/templates/**/*"]
@@ -97,7 +107,7 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py313"
 
 [tool.ruff.lint]
 # Declared explicitly: ruff's default set omits E501, so the line-length above
@@ -110,6 +120,8 @@ target-version = "py310"
 # comments. The 43 B905 hits would require adding `strict=` to `zip()`, which
 # changes runtime behaviour on length mismatch and needs per-site review.
 select = ["E", "F", "I", "UP"]
+# timezone.utc is also valid on 3.13+ and occurs in provenance-hashed backends.
+ignore = ["UP017"]
 
 [tool.ruff.lint.per-file-ignores]
 # Conventional four-atom topology notation (i, j, k, l) is part of the

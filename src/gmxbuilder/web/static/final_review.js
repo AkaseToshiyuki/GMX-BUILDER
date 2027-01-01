@@ -84,8 +84,6 @@
       if (token !== request || selected !== ready || selected.task !== state.taskId) return;
       confirmed = { ...result, task: selected.task };
       _checkedSteps.add('final_review');
-      const legacy = document.getElementById('cg-confirm-system');
-      if (legacy) legacy.checked = true;
       message().textContent = '✓ This checkpoint is confirmed. Continue to Simulation Parameters.';
       updateNextButtonState();
       updateStepNavHighlight();

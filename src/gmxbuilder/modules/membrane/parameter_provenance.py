@@ -108,6 +108,26 @@ _CHECKDSH_PRIOR_RTP_HASH = "44d6eb51209527384f55076c10e54016de72998e1b5e38852ff4
 _PIP_TEMPLATE_POLICY_HASH = "6d1e088caa6ea5cb5fcd4a93d31c8624b475d9b2b2dffc8eb9ddeab6e125b512"
 
 
+# Only these source revisions were verified to reproduce the historical V4
+# lipid-library topology bytes. The bound-ligand branch requires protein and
+# the simulation-package restraints are opt-in at ExportModule only.
+_V4_TOPOLOGY_WRITER_HASHES = {
+    # 1.0.48: protein terms and ion identity checks. All 242 installed lipid
+    # topologies with solvent and Na/Cl reproduced the 1.0.47 bytes.
+    "4ef21a887fe505184b1f18e4b20b0f5af46ff2cb986efc6976f665f6603b22b3",
+    "86a976e50071ca0228048a3690166cf7700cec8afb82f73d9685ac2608e2b5b5",
+    "1202fe13ebd7290f540de563fe695a1502e443898f06515d800c322840587470",
+    # 1.0.37: external ligand checks and assignment reports only.
+    "f0a753af4e9ee315fd87b8b3e02da5caa6332ee288af630013b26afaa45e172a",
+}
+
+
+def sampling_writer_hash(digest: str) -> str:
+    if digest in _V4_TOPOLOGY_WRITER_HASHES:
+        return "5ce9933396e00dd8a5c38fe462c42f190a3980db9034a52cdfd6e344e4a0dbea"
+    return digest
+
+
 @lru_cache(maxsize=4096)
 def _file_hash(path: str, stamp: tuple[int, int, int]) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -126,12 +146,16 @@ def _implementation_hash(
     unchanged_pip_template: bool = True,
 ) -> str:
     digest = file_hash(path)
+    if relative == "io/top.py":
+        return sampling_writer_hash(digest)
     # 2026-10-03: Python 3.10 compatibility only. UTC -> timezone.utc affects
     # the replaced-cache timestamp, never atom types, charges or fitting.
     # Alias this exact source only; any subsequent edit still invalidates it.
-    if relative == "modules/forcefield/gaff_backend.py" and digest == (
-        "f191d9deb3c61e2cd189d95d1ff047867681957af0c48a60183c493f3c5b6205"
-    ):
+    if relative == "modules/forcefield/gaff_backend.py" and digest in {
+        "f191d9deb3c61e2cd189d95d1ff047867681957af0c48a60183c493f3c5b6205",
+        # 1.0.37: coordinate-defined ligands only. SMILES lipid path unchanged.
+        "daa133b342415d4738ab48c4d1b90b6445587c213185610bbc317a8d5c54ecb2",
+    }:
         return "6a4ee9aa3953a370d5fe24482d331823a1b9d5effa0eb03cd2f2dc9937653ab5"
     # Official PGR -> PGS source selection only. All 39 re-exported ITPs and
     # the shared atomtype table are identical; only seven seed geometries
@@ -144,6 +168,9 @@ def _implementation_hash(
     # records compare exactly against the preceding parser.
     if relative == "modules/forcefield/rtp_parser.py" and digest in {
         _CHECKDSH_RTP_HASH,
+        # 1.0.48: protein dihedral macros and OPLS residue names. All 156
+        # CHARMM lipid templates match the prior parser exactly.
+        "0c48c6a65a93f4a35bc6dfd9061ea27f2d1ac77d64966243083bf25b4eb8f978",
         "2fc864adfd03ea31bea4bbe8f3fd4ae8802eb585449fa340be9097e6fab79182",
     }:
         return _CHECKDSH_PRIOR_RTP_HASH

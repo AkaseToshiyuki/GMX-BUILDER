@@ -107,7 +107,7 @@ def test_fifo_persists_and_deduplicates_without_count_limit(tmp_path):
     assert restored.next() == first
     assert restored.snapshot(first["id"], now=1000)["queue_length"] == 2500
     assert restored.snapshot(first["id"], now=1000)["waited_seconds"] == 900
-    assert restored.snapshot(first["id"])["estimated_wait_seconds"] is None
+    assert restored.snapshot(first["id"])["estimated_wait_seconds"] == 0
     restored.update(first["id"], status="running", started=time.time())
     restored.enqueue(first["task_id"], "changed-input", "check", deadline, now=101)
     assert restored.next()["task_id"] != first["task_id"]
@@ -243,3 +243,65 @@ def test_migration_preserves_old_checkpoint_paths_and_cleans_expired(tmp_path, m
     assert input_path.read_text() == "retained input bytes"
     assert not (source / expired["task_id"]).exists()
     assert (mount / ".control/legacy-task-root/.metadata").read_text() == "metadata"
+
+
+def test_queue_eta_uses_latest_30_same_kind_and_stable_finish_ties(tmp_path):
+    q = ResourceQueue(tmp_path / "queue.db")
+    with q.connect() as db:
+        for i in reversed(range(40)):
+            db.execute(
+                "INSERT INTO operations(id,task_id,digest,kind,enqueued,expires,status,"
+                "started,finished) VALUES(?,?,?,?,?,1000,'completed',?,200)",
+                (str(i), str(i), "ok", "step", i, 200 - (i + 1)),
+            )
+        for i, kind, start in [(41, "build", 2), (42, "step", 501)]:
+            db.execute(
+                "INSERT INTO operations(id,task_id,digest,kind,enqueued,expires,status,"
+                "started,finished) VALUES(?,?,?,?,?,1000,'completed',?,500)",
+                (str(i), str(i), "ok", kind, i, start),
+            )
+    first = q.enqueue("x", "input", "step", 1000, now=30)
+    second = q.enqueue("y", "input", "step", 1000, now=31)
+    assert q.snapshot(second["id"], now=100)["estimated_wait_seconds"] == 16
+    assert (
+        q.snapshot(second["id"], now=100, pause_reason="memory")["estimated_wait_seconds"] is None
+    )
+    q.update(first["id"], status="running", started=95)
+    assert q.snapshot(first["id"], now=100)["estimated_wait_seconds"] is None
+    assert q.snapshot(second["id"], now=100)["estimated_wait_seconds"] == 11
+    assert q.snapshot(second["id"], now=120)["estimated_wait_seconds"] is None
+
+
+def test_quota_usage_snapshot_tracks_visible_blocks_during_unlink_and_replace(quota_mount):
+    from gmxbuilder.web.resource_policy import USAGE_XATTR
+
+    owner = "a" * 32
+    directory = quota_mount / "tasks" / owner
+    directory.mkdir(parents=True)
+
+    def check():
+        revision, free, [usage] = json.loads(os.getxattr(quota_mount, USAGE_XATTR + owner))
+        visible = 4096 + sum(
+            4096 * (1 + (path.stat().st_size + 4095) // 4096) for path in directory.iterdir()
+        )
+        assert usage == visible
+        stats = os.statvfs(quota_mount)
+        # The kernel may forget an unlinked, closed inode between observations.
+        assert free <= stats.f_bavail * stats.f_frsize
+        return revision, free
+
+    old = directory / "old"
+    old.write_bytes(b"x" * 4100)
+    rev, available = check()
+    with old.open("r+b") as handle:
+        old.unlink()
+        after, retained = check()
+        assert after > rev and retained == available
+        handle.truncate(20000)
+        assert check()[1] < retained
+        old.write_bytes(b"new")
+        other = directory / "other"
+        other.write_bytes(b"replace me")
+        old.replace(other)
+        check()
+    check()

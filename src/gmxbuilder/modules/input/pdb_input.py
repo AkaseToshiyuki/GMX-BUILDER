@@ -371,6 +371,10 @@ class PDBInputModule(BaseModule):
         # before this first stage and must remain available downstream.
         system = System(structure=structure, metadata=dict(system.metadata))
         self._detect_components(system)
+        from gmxbuilder.modules.ions.catalog import validate_ion_identities
+
+        for component in system.component_by_kind(ComponentKind.IONS):
+            validate_ion_identities(structure, component.atom_indices)
 
         system.metadata["pdb_path"] = str(pdb_path)
         system.metadata["num_atoms"] = structure.num_atoms

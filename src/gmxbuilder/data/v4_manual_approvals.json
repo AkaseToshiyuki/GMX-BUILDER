@@ -68,7 +68,7 @@
             "identical_bytes": true
           }
         ],
-        "md_evidence": "Private/reports/v4-reuse-observables-20260914/migration-CER18.log"
+        "md_evidence": "migration-CER18.log (SHA256 b11ab1f6e60572fa1f10494153bd2c36c2ec00ac3585bf5dfc64526a31b9388d)"
       }
     },
     {

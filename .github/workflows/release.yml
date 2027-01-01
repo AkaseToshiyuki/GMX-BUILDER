@@ -21,12 +21,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref_name }}
           lfs: true
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Verify tag and bundled payloads
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -46,8 +46,14 @@ jobs:
       - name: Verify distribution boundaries
         run: python scripts/verify_release_packages.py dist/release
       - name: Assemble release files
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          cp docs/USER_MANUAL.pdf docs/USER_MANUAL.zh-CN.pdf docs/RELEASE_NOTES_1.0.0.md docs/RELEASE_NOTES_1.0.0.zh-CN.md dist/release/
+          if ! command -v pdftotext >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y poppler-utils
+          fi
+          python scripts/release_documents.py "$RELEASE_TAG" dist/release
           cd dist/release
           sha256sum * > SHA256SUMS
       - name: Publish release
@@ -56,7 +62,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "GMXBUILDER $RELEASE_TAG" --notes-file docs/RELEASE_NOTES_1.0.0.md
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "GMXBUILDER $RELEASE_TAG" --notes-file "dist/release/RELEASE_NOTES_${RELEASE_TAG#v}.md"
           fi
           gh release upload "$RELEASE_TAG" dist/release/* --clobber
           gh release edit "$RELEASE_TAG" --draft=false --latest

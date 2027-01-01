@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from scipy.spatial import cKDTree
 
+from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.core.system import System
 from gmxbuilder.geometry.relax import (
@@ -19,7 +20,7 @@ from gmxbuilder.modules.membrane.builder import (
     _leaflet_headgroup_plane,
 )
 from gmxbuilder.modules.membrane.lipids import LipidRegistry
-from tests.prerequisites import require_v4_entries, requires_gaff_runtime, requires_lfs_assets
+from tests.prerequisites import require_v4_entries, requires_gaff_runtime
 
 
 def _distance_matrix(coords):
@@ -224,11 +225,15 @@ def test_lipid_trimming_retains_whole_molecules_and_aligned_atom_fields():
         metadata={"n_lipids": 3, "lipid_sizes": [2, 3, 4]},
     )
 
-    removed = MembraneBuilder._trim_leaflet_to_count(
-        leaflet, 2, np.random.default_rng(42), "upper", []
-    )
+    rng = np.random.default_rng(42)
+    # Enough survivors in total, but a required species was lost to clashes.
+    with pytest.raises(ModuleConfigError, match="upper leaflet requires 1 L4.*only 0"):
+        MembraneBuilder._trim_leaflet_to_count(leaflet, {"L1": 1, "L4": 1}, rng, "upper", [])
 
+    removed = MembraneBuilder._trim_leaflet_to_count(leaflet, {"L2": 1, "L3": 1}, rng, "upper", [])
     assert removed == 1
+    assert leaflet.metadata["lipid_sizes"] == [3, 4]
+    assert list(leaflet.structure.resnames) == ["L2"] * 3 + ["L3"] * 4
     assert leaflet.metadata["n_lipids"] == 2
     assert sum(leaflet.metadata["lipid_sizes"]) == leaflet.num_atoms
     for field_name in (
@@ -244,7 +249,6 @@ def test_lipid_trimming_retains_whole_molecules_and_aligned_atom_fields():
         assert len(getattr(leaflet.structure, field_name)) == leaflet.num_atoms
 
 
-@requires_lfs_assets
 @pytest.mark.slow
 def test_explicit_lipid_count_is_the_final_output_contract(empty_system):
     require_v4_entries(["POPC"], "amber14sb", "lipid21")
@@ -263,7 +267,6 @@ def test_explicit_lipid_count_is_the_final_output_contract(empty_system):
     assert membrane.metadata["n_lipids_lower"] == 64
 
 
-@requires_lfs_assets
 @pytest.mark.slow
 def test_popc_headgroup_spacing_matches_registered_bilayer_thickness(empty_system):
     require_v4_entries(["POPC"], "charmm36m", "charmm36m")
@@ -288,22 +291,6 @@ def test_popc_headgroup_spacing_matches_registered_bilayer_thickness(empty_syste
 
 @requires_gaff_runtime
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Correcting DAPC's structure made its four double bonds explicitly cis, "
-        "as arachidonoyl chains are. The old SMILES left them unspecified and "
-        "RDKit embedded them extended, so a single generated conformer spanned "
-        "the 3.3 nm reference thickness and the core sealed. A correctly kinked "
-        "20:4 chain reaches only 1.29 nm from its own headgroup, leaving a "
-        "1.02 nm gap that the interactive builder refuses by design -- it holds "
-        "the sealed-core invariant, and only the offline library workflow may "
-        "accept a gap it is about to equilibrate away. So this is a real "
-        "regression in interactive construction of polyunsaturated lipids that "
-        "have no library entry, not a stale assertion; it needs conformer "
-        "generation that extends chains along the bilayer normal."
-    ),
-)
 def test_explicit_lipid_count_preserves_apl_derived_periodic_box(empty_system):
     lipid = LipidRegistry.get("DAPC")
     count = 64
@@ -318,6 +305,7 @@ def test_explicit_lipid_count_preserves_apl_derived_periodic_box(empty_system):
     assert result.success
     assert result.system.structure.dimensions()[0] == pytest.approx(expected_xy)
     assert membrane.metadata["box_xy"] == pytest.approx(expected_xy)
+    assert membrane.metadata["orientation_quality"]["tail_core_gap_nm"] <= 0.62
     assert any("Box XY retained at APL target" in line for line in result.log)
     assert all("protein extent dominates" not in line for line in result.log)
 
@@ -480,8 +468,6 @@ def test_headgroup_plane_reuses_recorded_nonphospholipid_anchor():
 def test_builder_selects_usable_library_shape_without_bootstrap(monkeypatch, usable_second):
     from types import SimpleNamespace
 
-    from gmxbuilder.core.exceptions import ModuleConfigError
-
     calls = []
 
     def load(*args, **kwargs):
@@ -526,3 +512,95 @@ def test_builder_selects_usable_library_shape_without_bootstrap(monkeypatch, usa
         with pytest.raises(ModuleConfigError, match="pre-equilibrated library"):
             build()
         assert len(calls) == 33
+
+
+@requires_gaff_runtime
+@pytest.mark.slow
+@pytest.mark.parametrize("name", ["DAPC", "DAPE"])
+def test_polyunsaturated_bootstrap_matches_forcefield_geometry_and_cis_bonds(name):
+    from itertools import combinations
+
+    from rdkit import Chem
+
+    from gmxbuilder.geometry.molecular_identity import itp_graph, validate_stereochemistry
+    from gmxbuilder.geometry.rdkit_lipid import _validated_gaff_geometry
+    from gmxbuilder.modules.forcefield.gaff_backend import prepare_gaff_lipid
+
+    lipid = LipidRegistry.get(name)
+    template = prepare_gaff_lipid(name, lipid.smiles, lipid.charge)
+    names, elements, bonds = itp_graph(template.itp_path)
+    built = _validated_gaff_geometry(template, lipid.smiles)
+    assert names == template.atom_names
+    # Compare bond lengths and every 1–3 distance to the untouched ACPYPE structure.
+    adjacency = [set() for _ in names]
+    for a, b in bonds:
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+    pairs = list(bonds) + [pair for neighbors in adjacency for pair in combinations(neighbors, 2)]
+    a, b = np.array(pairs).T
+    ref = template.coordinates
+    np.testing.assert_allclose(
+        np.linalg.norm(built[a] - built[b], axis=1),
+        np.linalg.norm(ref[a] - ref[b], axis=1),
+        rtol=0,
+        atol=1e-7,
+    )
+    molecule = Chem.MolFromSmiles(lipid.smiles)
+    assert sum(bond.GetStereo() == Chem.BondStereo.STEREOZ for bond in molecule.GetBonds()) == 8
+    validate_stereochemistry(lipid.smiles, elements, bonds, built)
+
+
+@requires_gaff_runtime
+@pytest.mark.slow
+def test_scoped_gaff_geometry_reuse_preserves_coordinates_and_identity(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from shutil import copyfile
+
+    from gmxbuilder.geometry import rdkit_lipid as geometry
+    from gmxbuilder.modules.forcefield import gaff_backend
+
+    real = geometry._validated_gaff_geometry
+    calls = []
+
+    def counted(template, smiles):
+        calls.append(template.itp_path)
+        return real(template, smiles)
+
+    lipid = LipidRegistry.get("DAPC")
+
+    def build(cache):
+        return geometry.build_rdkit_lipid_geometry(
+            lipid.name,
+            lipid.smiles,
+            force_field="amber14sb",
+            lipid_ff="gaff2",
+            net_charge=lipid.charge,
+            gaff_geometry_cache=cache,
+        )
+
+    ref, names = build(None)
+    monkeypatch.setattr(geometry, "_validated_gaff_geometry", counted)
+    cache = {}
+    xyz, atoms = build(cache)
+    np.testing.assert_array_equal(xyz, ref)
+    xyz[:] = 0
+    np.testing.assert_array_equal(build(cache)[0], ref)
+    assert len(calls) == 1 and atoms == names
+    np.testing.assert_array_equal(build({})[0], ref)
+    assert len(calls) == 2
+
+    template = gaff_backend.prepare_gaff_lipid(lipid.name, lipid.smiles, lipid.charge)
+    scoped_itp = tmp_path / template.itp_path.name
+    copyfile(template.itp_path, scoped_itp)
+    scoped = replace(template, itp_path=scoped_itp)
+    monkeypatch.setattr(gaff_backend, "prepare_gaff_lipid", lambda *args: scoped)
+    np.testing.assert_array_equal(build(cache)[0], ref)
+    assert len(calls) == 3
+    scoped = replace(scoped, coordinates=template.coordinates + 0.125)
+    expected = real(scoped, lipid.smiles)
+    np.testing.assert_array_equal(build(cache)[0], expected)
+    assert len(calls) == 4
+    with scoped_itp.open("a") as stream:
+        stream.write("\n; updated template revision\n")
+    np.testing.assert_array_equal(build(cache)[0], expected)
+    assert len(calls) == 5

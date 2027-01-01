@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
@@ -125,6 +126,7 @@ class System:
         "HSD": 0.0,
         "HSE": 0.0,
         "HSP": 1.0,
+        "HISH": 1.0,
         "ASP": -1.0,
         "GLU": -1.0,
         "ASH": 0.0,
@@ -228,6 +230,50 @@ class System:
             return float(rounded)
         return float(self._RESIDUE_CHARGES.get(name, 0.0))
 
+    def protein_residue_charges(self, comp: Component) -> Iterator[tuple[list[int], float]]:
+        """Yield residue atom indices and formal charge, including prepared termini."""
+        grouped: dict[str, list[tuple[tuple[str, int, str], list[int]]]] = {}
+        lookup: dict[tuple[str, int, str], list[int]] = {}
+        for raw_index in comp.atom_indices:
+            index = int(raw_index)
+            key = (
+                str(self.structure.resnames[index]).strip().upper(),
+                int(self.structure.resids[index]),
+                str(self.structure.chain_ids[index]),
+            )
+            if key not in lookup:
+                lookup[key] = []
+                grouped.setdefault(key[2], []).append((key, lookup[key]))
+            lookup[key].append(index)
+
+        force_field = str(self.metadata.get("force_field", "")).strip().lower()
+        for residues in grouped.values():
+            for position, (key, indices) in enumerate(residues):
+                resname = key[0]
+                charge = None
+                if force_field and len(residues) > 1:
+                    end = "N" if position == 0 else ("C" if position == len(residues) - 1 else "")
+                    if (end == "N" and resname != "ACE") or (
+                        end == "C" and resname not in {"NME", "NH2"}
+                    ):
+                        try:
+                            from gmxbuilder.modules.forcefield.rtp_parser import (
+                                get_terminal_residue,
+                            )
+
+                            _variant, template = get_terminal_residue(force_field, resname, end)
+                            observed = {
+                                str(self.structure.atom_names[index]).strip() for index in indices
+                            }
+                            expected = {str(atom[0]).strip() for atom in template["atoms"]}
+                            if observed == expected:
+                                value = sum(float(atom[2]) for atom in template["atoms"])
+                                if abs(value - round(value)) <= 1e-3:
+                                    charge = float(round(value))
+                        except (FileNotFoundError, KeyError, ValueError):
+                            pass
+                yield indices, charge if charge is not None else self.residue_formal_charge(resname)
+
     def total_charge(self) -> float:
         """Net charge estimated from residue-level lookup.
 
@@ -242,56 +288,8 @@ class System:
             if comp.kind in (ComponentKind.SOLVENT, ComponentKind.IONS):
                 continue
             if comp.kind == ComponentKind.PROTEIN:
-                grouped: dict[str, list[tuple[tuple[str, int, str], list[int]]]] = {}
-                lookup: dict[tuple[str, int, str], list[int]] = {}
-                for raw_index in comp.atom_indices:
-                    index = int(raw_index)
-                    key = (
-                        str(self.structure.resnames[index]).strip().upper(),
-                        int(self.structure.resids[index]),
-                        str(self.structure.chain_ids[index]),
-                    )
-                    if key not in lookup:
-                        lookup[key] = []
-                        grouped.setdefault(key[2], []).append((key, lookup[key]))
-                    lookup[key].append(index)
-
-                force_field = str(self.metadata.get("force_field", "")).strip().lower()
-                for _chain, residues in grouped.items():
-                    for position, (key, indices) in enumerate(residues):
-                        resname = key[0]
-                        charge = None
-                        if force_field and len(residues) > 1:
-                            end = (
-                                "N"
-                                if position == 0
-                                else ("C" if position == len(residues) - 1 else "")
-                            )
-                            if (end == "N" and resname != "ACE") or (
-                                end == "C" and resname not in {"NME", "NH2"}
-                            ):
-                                try:
-                                    from gmxbuilder.modules.forcefield.rtp_parser import (
-                                        get_terminal_residue,
-                                    )
-
-                                    _variant, template = get_terminal_residue(
-                                        force_field, resname, end
-                                    )
-                                    observed = {
-                                        str(self.structure.atom_names[index]).strip()
-                                        for index in indices
-                                    }
-                                    expected = {str(atom[0]).strip() for atom in template["atoms"]}
-                                    if observed == expected:
-                                        value = sum(float(atom[2]) for atom in template["atoms"])
-                                        if abs(value - round(value)) <= 1e-3:
-                                            charge = float(round(value))
-                                except (FileNotFoundError, KeyError, ValueError):
-                                    pass
-                        total += (
-                            charge if charge is not None else self.residue_formal_charge(resname)
-                        )
+                for _indices, charge in self.protein_residue_charges(comp):
+                    total += charge
             elif comp.kind == ComponentKind.MEMBRANE:
                 from gmxbuilder.modules.membrane.lipids import LipidRegistry
 
@@ -360,24 +358,32 @@ class System:
     # Checkpoint persistence — one authoritative coordinate state per step
     # ------------------------------------------------------------------
 
-    def save_checkpoint(self, checkpoint_dir: Path) -> None:
+    def save_checkpoint(self, checkpoint_dir: Path, *, write_index=None) -> None:
         """Persist the System to a checkpoint directory.
 
         Writes:
           - system.npz   — coordinates, box_vectors, per-atom metadata
           - system.json  — components, topology, misc metadata
         """
-        import json
+        from gmxbuilder.core.checkpoint_status import staged_checkpoint
 
         self.structure.validate_atom_fields()
-        checkpoint_dir = Path(checkpoint_dir)
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        with staged_checkpoint(checkpoint_dir) as stage:
+            self._write_checkpoint(stage)
+            if write_index is not None:
+                write_index(self, stage / "index.ndx")
 
+    def _write_checkpoint(self, checkpoint_dir):
+        import json
+        import uuid
+
+        generation = uuid.uuid4().hex
         struct = self.structure
 
         # --- system.npz: all large numeric arrays ---
         npz_path = checkpoint_dir / "system.npz"
         arrays = {
+            "checkpoint_generation": generation,
             "coordinates": struct.coordinates,
             "box_vectors": struct.box_vectors,
         }
@@ -501,6 +507,7 @@ class System:
         data = {
             "structure_source_info": struct.source_info,
             "checkpoint_schema_version": _CHECKPOINT_SCHEMA_VERSION,
+            "checkpoint_generation": generation,
             "num_atoms": struct.num_atoms,
             "components": comps,
             "metadata": self.metadata,
@@ -552,6 +559,10 @@ class System:
         if missing:
             raise FileNotFoundError(f"Checkpoint files not found: {', '.join(missing)}")
 
+        from gmxbuilder.core.checkpoint_status import RECHECK, checkpoint_stamp, require_complete
+
+        require_complete(checkpoint_dir)
+        before = checkpoint_stamp(checkpoint_dir)
         # --- Validate .npz required arrays ---
         arrays = np.load(npz_path, allow_pickle=False)
         _REQUIRED_NPZ_KEYS = {"coordinates", "box_vectors", "atom_names", "resnames", "resids"}
@@ -565,6 +576,13 @@ class System:
         # --- Validate .json required keys ---
         with open(json_path) as fh:
             data = json.load(fh)
+        # Both open file handles now refer to a single generation. Legacy
+        # checkpoints have no generation field in either file.
+        require_complete(checkpoint_dir)
+        if before != checkpoint_stamp(checkpoint_dir) or arrays.get(
+            "checkpoint_generation"
+        ) != data.get("checkpoint_generation"):
+            raise ValueError(RECHECK)
         _REQUIRED_JSON_KEYS = {"num_atoms", "components"}
         missing_keys = _REQUIRED_JSON_KEYS - set(data.keys())
         if missing_keys:

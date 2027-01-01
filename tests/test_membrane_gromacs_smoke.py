@@ -11,7 +11,7 @@ from gmxbuilder.io.mdp import MDPWriter
 from gmxbuilder.io.top import TopologyWriter
 from gmxbuilder.modules.membrane.builder import MembraneBuilder
 from gmxbuilder.modules.modifications.processor import StructureProcessor
-from tests.prerequisites import require_v4_entries, requires_lfs_assets
+from tests.prerequisites import require_v4_entries
 from tests.test_gromacs_smoke import _find_gmx, _two_residue_system
 
 # Every test here drives a real external tool, so the whole module is slow;
@@ -21,7 +21,7 @@ from tests.test_gromacs_smoke import _find_gmx, _two_residue_system
 # failure: CI skips these for want of GROMACS, so the missing asset gate would
 # have surfaced the day CI gained one. Found by scripts/reproduce_ci.sh, which
 # strips the two independently.
-pytestmark = [pytest.mark.slow, requires_lfs_assets]
+pytestmark = pytest.mark.slow
 
 
 def _write_smoke_mdp(path: Path) -> None:
@@ -330,9 +330,27 @@ def test_plasmalogen_bilayer_passes_old_charmm_grompp(tmp_path):
     assert grompp.returncode == 0, grompp.stdout + "\n" + grompp.stderr
 
 
-def test_current_lipid_stream_passes_classic_charmm_grompp(tmp_path):
+@pytest.mark.parametrize("sterol", ["STIG", "CHOL"])
+def test_current_lipid_stream_passes_classic_charmm_grompp(tmp_path, sterol):
     """Newer CHARMM36 lipids must remain usable with classic protein terms."""
-    require_v4_entries(["DLIPA", "DLIPC", "DLIPE", "DLIPG", "DLIPS", "ERG", "PUPC"], "charmm36")
+    require_v4_entries(
+        [
+            "DLIPA",
+            "DLIPC",
+            "DLIPE",
+            "DLIPG",
+            "DLIPS",
+            "ERG",
+            "PUPC",
+            "LPC16",
+            "LPC18",
+            "LPE16",
+            "LYSPG",
+            "SITO",
+            sterol,
+        ],
+        "charmm36",
+    )
     gmx = _find_gmx()
     protein = (
         StructureProcessor().run(_two_residue_system("charmm36"), {"skip_protonation": True}).system
@@ -357,7 +375,7 @@ def test_current_lipid_stream_passes_classic_charmm_grompp(tmp_path):
                     {"name": "LPE16", "ratio": 17},
                     {"name": "LYSPG", "ratio": 17},
                     {"name": "SITO", "ratio": 16},
-                    {"name": "STIG", "ratio": 16},
+                    {"name": sterol, "ratio": 16},
                 ],
             },
             "n_lipids_per_leaflet": 64,
@@ -397,7 +415,17 @@ def test_current_lipid_stream_passes_classic_charmm_grompp(tmp_path):
 
 def test_generated_glyco_and_plant_sterols_pass_both_charmm_releases(tmp_path, require_simulation):
     """Generated glycolipids/plant sterols must resolve in both releases."""
+    from gmxbuilder.core.exceptions import ModuleConfigError
+    from gmxbuilder.modules.membrane.equilibrated_library import get_equilibrated_lipid_library
+    from gmxbuilder.modules.membrane.galactose_sampling import reviewed_metadata
+    from gmxbuilder.modules.membrane.v4_availability import require_v4_lipids
+
     require_v4_entries(["MGDG", "DGDG", "CAMP", "GM1"], "charmm36m")
+    entry = get_equilibrated_lipid_library().inspect("MGDG", "charmm36m", "charmm36m")
+    held = reviewed_metadata(entry, "MGDG", "charmm36m-lipid")
+    if held:
+        with pytest.raises(ModuleConfigError, match="C318"):
+            require_v4_lipids(["MGDG"], "charmm36m", "charmm36m")
     gmx = _find_gmx()
     protein = (
         StructureProcessor()
@@ -411,7 +439,7 @@ def test_generated_glyco_and_plant_sterols_pass_both_charmm_releases(tmp_path, r
         {
             "lipid_composition": {
                 "upper": [
-                    {"name": "MGDG", "ratio": 73},
+                    {"name": "DGDG" if held else "MGDG", "ratio": 73},
                     {"name": "CAMP", "ratio": 25},
                     {"name": "GM1", "ratio": 2},
                 ],
@@ -481,14 +509,18 @@ def test_generated_glyco_and_plant_sterols_pass_both_charmm_releases(tmp_path, r
         assert mdrun.returncode == 0, mdrun.stdout + "\n" + mdrun.stderr
 
 
-def test_mixed_gaff2_membrane_passes_grompp_and_mdrun(tmp_path, monkeypatch, require_simulation):
+@pytest.mark.parametrize("phospholipid", ["DPPC", "DMPC"])
+def test_mixed_gaff2_membrane_passes_grompp_and_mdrun(
+    tmp_path, monkeypatch, require_simulation, phospholipid
+):
     """An explicit whole-GAFF2 comparison retains that model for all species.
 
     Automatic routing now prefers Lipid21 per species; this probe deliberately
     selects the independently supported whole-GAFF2 alternative.
     """
-    monkeypatch.setenv("GMXBUILDER_GAFF_CHARGE_METHOD", "gas")
-    require_v4_entries(["DPPC", "CER16"], "amber99sb-ildn", "gaff2")
+    # The V4 parameter fingerprints bind the fitted AM1-BCC charges.
+    monkeypatch.setenv("GMXBUILDER_GAFF_CHARGE_METHOD", "bcc")
+    require_v4_entries([phospholipid, "CER16"], "amber99sb-ildn", "gaff2")
     gmx = _find_gmx()
     protein = (
         StructureProcessor()
@@ -502,8 +534,8 @@ def test_mixed_gaff2_membrane_passes_grompp_and_mdrun(tmp_path, monkeypatch, req
         protein,
         {
             "lipid_composition": {
-                "upper": [{"name": "DPPC", "ratio": 75}, {"name": "CER16", "ratio": 25}],
-                "lower": [{"name": "DPPC", "ratio": 50}, {"name": "CER16", "ratio": 50}],
+                "upper": [{"name": phospholipid, "ratio": 75}, {"name": "CER16", "ratio": 25}],
+                "lower": [{"name": phospholipid, "ratio": 50}, {"name": "CER16", "ratio": 50}],
             },
             "n_lipids_per_leaflet": 64,
             "seed": 20260712,

@@ -1,5 +1,7 @@
 """Checkpoint round-trip tests for complete per-atom state."""
 
+import json
+
 import numpy as np
 
 from gmxbuilder.core.component import Component
@@ -58,6 +60,10 @@ def test_checkpoint_preserves_optional_per_atom_fields(tmp_path):
             )
         }
     np.savez_compressed(npz_path, **legacy_arrays)
+    legacy_json = checkpoint / "system.json"
+    legacy_data = json.loads(legacy_json.read_text())
+    legacy_data.pop("checkpoint_generation")
+    legacy_json.write_text(json.dumps(legacy_data))
     legacy_loaded = System.load_checkpoint(checkpoint)
     assert legacy_loaded.structure.segids == ["", ""]
     assert legacy_loaded.structure.occupancies == [1.0, 1.0]
@@ -90,8 +96,6 @@ def test_checkpoint_preserves_full_gromacs_names_without_truncation(tmp_path):
 
 
 def test_legacy_checkpoint_rejects_detectably_truncated_lipid_names(tmp_path):
-    import json
-
     system = System(
         structure=Structure(
             coordinates=np.array([[0.1, 0.2, 0.3]]),

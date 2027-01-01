@@ -96,6 +96,10 @@ def test_viewer_route_rejects_non_pipeline_step(tmp_path, monkeypatch):
 def test_public_task_state_and_filter_response_do_not_expose_server_paths(tmp_path, monkeypatch):
     task_id = _task(tmp_path, monkeypatch, "private")
     task_dir = task_manager.get_task_dir(task_id)
+    ligand_dir = task_dir / "cgenff" / "LIG"
+    ligand_dir.mkdir(parents=True)
+    (ligand_dir / "LIG.mol2").write_text("previously validated input")
+    (ligand_dir / "LIG.str").write_text("previously validated parameters")
     task_manager.update_state(
         task_id,
         {
@@ -131,6 +135,16 @@ def test_public_task_state_and_filter_response_do_not_expose_server_paths(tmp_pa
     assert "mol2_path" not in public_upload
     assert "str_path" not in public_upload
     assert filtered.json()["filtered_resource"] == "filtered.pdb"
+    # Historical tasks may have retained state after a failed replacement removed a file.
+    (ligand_dir / "LIG.str").unlink()
+    state = task_manager.get_state(task_id)
+    assert server._public_task_state(state)["cgenff_uploads"]["LIG"]["ready"] is False
+    assert (
+        server._task_resource_helpers.cgenff_input_paths(
+            task_id, "LIG", state["cgenff_uploads"]["LIG"]
+        )
+        is None
+    )
 
 
 def test_save_step_only_accepts_visible_ui_steps_and_cannot_complete_science(tmp_path, monkeypatch):
@@ -190,3 +204,35 @@ def test_step_results_expose_resource_urls_instead_of_host_paths(tmp_path):
     assert str(tmp_path) not in str(result)
     assert result["viewer_pdb_url"] == (f"/api/step/{'a' * 32}/ions/viewer.pdb")
     assert result["index_available"] is True
+
+
+def test_response_sanitizer_detaches_nested_state_and_preserves_chemical_strings(
+    tmp_path, monkeypatch
+):
+    from copy import deepcopy
+
+    monkeypatch.setattr(task_manager, "root", tmp_path)
+    monkeypatch.setenv("GMXBUILDER_CACHE_DIR", str(tmp_path / "cache"))
+    original = {
+        "rows": [
+            {
+                "smiles": "C/C=C/C",
+                "trace": f"{tmp_path}/cache/input.mol2",
+                "nested_PATH": "private",
+                "status": ("normal", "/srv/other/file"),
+            }
+        ],
+        "ligand_chemistry_uploads": {"X": {"smiles": "CO", "sha256": "hash", "file": "secret"}},
+    }
+    before = deepcopy(original)
+    public = server._public_task_state(original)
+    assert public["rows"] == [
+        {"smiles": "C/C=C/C", "trace": "<server-path>", "status": ["normal", "<server-path>"]}
+    ]
+    assert public["ligand_chemistry_uploads"]["X"] == {
+        "ready": True,
+        "smiles": "CO",
+        "sha256": "hash",
+    }
+    public["rows"][0]["status"].append("changed")
+    assert original == before

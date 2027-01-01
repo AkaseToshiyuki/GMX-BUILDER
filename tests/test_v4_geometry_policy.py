@@ -75,8 +75,8 @@ def test_oxysterol_without_host_cannot_receive_an_empty_population_exemption():
     assert not passed
 
 
-@pytest.mark.parametrize("maximum", ["200.01", "250", "inf", "nan"])
-def test_queue_refuses_any_budget_above_200_before_starting_work(monkeypatch, maximum):
+@pytest.mark.parametrize("maximum", ["300.01", "350", "inf", "nan"])
+def test_queue_refuses_any_budget_above_300_before_starting_work(monkeypatch, maximum):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     import build_v4_library as queue
 
@@ -84,6 +84,18 @@ def test_queue_refuses_any_budget_above_200_before_starting_work(monkeypatch, ma
     with pytest.raises(SystemExit) as error:
         queue.main()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize("maximum", ["200", "250", "300"])
+def test_queue_accepts_reviewed_budget_without_launching_md(monkeypatch, maximum):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_v4_library as queue
+
+    observed = []
+    monkeypatch.setattr(sys, "argv", ["build_v4_library.py", "--maximum-ns", maximum, "--dry-run"])
+    monkeypatch.setattr(queue, "run_queue", lambda args: observed.append(args.maximum_ns))
+    queue.main()
+    assert observed == [float(maximum)]
 
 
 def test_computed_uncertainty_does_not_claim_scientific_calibration():
@@ -136,7 +148,39 @@ def test_collection_rejects_inverted_host_before_writing_target(tmp_path, monkey
         "frames",
         lambda _: iter([(0, np.eye(3) * 10, [xyz[None], (xyz @ np.diag([-1, 1, 1]))[None]])]),
     )
-    monkeypatch.setattr(sampler, "metrics", lambda *a, **kw: (None, True, None))
+    monkeypatch.setattr(sampler, "metrics", lambda *a, **kw: (None, True, {"core_gap_nm": 0.0}))
     with pytest.raises(ValueError, match="stereochemistry mismatch"):
         sampler.collect("unused", {"local_conformations": {}}, tmp_path)
+    assert not list(tmp_path.glob("conf_*.npz"))
+
+
+def test_collection_reports_persistent_and_unmeasurable_gaps(tmp_path, monkeypatch):
+    import json
+
+    from gmxbuilder.modules.membrane import v4_trajectory as module
+
+    sampler = TrajectorySampler.__new__(TrajectorySampler)
+    sampler.protocol = {"lipid": "TARGET"}
+    monkeypatch.setattr(
+        module,
+        "assess_local",
+        lambda _: {"analysis_window_ps": [15000, 30000], "sample_spacing_ps": 100},
+    )
+    monkeypatch.setattr(
+        sampler,
+        "frames",
+        lambda _: iter([(14000, None, None), (15000, None, None), (15100, None, None)]),
+    )
+    gaps = iter([1.2, None])
+    monkeypatch.setattr(
+        sampler, "metrics", lambda *a, **kw: (None, False, {"core_gap_nm": next(gaps)})
+    )
+    path = tmp_path / "collection-diagnostics.json"
+    with pytest.raises(ValueError, match="2/2 examined frames failed membrane geometry"):
+        sampler.collect("unused", {"local_conformations": {}}, tmp_path, evidence_path=path)
+    evidence = json.loads(path.read_text())
+    assert evidence["examined_frames"] == evidence["geometry_rejected_frames"] == 2
+    assert evidence["unmeasurable_core_frames"] == 1
+    assert evidence["core_gap_range_nm"] == [1.2, 1.2]
+    assert evidence["retained_conformers"] == 0
     assert not list(tmp_path.glob("conf_*.npz"))

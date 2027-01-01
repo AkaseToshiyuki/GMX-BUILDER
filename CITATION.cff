@@ -6,8 +6,8 @@ authors:
   - family-names: "Yang"
     given-names: "Haochen"
     affiliation: "Shanghai Institute of Biochemistry and Cell Biology, Chinese Academy of Sciences"
-version: 1.0.0
-date-released: 2026-10-08
+version: 1.0.50
+date-released: 2027-01-01
 license-url: "https://github.com/AkaseToshiyuki/GMX-BUILDER/blob/main/LICENSE"
 repository-code: "https://github.com/AkaseToshiyuki/GMX-BUILDER"
 url: "https://github.com/AkaseToshiyuki/GMX-BUILDER"

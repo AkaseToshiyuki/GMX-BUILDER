@@ -1,5 +1,5 @@
 prune Private
-exclude AGENTS.md CLAUDE.md
+global-exclude AGENT.md AGENTS.md AGENTS.override.md CLAUDE.md GEMINI.md copilot-instructions.md
 include install-local.sh
 include uv.lock
 include CITATION.cff

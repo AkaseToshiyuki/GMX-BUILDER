@@ -24,11 +24,14 @@ var _cgenffUploads = {};
 var _ligandChargeDrafts = {};
 var _charmmCompatSmiles = {};
 var _charmmCompatResearch = false;
+var _researchLigands = new Set();
+var _gaffInputKey = null;
 var _charmmIdentitySources = {};
 var _charmmMol2Uploads = {};
 var _charmmIdentityRequest = 0;
 var _charmmIdentityTimer = null;
-var _restoredLigandBackend = null;
+let _restoredForceField = null;
+const unavailableForceFields = new Map();
 var _ligandChargeOrigins = {};
 var _computedLigandCharges = {};
 var _computedLigandChargePH = null;
@@ -75,7 +78,12 @@ const ROUTE_WORKFLOWS = Object.fromEntries(
   Object.entries(WORKFLOW_ROUTES).map(function(entry) { return [entry[1], entry[0]]; })
 );
 let _restoringRoute = false;
+let _routeRequest = 0;
 let _resumeError = '';
+let _resumeMissing = false;
+let _taskNavigation = 0;
+let _navigationTask = null;
+let _finishUpload = null;
 function showResumeError(message) {
   let notice=document.getElementById('task-resume-error');
   if(!notice) {
@@ -83,7 +91,12 @@ function showResumeError(message) {
     notice.className='input-check-report error';notice.setAttribute('role','alert');
   }
   const panel=document.querySelector('.panel.active') || document.getElementById('panel-task-type');
-  panel.querySelector('h2').after(notice);notice.textContent=message;
+  const anchor = panel.querySelector('.resume-row') || panel.querySelector('h2');
+  if (anchor) anchor.after(notice);
+  else panel.prepend(notice);
+  notice.textContent = message;
+  notice.tabIndex = -1;
+  notice.focus();
 }
 
 async function copyTaskIdToClipboard() {
@@ -151,8 +164,45 @@ function forgetCurrentTask() {
   try { sessionStorage.removeItem('gmxbuilder-current-task'); } catch (_error) {}
 }
 
-function exitCurrentTask() {
+function beginTaskNavigation(nextTask = null) {
+  clearTimeout(_viewerLoadTimer);
+  document.getElementById('step-nav').inert = false;
+  const navigation = ++_taskNavigation;
+  let previous = state.taskId || _navigationTask;
+  if (!previous) {
+    try { previous = JSON.parse(sessionStorage.getItem('gmxbuilder-current-task'))?.task_id; }
+    catch (_error) { /* Storage is optional. */ }
+  }
+  _navigationTask = nextTask;
+  // A new navigation owns its own build watcher even for the same task.
+  resetBuildDisplay();
+  // Keep other managed operation receipts when refreshing the active task.
+  if (nextTask && nextTask === previous) return navigation;
+  GMXOrientation.aa.restore(null);
+  GMXOrientation.cg.restore(null);
+  window.forgetManagedTask(previous);
   forgetCurrentTask();
+  if (_finishUpload) _finishUpload();
+  state.taskId = null;
+  state.pdbInfo = null;
+  resetTaskLipids();
+  renderMembraneCompositionWarnings([]);
+  clearStepProgress();
+  for (const id of ['task-id-display', 'compute-queue-task-id']) {
+    const element = document.getElementById(id);
+    if (element) element.textContent = '';
+  }
+  const title = document.getElementById('header-task-title');
+  if (title) title.textContent = state.taskType?.title || '';
+  document.getElementById('header-task-id')?.classList.add('hidden');
+  document.getElementById('compute-queue-status')?.classList.add('hidden');
+  const resumeInput = document.getElementById('resume-task-id');
+  if (resumeInput) resumeInput.value = nextTask || '';
+  return navigation;
+}
+
+function exitCurrentTask() {
+  beginTaskNavigation();
   // A fresh document releases viewers and polling without cancelling server work.
   window.location.replace('/');
 }
@@ -166,8 +216,14 @@ function acceptedManagedUpload(ticket) {
 }
 
 async function restoreRouteFromLocation() {
+  const routeRequest = ++_routeRequest;
   const route = parseTaskRoute(window.location.pathname);
-  if (!route) { goToTaskSelect(); return; }
+  if (!route) {
+    _restoringRoute = false;
+    document.getElementById('panels').inert = false;
+    goToTaskSelect();
+    return;
+  }
   var saved = null;
   try { saved = JSON.parse(sessionStorage.getItem('gmxbuilder-current-task')); } catch (_error) {}
   _restoringRoute = true;
@@ -177,17 +233,31 @@ async function restoreRouteFromLocation() {
       panels.inert = true;
       document.getElementById('panel-task-type').classList.remove('active');
       showComputeQueueStatus({task_id:saved.task_id, status:'running', message:'Restoring the saved task and current operation status…'});
-      if (await resumeTask(saved.task_id, route.stepIdx)) return;
+      const pendingResume = resumeTask(saved.task_id, route.stepIdx);
+      const navigation = _taskNavigation;
+      if (await pendingResume || navigation !== _taskNavigation) return;
+      if (!_resumeMissing) {
+        // An unavailable gateway or operation is not evidence of task expiry.
+        // Keep both the route and the saved task for a manual retry or reload.
+        showTaskPicker();
+        document.getElementById('resume-task-id').value = saved.task_id;
+        showResumeError(_resumeError);
+        return;
+      }
       forgetCurrentTask();
     }
-    await selectTaskType(route.workflow);
+    const pendingSelection = selectTaskType(route.workflow);
+    const navigation = _taskNavigation;
+    if (!await pendingSelection || navigation !== _taskNavigation) return;
     // A URL without saved task context cannot prove that later steps passed.
     goToWizardStep(0);
     if(_resumeError) showResumeError(_resumeError);
   } finally {
-    panels.inert = false;
-    _restoringRoute = false;
-    if (state.currentStepIdx >= 0) syncTaskRoute(state.currentStepIdx, true);
+    if (routeRequest === _routeRequest) {
+      panels.inert = false;
+      _restoringRoute = false;
+      if (state.currentStepIdx >= 0) syncTaskRoute(state.currentStepIdx, true);
+    }
   }
 }
 
@@ -232,12 +302,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   // Any Step 6 input change invalidates the saved checkpoint and requires
   // another backend check. Do not replace backend results with a browser estimate.
-  ['box-padding', 'overlap-scale'].forEach(function(id) {
+  ['box-padding', 'box-layers', 'box-padding-upper', 'box-padding-lower', 'overlap-scale'].forEach(function(id) {
     var input = document.getElementById(id);
     if (input) input.addEventListener('input', resetSolvCheck);
   });
   var ffSelect = document.getElementById('ff-protein');
   if (ffSelect) ffSelect.addEventListener('change', function() {
+    unavailableForceFields.clear();
+    _restoredForceField = null;
     updateWaterModelOptions(true);
     resetForceFieldCheck();
     refreshForceFieldCompatibility();
@@ -253,11 +325,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (ffWaterSelect) ffWaterSelect.addEventListener('change', function() {
     syncLockedWaterModelDisplay();
     resetForceFieldCheck();
+    if (unavailableForceFields.delete('ff-water-model')) refreshForceFieldCompatibility();
   });
   ['ff-lipid', 'ff-ligand'].forEach(function(id) {
     var select = document.getElementById(id);
     if (select) select.addEventListener('change', function() {
       resetForceFieldCheck();
+      if (unavailableForceFields.delete(id)) refreshForceFieldCompatibility();
       renderLigandChargeInputs();
       updateV4CompositionAvailability();
       const dropdown = document.getElementById('lipid-picker-dropdown');
@@ -273,10 +347,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Resume task button
   var resumeBtn = document.getElementById("resume-task-btn");
   if (resumeBtn) {
-    resumeBtn.addEventListener("click", function() {
-      var tid = document.getElementById("resume-task-id").value.trim();
-      if (!tid) { alert("Please enter a task ID."); return; }
-      resumeTask(tid);
+    const input = document.getElementById('resume-task-id');
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); resumeBtn.click(); }
+    });
+    resumeBtn.addEventListener('click', async function() {
+      const tid = input.value.trim().toLowerCase();
+      if (!/^[a-f0-9]{12}(?:[a-f0-9]{20})?$/.test(tid)) {
+        showResumeError('Enter the complete 32-character Task ID or a legacy 12-character ID.');
+        return;
+      }
+      resumeBtn.disabled = true;
+      resumeBtn.textContent = 'Restoring…';
+      try { await resumeTask(tid); }
+      finally { resumeBtn.disabled = false; resumeBtn.textContent = 'Resume'; }
     });
   }
   var copyTaskIdButton = document.getElementById('copy-task-id');
@@ -306,6 +390,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 async function loadTaskTypes() {
   try {
     const data = await GMXHttp.json('/api/task-types', {}, {
+      timeoutMs: 30000, firstAttemptMs: 5000,
       validate: data => Array.isArray(data.task_types)
     });
     renderTaskCards(data.task_types);
@@ -314,6 +399,35 @@ async function loadTaskTypes() {
     console.error('Failed to load task types:', err);
     return false;
   }
+}
+
+// Fixed line art for active workflows. New or planned tasks keep the catalog icon.
+function taskIcon(task) {
+  const icon = document.createElement('span');
+  icon.className = 'card-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  const paths = {
+    'membrane-bilayer': 'M3 8h8m10 0h8M3 24h8m10 0h8M5 11v4m5-4v4m12-4v4m5-4v4M5 21v-4m5 4v-4m12 4v-4m5 4v-4M15 3c13 4-11 8 2 13s-11 9 0 13M15 8l4 3m-6 10 4 3',
+    'pure-membrane': 'M3 7h26M3 25h26M5 10v4m5-4v4m6-4v4m6-4v4m5-4v4M5 22v-4m5 4v-4m6 4v-4m6 4v-4m5 4v-4',
+    solvator: 'M16 3C13 8 6 14 6 19a10 10 0 0 0 20 0C26 14 19 8 16 3ZM11 19a5 5 0 0 0 5 5',
+    'martini3-bilayer': 'M3 16h26M5 7a3 3 0 1 0 .01 0M16 7a3 3 0 1 0 .01 0M27 7a3 3 0 1 0 .01 0M5 19a3 3 0 1 0 .01 0M16 19a3 3 0 1 0 .01 0M27 19a3 3 0 1 0 .01 0',
+    'martini3-solvent': 'M16 3C13 8 6 14 6 19a10 10 0 0 0 20 0C26 14 19 8 16 3ZM12 16a2 2 0 1 0 .01 0M20 16a2 2 0 1 0 .01 0M16 22a2 2 0 1 0 .01 0'
+  };
+  if (!Object.hasOwn(paths, task.id)) {
+    icon.textContent = task.icon;
+    return icon;
+  }
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  svg.setAttribute('viewBox', '0 0 32 32');
+  path.setAttribute('d', paths[task.id]);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.8');
+  path.setAttribute('stroke-linecap', 'round');
+  svg.appendChild(path);
+  icon.appendChild(svg);
+  return icon;
 }
 
 function renderTaskCards(taskTypes) {
@@ -343,7 +457,12 @@ function renderTaskCards(taskTypes) {
     header.className = 'card-category-header';
     header.style.color = CAT_COLORS[cat] || '#64748b';
     header.textContent = cat;
-    if (types.some(t => t.enabled)) grid.appendChild(header.cloneNode(true));
+    if (types.some(t => t.enabled)) {
+      // Keep heading navigation. The visible category is already on each card.
+      const heading = header.cloneNode(true);
+      heading.classList.add('sr-only');
+      grid.appendChild(heading);
+    }
     if (types.some(t => !t.enabled)) plannedGrid.appendChild(header);
 
     types.forEach(t => {
@@ -357,8 +476,8 @@ function renderTaskCards(taskTypes) {
       const badge = t.enabled ? '' : '<span class="card-badge">Coming Soon</span>';
 
       // Safe DOM construction — avoid XSS from API-provided strings
-      const iconEl = document.createElement('span'); iconEl.className = 'card-icon'; iconEl.textContent = t.icon;
-      const catEl = document.createElement('span'); catEl.className = 'card-category'; catEl.style.color = CAT_COLORS[cat]||'#64748b'; catEl.textContent = t.category;
+      const iconEl = taskIcon(t);
+      const catEl = document.createElement('span'); catEl.className = 'card-category'; catEl.textContent = t.category;
       const titleEl = document.createElement('span'); titleEl.className = 'card-title'; titleEl.textContent = t.title;
       const descEl = document.createElement('span'); descEl.className = 'card-desc'; descEl.textContent = t.description;
       card.appendChild(iconEl); card.appendChild(catEl); card.appendChild(titleEl); card.appendChild(descEl);
@@ -374,6 +493,8 @@ function renderTaskCards(taskTypes) {
 }
 
 async function selectTaskType(taskId) {
+  const navigation = beginTaskNavigation();
+  document.getElementById('task-resume-error')?.remove();
   try {
     // Show selection
     document.querySelectorAll('.task-card').forEach(c => {
@@ -382,20 +503,39 @@ async function selectTaskType(taskId) {
       c.setAttribute('aria-pressed', selected ? 'true' : 'false');
     });
 
-    state.taskType = await GMXHttp.json(`/api/task-type/${taskId}`, {}, {
+    const selectedType = await GMXHttp.json(`/api/task-type/${taskId}`, {}, {
       validate: data => Array.isArray(data.visible_modules)
     });
+    if (navigation !== _taskNavigation) return;
+    let created = null;
+    if (selectedType.requires_input === false) {
+      if (!await ensureOptionsLoaded()) throw new Error('Parameter choices are unavailable.');
+      if (navigation !== _taskNavigation) return;
+      try {
+        created = await GMXHttp.json('/api/tasks', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({task_type: taskId}),
+        }, {timeoutMs: 30000, validate: data => /^[a-f0-9]{32}$/.test(data.task_id)});
+      } catch (error) {
+        if (error.status >= 400 && typeof error.payload?.error === 'string') {
+          throw new Error('Task creation failed (HTTP ' + error.status + '): ' + error.payload.error);
+        }
+        throw new Error('Task creation could not be confirmed. No retry was sent. ' +
+          'Choosing a workflow again may create a second task.');
+      }
+      if (navigation !== _taskNavigation) return;
+    }
+    state.taskType = selectedType;
     state.wizardSteps = state.taskType.visible_modules || [];
     state.currentStepIdx = 0;
     state.completedSteps = new Set();   // reset locks on new task type
     state.pdbInfo = null;               // reset PDB info
     state.taskId = null;
     _charmmCompatSmiles = {};
-    _charmmCompatResearch = false;
-    _restoredLigandBackend = null;
+    _charmmCompatResearch = false; _researchLigands.clear(); _gaffInputKey = null;
+    resetInputIons();
     resetLigandPHState();
-    window._ffCompatibility = null;
-    _ffCompatibilityValid = false;
     var taskIdText = document.getElementById('task-id-display');
     var taskIdBox = document.getElementById('header-task-id');
     if (taskIdText) taskIdText.textContent = '';
@@ -409,7 +549,6 @@ async function selectTaskType(taskId) {
     _checkedConfig = null;
     _compositionChecked = false;
     updateCompositionStatus();
-    syncTaskRoute(0);
 
     // Task type selection itself is always "done"
     state.completedSteps.add(-1);
@@ -417,27 +556,12 @@ async function selectTaskType(taskId) {
     // Update header
     document.getElementById('header-task-title').textContent = state.taskType.title;
 
-    // Workflows without an uploaded structure still need a persistent task
-    // before their first Check button can create a checkpoint.
-    if (state.taskType.requires_input === false) {
-      var createResponse = await fetch('/api/tasks', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({task_type: taskId}),
-      });
-      var createResult = await createResponse.json();
-      if (!createResponse.ok || !createResult.task_id) {
-        throw new Error(createResult.error || 'Could not create task');
-      }
-      state.taskId = createResult.task_id;
-      rememberCurrentTask();
+    if (created) {
+      state.taskId = created.task_id;
       if (taskIdText) taskIdText.textContent = state.taskId;
       if (taskIdBox) taskIdBox.classList.remove('hidden');
-      setTimeout(loadTaskCustomLipids, 0);
-      syncTaskRoute(0, true);
+      scheduleTaskCustomLipids();
     }
-
-    if (state.taskType.requires_input === false && !await ensureOptionsLoaded()) return;
     if (isCoarseGrainedWorkflow()) loadMartiniLipidCapabilities().catch(function() {});
     configureTaskSpecificControls();
 
@@ -451,7 +575,7 @@ async function selectTaskType(taskId) {
       var nWater = Math.round(waterVol / 0.0299);
       _waterVolume = waterVol;
       _waterCount = nWater;
-      _solvChecked = true;
+      _checkedSteps.add('solvation');
       // Update solvation result display
       var solvDims = document.getElementById("solv-box-dims");
       if (solvDims) solvDims.textContent = bx.toFixed(1) + ' x ' + bx.toFixed(1) + ' x ' + bx.toFixed(1) + ' = ' + boxVol.toFixed(0) + ' nm³';
@@ -507,9 +631,13 @@ async function selectTaskType(taskId) {
 
     // Navigate to first builder step
     goToWizardStep(0);
-
+    return true;
   } catch (err) {
-    console.error('Failed to select task type:', err);
+    if (navigation !== _taskNavigation) return false;
+    showTaskPicker();
+    if (window.location.pathname !== '/') history.replaceState({}, '', '/');
+    showResumeError(err.message);
+    return false;
   }
 }
 
@@ -538,6 +666,7 @@ function configureTaskSpecificControls() {
   if (simDescription) simDescription.textContent = coarseGrained
     ? 'Conservative Martini 3 minimization, optional serial equilibration, and production settings.'
     : 'Six-stage equilibration with decaying restraints, followed by production. Click any stage to expand and tune.';
+  resetCompatibilityChoices();
   var systemName = document.getElementById('system-name');
   if (systemName) {
     if (coarseGrained) systemName.value = 'martini3_system';
@@ -546,7 +675,6 @@ function configureTaskSpecificControls() {
     else systemName.value = 'membrane_system';
   }
   syncCoarseGrainedInputControls(false);
-  updateCgOrientationControlLabels();
   syncCgOrientationMode();
 }
 
@@ -569,12 +697,8 @@ function coarseGrainedIncludesProtein() {
 }
 
 let _cgOrientMode = 'ppm';
-let _cgOrientZOffset = 0.0;
-let _cgOrientTilt = 0.0;
-let _cgOrientPhi = 0.0;
-let _cgOrientedPdbContent = null;
 let _cgOrientPreviewRequestId = 0;
-let _cgOrientPreviewTimer = null;
+
 
 function syncCgOrientationMode() {
   document.querySelectorAll('.cg-orient-tab').forEach(function(tab) {
@@ -628,6 +752,10 @@ function syncCoarseGrainedInputControls(invalidate) {
   if (solvent) {
     if (environment === 'solution') solvent.checked = true;
     solvent.disabled = environment === 'solution';
+    for (const id of ['cg-padding', 'cg-salt']) {
+      const field = document.getElementById(id);
+      if (field) field.disabled = !solvent.checked;
+    }
   }
   var paddingLabel = document.getElementById('cg-padding-label');
   var paddingHint = document.getElementById('cg-padding-hint');
@@ -638,6 +766,7 @@ function syncCoarseGrainedInputControls(invalidate) {
   if (paddingHint) paddingHint.textContent = environment === 'bilayer'
     ? 'The membrane X/Y area remains fixed by the explicit leaflet size.'
     : 'The box is derived from the mapped protein extent plus this clearance on all six faces.';
+  syncLayers('cg');
   if (padding && !padding.dataset.userEdited) padding.value = environment === 'bilayer' ? '2.0' : '1.5';
   if (invalidate) invalidateCoarseGrainedFrom('input');
 }
@@ -651,16 +780,11 @@ function invalidateCoarseGrainedFrom(stepName) {
   if (!isCoarseGrainedWorkflow()) return;
   var start = _CG_STEP_ORDER.indexOf(stepName);
   if (start < 0) return;
+  revokeStepPass(stepName);
   _CG_STEP_ORDER.slice(start).forEach(function(name) {
-    _checkedSteps.delete(name);
-    if (_checkedConfig) delete _checkedConfig[name];
     var status = document.getElementById(name.replace('_', '-') + '-status');
     if (status) status.textContent = '';
   });
-  var confirmation = document.getElementById('cg-confirm-system');
-  if (confirmation) { confirmation.checked = false; confirmation.disabled = true; }
-  updateNextButtonState();
-  updateStepNavHighlight();
 }
 
 let _cgLipidCatalog = [];
@@ -833,17 +957,23 @@ function renderCgLipidPicker(filter) {
 function updateCgLipidCounts() {
   var count = Number(document.getElementById('cg-n-lipids-per-leaflet')?.value || 150);
   function exactCounts(mix) {
-    var total = mix.reduce(function(sum, item) { return sum + Number(item.ratio || 0); }, 0);
-    if (total <= 0 || !Number.isInteger(count)) return mix.map(function(item) { return [item.name, 0]; });
-    var rows = mix.map(function(item, index) {
-      var exact = count * Number(item.ratio || 0) / total;
-      return {name: item.name, index: index, value: Math.floor(exact), fraction: exact - Math.floor(exact)};
+    // Match normalize_composition and _integer_leaflet_composition, including ties.
+    const weights = new Map();
+    for (const item of mix) {
+      const name = item.name.trim().toUpperCase();
+      weights.set(name, (weights.get(name) || 0) + Number(item.ratio || 0));
+    }
+    const names = [...weights.keys()].sort();
+    const total = names.reduce((sum, name) => sum + weights.get(name), 0);
+    if (total <= 0 || !Number.isInteger(count)) return names.map(name => [name, 0]);
+    const rows = names.map(name => {
+      const fixed = Math.floor(weights.get(name) / total * count * 1e10 + 0.5);
+      return {name, value: Math.floor(fixed / 1e10), remainder: fixed % 1e10};
     });
-    var remaining = count - rows.reduce(function(sum, item) { return sum + item.value; }, 0);
-    rows.slice().sort(function(a, b) {
-      return b.fraction - a.fraction || a.name.localeCompare(b.name) || a.index - b.index;
-    }).slice(0, remaining).forEach(function(item) { rows[item.index].value += 1; });
-    return rows.map(function(item) { return [item.name, item.value]; });
+    const remaining = count - rows.reduce((sum, row) => sum + row.value, 0);
+    rows.slice().sort((a, b) => b.remainder - a.remainder)
+      .slice(0, remaining).forEach(row => row.value++);
+    return rows.map(row => [row.name, row.value]);
   }
   function render(leaflet, mix) {
     var target = document.getElementById('cg-' + leaflet + '-lipid-counts');
@@ -861,31 +991,38 @@ function updateCgLipidCounts() {
 }
 
 function collectCoarseGrainedSimulationParams() {
+  function number(id) {
+    const field = document.getElementById(id);
+    if (simulationStageDisabled(field) && (!field.validity.valid || field.value === '')) {
+      return Number(field.defaultValue);
+    }
+    return simulationNumber(field);
+  }
   var config = {
-    minimization_steps: Number(document.getElementById('cg-mini-steps')?.value || 20000),
-    minimization_tolerance: Number(document.getElementById('cg-mini-tolerance')?.value || 200),
-    minimization_step_nm: Number(document.getElementById('cg-mini-step')?.value || 0.005),
-    eq1_duration_ns: Number(document.getElementById('cg-eq1-duration')?.value || 1),
-    eq1_timestep_fs: Number(document.getElementById('cg-eq1-dt')?.value || 10),
-    eq1_temperature: Number(document.getElementById('cg-eq1-temperature')?.value || 310),
-    eq1_tau_t: Number(document.getElementById('cg-eq1-tau-t')?.value || 1),
-    eq2_duration_ns: Number(document.getElementById('cg-eq2-duration')?.value || 10),
-    eq2_timestep_fs: Number(document.getElementById('cg-eq2-dt')?.value || 20),
-    eq2_temperature: Number(document.getElementById('cg-eq2-temperature')?.value || 310),
-    eq2_tau_t: Number(document.getElementById('cg-eq2-tau-t')?.value || 1),
-    eq2_pressure: Number(document.getElementById('cg-eq2-pressure')?.value || 1),
-    eq2_tau_p: Number(document.getElementById('cg-eq2-tau-p')?.value || 5),
-    production_ns: Number(document.getElementById('cg-production-ns')?.value || 1000),
-    production_timestep_fs: Number(document.getElementById('cg-production-dt')?.value || 20),
-    production_temperature: Number(document.getElementById('cg-production-temperature')?.value || 310),
-    production_tau_t: Number(document.getElementById('cg-production-tau-t')?.value || 1),
-    production_pressure: Number(document.getElementById('cg-production-pressure')?.value || 1),
-    production_tau_p: Number(document.getElementById('cg-production-tau-p')?.value || 5),
-    output_interval_ps: Number(document.getElementById('cg-output-ps')?.value || 100),
-    energy_interval_ps: Number(document.getElementById('cg-energy-ps')?.value || 20),
-    log_interval_ps: Number(document.getElementById('cg-log-ps')?.value || 20),
+    minimization_steps: number('cg-mini-steps'),
+    minimization_tolerance: number('cg-mini-tolerance'),
+    minimization_step_nm: number('cg-mini-step'),
+    eq1_duration_ns: number('cg-eq1-duration'),
+    eq1_timestep_fs: number('cg-eq1-dt'),
+    eq1_temperature: number('cg-eq1-temperature'),
+    eq1_tau_t: number('cg-eq1-tau-t'),
+    eq2_duration_ns: number('cg-eq2-duration'),
+    eq2_timestep_fs: number('cg-eq2-dt'),
+    eq2_temperature: number('cg-eq2-temperature'),
+    eq2_tau_t: number('cg-eq2-tau-t'),
+    eq2_pressure: number('cg-eq2-pressure'),
+    eq2_tau_p: number('cg-eq2-tau-p'),
+    production_ns: number('cg-production-ns'),
+    production_timestep_fs: number('cg-production-dt'),
+    production_temperature: number('cg-production-temperature'),
+    production_tau_t: number('cg-production-tau-t'),
+    production_pressure: number('cg-production-pressure'),
+    production_tau_p: number('cg-production-tau-p'),
+    output_interval_ps: number('cg-output-ps'),
+    energy_interval_ps: number('cg-energy-ps'),
+    log_interval_ps: number('cg-log-ps'),
     comm_mode: String(document.getElementById('cg-comm-mode')?.value || 'Linear'),
-    comm_interval: Number(document.getElementById('cg-comm-interval')?.value || 100),
+    comm_interval: number('cg-comm-interval'),
     equilibration_1: document.getElementById('cg-eq1')?.checked !== false,
     equilibration_2: document.getElementById('cg-eq2')?.checked !== false,
   };
@@ -926,20 +1063,21 @@ function collectCoarseGrainedSimulationParams() {
 }
 
 function collectCoarseGrainedExecutionHardware() {
-  var threads = Number(document.getElementById('cg-threads')?.value || 8);
-  var mpiRanks = Number(document.getElementById('cg-mpi-ranks')?.value || 1);
-  var useGpu = document.getElementById('cg-use-gpu')?.checked !== false;
-  var gpuIds = String(document.getElementById('cg-gpu-ids')?.value || '0').trim();
+  var threads = simulationNumber(document.getElementById('cg-threads'));
+  var mpiRanks = simulationNumber(document.getElementById('cg-mpi-ranks'));
+  var useGpu = document.getElementById('cg-use-gpu')?.checked === true;
+  var manualGpu = useGpu && !replicasEnabled();
+  var gpuIds = document.getElementById('cg-gpu-ids').value.trim();
   if (!Number.isInteger(threads) || threads < 1 ||
       !Number.isInteger(mpiRanks) || mpiRanks < 1 || threads % mpiRanks !== 0) {
     throw new Error('CG CPU threads must be positive integers and exactly divisible by thread-MPI ranks.');
   }
-  if (useGpu) {
+  if (manualGpu) {
     if (!/^\d+(?:,\d+)*$/.test(gpuIds)) {
       throw new Error('CG GPU IDs must be unique comma-separated integers, for example 0 or 0,1.');
     }
     var selected = gpuIds.split(',');
-    if (new Set(selected).size !== selected.length || selected.length > mpiRanks) {
+    if (new Set(selected).size !== selected.length || (!replicasEnabled() && selected.length > mpiRanks)) {
       throw new Error('CG GPU IDs must be unique and their count cannot exceed thread-MPI ranks.');
     }
   }
@@ -948,8 +1086,8 @@ function collectCoarseGrainedExecutionHardware() {
     cpu_threads: threads,
     mpi_ranks: mpiRanks,
     use_gpu: useGpu,
-    gpu_count: useGpu ? gpuIds.split(',').length : 0,
-    gpu_ids: useGpu ? gpuIds : '',
+    gpu_count: manualGpu ? gpuIds.split(',').length : 0,
+    gpu_ids: manualGpu ? gpuIds : '',
     gmx_command: 'gmx',
     mpi_launcher: 'mpirun',
     pin: 'auto'
@@ -958,6 +1096,16 @@ function collectCoarseGrainedExecutionHardware() {
 
 function restoreCoarseGrainedConfig(taskState) {
   if (!isCoarseGrainedWorkflow() || !taskState) return;
+  // The form is shared across workflows and persists while navigating.
+  // Start from the template, overlay workflow defaults, then saved fields.
+  for (const field of document.querySelectorAll('input[id^="cg-"], select[id^="cg-"]')) {
+    if (field.type === 'checkbox') field.checked = field.defaultChecked;
+    else if (field.tagName === 'SELECT') {
+      field.selectedIndex = Math.max(0, [...field.options].findIndex(option => option.defaultSelected));
+    } else field.value = field.defaultValue;
+  }
+  const defaults = state.taskType.default_config || {};
+  const section = name => ({...defaults[name], ...(taskState['step_' + name + '_config'] || taskState[name])});
   function value(id, raw) {
     var element = document.getElementById(id);
     if (element && raw !== undefined && raw !== null) element.value = String(raw);
@@ -966,9 +1114,9 @@ function restoreCoarseGrainedConfig(taskState) {
     var element = document.getElementById(id);
     if (element && raw !== undefined) element.checked = raw !== false;
   }
-  var input = taskState.step_input_config || {};
+  var input = section('input');
   checked('cg-include-protein', input.include_protein);
-  var mapping = taskState.step_cg_mapping_config || {};
+  var mapping = section('cg_mapping');
   value('cg-protein-model', mapping.protein_model);
   value('cg-secondary', mapping.secondary_structure);
   value('cg-secondary-string', mapping.secondary_structure_string);
@@ -976,22 +1124,12 @@ function restoreCoarseGrainedConfig(taskState) {
   value('cg-elastic-force', mapping.elastic_force);
   value('cg-elastic-lower', mapping.elastic_lower);
   value('cg-elastic-upper', mapping.elastic_upper);
-  var orientation = taskState.step_cg_orientation_config || {};
-  _cgOrientMode = orientation.method === 'manual' ? 'manual' : 'ppm';
+  var orientation = section('cg_orientation');
   value('cg-orientation-half-thickness', orientation.half_thickness);
-  _cgOrientZOffset = Number(orientation.z_offset || 0);
-  _cgOrientTilt = Number(orientation.tilt || 0);
-  _cgOrientPhi = Number(orientation.phi || 0);
-  [
-    ['cg-orient-manual-z', _cgOrientZOffset],
-    ['cg-orient-manual-z-num', _cgOrientZOffset],
-    ['cg-orient-manual-tilt', _cgOrientTilt],
-    ['cg-orient-manual-tilt-num', _cgOrientTilt],
-    ['cg-orient-manual-phi', _cgOrientPhi],
-    ['cg-orient-manual-phi-num', _cgOrientPhi],
-  ].forEach(function(entry) { value(entry[0], entry[1]); });
-  var environment = taskState.step_cg_environment_config || {};
+  GMXOrientation.cg.restore(orientation);
+  var environment = section('cg_environment');
   value('cg-n-lipids-per-leaflet', environment.n_lipids_per_leaflet);
+  _cgMixUpper = [{name: 'POPC', ratio: 100}];
   if (Array.isArray(environment.upper_leaflet) && environment.upper_leaflet.length) {
     _cgMixUpper = environment.upper_leaflet.map(function(item) { return {name: item.name, ratio: item.ratio}; });
   }
@@ -1004,12 +1142,21 @@ function restoreCoarseGrainedConfig(taskState) {
   checked('cg-asymmetric-bilayer', _cgAsymmetric);
   document.getElementById('cg-lower-leaflet-section')?.classList.toggle('hidden', !_cgAsymmetric);
   renderCgMix('upper'); renderCgMix('lower'); updateCgLipidCounts();
-  var solvation = taskState.step_cg_solvation_config || {};
-  checked('cg-include-solvent', solvation.include_solvent);
-  value('cg-padding', solvation.padding_nm);
-  var finalSystem = taskState.step_cg_system_config || {};
-  value('cg-salt', finalSystem.salt_molarity == null ? solvation.salt_molarity : finalSystem.salt_molarity);
-  var simulation = taskState.step_simparams_config || taskState.simparams || {};
+  var solvation = section('cg_solvation');
+  checked('cg-include-solvent', solvation.include_solvent !== false);
+  restoreLayers('cg', solvation);
+  const savedPadding = document.getElementById('cg-padding');
+  if (savedPadding) {
+    delete savedPadding.dataset.userEdited;
+    if (solvation.padding_nm != null) {
+      savedPadding.dataset.userEdited = 'true';
+      value('cg-padding', solvation.padding_nm);
+    }
+  }
+  var finalSystem = section('cg_system');
+  value('cg-salt', taskState.step_cg_system_config?.salt_molarity ??
+    taskState.step_cg_solvation_config?.salt_molarity ?? finalSystem.salt_molarity ?? solvation.salt_molarity);
+  var simulation = section('simparams');
   value('cg-mini-steps', simulation.minimization_steps);
   value('cg-mini-tolerance', simulation.minimization_tolerance);
   value('cg-mini-step', simulation.minimization_step_nm);
@@ -1036,14 +1183,14 @@ function restoreCoarseGrainedConfig(taskState) {
   value('cg-comm-interval', simulation.comm_interval);
   checked('cg-eq1', simulation.equilibration_1);
   checked('cg-eq2', simulation.equilibration_2);
-  var execution = taskState.step_execution_config || taskState.execution || {};
+  var execution = section('execution');
   checked('cg-use-gpu', execution.use_gpu);
   value('cg-gpu-ids', Array.isArray(execution.gpu_ids) ? execution.gpu_ids.join(',') : execution.gpu_ids);
   value('cg-threads', execution.cpu_threads);
   value('cg-mpi-ranks', execution.mpi_ranks);
   syncCoarseGrainedInputControls(false);
-  updateCgOrientationControlLabels();
   syncCgOrientationMode();
+  syncReplicaOptions();
 }
 
 function pureMembraneIncludesSolvent() {
@@ -1053,6 +1200,7 @@ function pureMembraneIncludesSolvent() {
 
 function syncPureMembraneSolvationOption(invalidate) {
   if (!state.taskType || state.taskType.pipeline !== 'pure_membrane') return;
+  if (invalidate) revokeStepPass('solvation');
   var includeSolvent = pureMembraneIncludesSolvent();
   var controls = document.getElementById('solvation-controls');
   var notice = document.getElementById('pure-membrane-dry-notice');
@@ -1063,11 +1211,10 @@ function syncPureMembraneSolvationOption(invalidate) {
   if (includeSolvent) desired.push('ions');
   desired.push('final_review', 'simparams');
   var changed = JSON.stringify(state.wizardSteps) !== JSON.stringify(desired);
-  state.wizardSteps = desired;
+  state.wizardSteps = state.taskType.visible_modules = desired;
   if (changed) renderStepNav();
 
   if (!includeSolvent) {
-    _solvChecked = true;
     _checkedSteps.add('solvation');
     _checkedSteps.delete('ions');
     if (_checkedConfig) {
@@ -1085,50 +1232,16 @@ function syncPureMembraneSolvationOption(invalidate) {
 }
 
 function loadTaskDefaults() {
-  const defaults = state.taskType.default_config || {};
-  function setDefaultValue(id, raw) {
-    var element = document.getElementById(id);
-    if (element && raw !== undefined && raw !== null) element.value = String(raw);
+  const toggle = document.getElementById('enable-replicas');
+  if (toggle) {
+    toggle.checked = false;
+    document.getElementById('replica-independent').checked = true;
+    document.getElementById('replica-count').value = 3;
+    syncReplicaOptions();
   }
+  const defaults = state.taskType.default_config || {};
   if (isCoarseGrainedWorkflow()) {
-    var cgInput = defaults.input || {};
-    var cgProtein = document.getElementById('cg-include-protein');
-    if (cgProtein) cgProtein.checked = cgInput.include_protein !== false;
-    var cgMapping = defaults.cg_mapping || {};
-    var cgProteinModel = document.getElementById('cg-protein-model');
-    var cgSecondary = document.getElementById('cg-secondary');
-    var cgElastic = document.getElementById('cg-elastic');
-    if (cgProteinModel) cgProteinModel.value = cgMapping.protein_model || 'folded';
-    if (cgSecondary) cgSecondary.value = cgMapping.secondary_structure || 'auto';
-    if (cgElastic) cgElastic.checked = cgMapping.elastic !== false;
-    var cgOrientation = defaults.cg_orientation || {};
-    _cgOrientMode = cgOrientation.method === 'manual' ? 'manual' : 'ppm';
-    setDefaultValue(
-      'cg-orientation-half-thickness',
-      cgOrientation.half_thickness == null ? 1.4 : cgOrientation.half_thickness
-    );
-    _cgOrientZOffset = Number(cgOrientation.z_offset || 0);
-    _cgOrientTilt = Number(cgOrientation.tilt || 0);
-    _cgOrientPhi = Number(cgOrientation.phi || 0);
-    var cgEnvironmentDefaults = defaults.cg_environment || {};
-    var cgCount = document.getElementById('cg-n-lipids-per-leaflet');
-    if (cgCount) cgCount.value = cgEnvironmentDefaults.n_lipids_per_leaflet || 150;
-    _cgMixUpper = (cgEnvironmentDefaults.upper_leaflet || [{name: 'POPC', ratio: 100}]).map(function(item) { return {name: item.name, ratio: item.ratio}; });
-    _cgMixLower = (cgEnvironmentDefaults.lower_leaflet || _cgMixUpper).map(function(item) { return {name: item.name, ratio: item.ratio}; });
-    _cgAsymmetric = cgEnvironmentDefaults.asymmetric === true;
-    var cgAsymmetric = document.getElementById('cg-asymmetric-bilayer');
-    if (cgAsymmetric) cgAsymmetric.checked = _cgAsymmetric;
-    document.getElementById('cg-lower-leaflet-section')?.classList.toggle('hidden', !_cgAsymmetric);
-    renderCgMix('upper'); renderCgMix('lower'); updateCgLipidCounts();
-    var cgSolvation = defaults.cg_solvation || {};
-    var cgIncludeSolvent = document.getElementById('cg-include-solvent');
-    var cgPadding = document.getElementById('cg-padding');
-    var cgSalt = document.getElementById('cg-salt');
-    if (cgIncludeSolvent) cgIncludeSolvent.checked = cgSolvation.include_solvent !== false;
-    if (cgPadding) cgPadding.value = coarseGrainedEnvironment() === 'bilayer' ? 2.0 : 1.5;
-    if (cgSalt) cgSalt.value = cgSolvation.salt_molarity == null ? 0.15 : cgSolvation.salt_molarity;
-    syncCoarseGrainedInputControls(false);
-    syncCgOrientationMode();
+    restoreCoarseGrainedConfig({});
     return;
   }
   // Apply defaults to form fields
@@ -1143,6 +1256,7 @@ function loadTaskDefaults() {
     const el = document.getElementById('ff-water-model');
     if (el && el.options.length > 0) el.value = s.water_model || 'tip3p';
     syncLockedWaterModelDisplay();
+    restoreLayers('box', s);
     document.getElementById('box-padding').value = s.box_padding || 1.5;
     var includeSolvent = document.getElementById('pure-membrane-include-solvent');
     if (includeSolvent && state.taskType && state.taskType.pipeline === 'pure_membrane') {
@@ -1150,9 +1264,7 @@ function loadTaskDefaults() {
     }
   }
   if (defaults.ions) {
-    const i = defaults.ions;
-    document.getElementById('ion-neutralize').checked = i.neutralize !== false;
-    const np2 = document.getElementById("ion-neutralize-pair"); const nc2 = document.getElementById("ion-neutralize"); if (np2 && nc2) { if (nc2.checked) np2.classList.remove("hidden"); else np2.classList.add("hidden"); }
+    window.restoreIonConfig?.(defaults.ions);
   }
   if (defaults.forcefield) {
     var ffDefaults = defaults.forcefield;
@@ -1210,24 +1322,29 @@ function renderStepNav() {
 // Step locking logic
 // ===================================================================
 
-/** Step is unlocked only when ALL previous steps are completed. */
-function canGoToStep(idx) {
-  if (state.customLipidBusy && idx > state.currentStepIdx) return false;
-  // Check both _checkedSteps (set by Check buttons) and completedSteps
-  // (set by markStepComplete).  They must be consistent — the actual gate
-  // is whether each preceding step has a checkpoint saved on the server.
-  for (let i = 0; i < idx; i++) {
-    var modName = state.wizardSteps[i];
-    if (!modName) continue;
-    // Skip steps that don't require explicit checks
-    if (modName === 'topology' || modName === 'simparams' || modName === 'export') continue;
-    if (modName === 'membrane' && v4CompositionErrors().length) return false;
-    if (modName === 'final_review' && !window.isFinalReviewConfirmed()) {
-      return false;
-    }
-    if (!_checkedSteps.has(modName) && !state.completedSteps.has(i)) return false;
-  }
+// The sidebar, Next and direct navigation must agree. Numbered completion
+// markers are presentation only: optional steps can change their indices.
+function checkpointReady(name) {
+  if (!name || ['topology', 'simparams', 'export'].includes(name)) return true;
+  if (!_checkedSteps.has(name)) return false;
+  if (name === 'solvation' && solvationPaddingError()) return false;
+  if (name === 'structure') return _protonationComputed;
+  if (name === 'ions') return !!window._isIonsChecked?.();
+  if (name === 'membrane') return !v4CompositionErrors().length;
+  if (name === 'final_review') return window.isFinalReviewConfirmed();
   return true;
+}
+
+function missingCheckpointBefore(idx) {
+  for (let i = 0; i < idx; i++) {
+    if (!checkpointReady(state.wizardSteps[i])) return i;
+  }
+  return -1;
+}
+
+function canGoToStep(idx) {
+  if (idx <= state.currentStepIdx) return true;
+  return !forwardNavigationBusy() && missingCheckpointBefore(idx) < 0;
 }
 
 /** Mark a step as completed and checked. */
@@ -1244,32 +1361,37 @@ var _checkedSteps = new Set();
 // Snapshot of valid config per step (prevents DOM drift between Check and Build)
 var _checkedConfig = null;
 
-/** Check if current step's minimal requirements are met. */
-function isCurrentStepFulfilled() {
-  if (state.customLipidBusy) return false;
-  const modName = state.wizardSteps[state.currentStepIdx];
-  if (!modName) return true;
-  // Step must be "checked" (checkpoint saved) before Next is allowed
-  if (modName === 'topology' || modName === 'simparams' || modName === 'export') return true;
-  if (modName === 'ions') {
-    return _checkedSteps.has('ions') &&
-      (window._isIonsChecked ? window._isIonsChecked() : false);
-  }
-  if (modName === 'membrane') return _checkedSteps.has(modName) && !v4CompositionErrors().length;
-  if (modName === 'final_review') return window.isFinalReviewConfirmed();
-  if (modName === 'forcefield') return _checkedSteps.has(modName) && _ffCompatibilityValid;
-  return _checkedSteps.has(modName);
+function forwardNavigationBusy() {
+  const name = state.wizardSteps[state.currentStepIdx];
+  if (!name) return false;
+  const check = currentCheckNotice();
+  return state.customLipidBusy || state.uploadRunning || (check && !check.handle.settled) ||
+    (name === 'forcefield' && !_ffCompatibilityValid);
 }
 
-function goToTaskSelect() {
-  forgetCurrentTask();
-  // Always allowed back
+function isCurrentStepFulfilled() {
+  return !forwardNavigationBusy() && checkpointReady(state.wizardSteps[state.currentStepIdx]);
+}
+
+function showTaskPicker() {
+  document.getElementById('header-task-id').classList.add('hidden');
+  document.getElementById('compute-queue-status').classList.add('hidden');
+  document.getElementById('header-task-title').textContent = '';
+  document.getElementById('step-nav').replaceChildren();
   state.currentStepIdx = -1;
-  clearStepProgress();
+  state.taskType = null;
+  state.wizardSteps = [];
+  state.completedSteps.clear();
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   var panel0 = document.getElementById('panel-task-type');
   if (panel0) panel0.classList.add('active');
+  refreshV4IfDue();
   updateStepNavHighlight();
+}
+
+function goToTaskSelect() {
+  beginTaskNavigation();
+  showTaskPicker();
   if (!_restoringRoute && window.location.pathname !== '/') history.pushState({}, '', '/');
 }
 
@@ -1337,6 +1459,8 @@ async function refreshCheckedInputPreview() {
 }
 
 async function renderCoarseGrainedViewer(stepName, pdbOverride, preserveCamera) {
+  const current = stepResponseGuard(stepName);
+  const validPose = stepName === 'cg_orientation' ? GMXOrientation.cg.guard() : null;
   var targetMap = {
     cg_mapping: 'cg-mapping-viewer',
     cg_orientation: 'cg-orientation-viewer',
@@ -1364,6 +1488,7 @@ async function renderCoarseGrainedViewer(stepName, pdbOverride, preserveCamera) 
   if (!target.closest('.panel.active') || target.clientWidth < 2 || target.clientHeight < 2) {
     return false;
   }
+  if (!current() || (validPose && !validPose())) return false;
   window._cgViewers = window._cgViewers || {};
   var cached = window._cgViewers[targetId];
   if (cached && (cached.taskId !== state.taskId || cached.stepName !== stepName)) {
@@ -1373,6 +1498,7 @@ async function renderCoarseGrainedViewer(stepName, pdbOverride, preserveCamera) 
     cached = null;
   }
   var pdb = pdbOverride || await _loadStepViewerPdb(stepName);
+  if (!current() || (validPose && !validPose())) return false;
   if (!pdb) {
     if (cached) {
       try { cached.viewer.clear(); } catch (e) {}
@@ -1407,8 +1533,7 @@ async function renderCoarseGrainedViewer(stepName, pdbOverride, preserveCamera) 
   var model = viewer.addModel(pdb, 'pdb');
   GMXStyle.apply(viewer, GMXStyle.pdbAtoms(viewer, pdb), {coarse: true});
   if (stepName === 'cg_orientation') {
-    var half = Number(document.getElementById('cg-orientation-half-thickness')?.value || 1.4);
-    addCgOrientationPlaneMarkers(viewer, pdb, half);
+    GMXOrientation.cg.planes(viewer, pdb);
   }
   // The mapping checkpoint box is only an internal envelope estimate.  The
   // user-defined physical PBC cell begins at CG Environment.
@@ -1416,7 +1541,10 @@ async function renderCoarseGrainedViewer(stepName, pdbOverride, preserveCamera) 
     viewer.addUnitCell(model, {boxColor: '#64748b'});
   }
   if (viewer.resize) viewer.resize();
-  if (!preserveCamera) viewer.zoomTo();
+  if (!preserveCamera) {
+    viewer.zoomTo();
+    if (stepName === 'cg_orientation') GMXOrientation.sideView(viewer);
+  }
   viewer.render();
   viewer.setSlab(-10000, 10000);
   requestAnimationFrame(function() {
@@ -1425,64 +1553,6 @@ async function renderCoarseGrainedViewer(stepName, pdbOverride, preserveCamera) 
     viewer.render();
   });
   return true;
-}
-
-function addCgOrientationPlaneMarkers(viewer, pdb, halfThicknessNm) {
-  // PDB/3Dmol coordinates are Angstrom, while the Martini workflow stores
-  // scientific distances in nm. Keep this conversion local and explicit.
-  var xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-  (pdb || '').split('\n').forEach(function(line) {
-    if (line.indexOf('ATOM') !== 0 && line.indexOf('HETATM') !== 0) return;
-    var x = Number.parseFloat(line.substring(30, 38));
-    var y = Number.parseFloat(line.substring(38, 46));
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    xMin = Math.min(xMin, x); xMax = Math.max(xMax, x);
-    yMin = Math.min(yMin, y); yMax = Math.max(yMax, y);
-  });
-  var halfSpanA = 30.0;
-  if (Number.isFinite(xMin) && Number.isFinite(yMin)) {
-    halfSpanA = Math.max(
-      halfSpanA,
-      Math.max(xMax - xMin, yMax - yMin) / 2.0 + 20.0
-    );
-  }
-  var interfaceA = Number(halfThicknessNm) * 10.0;
-  var spacingA = 15.0;
-  if (!Number.isFinite(interfaceA) || interfaceA <= 0 || !viewer.addSphere) return;
-  for (var xA = -halfSpanA; xA <= halfSpanA + 0.01; xA += spacingA) {
-    for (var yA = -halfSpanA; yA <= halfSpanA + 0.01; yA += spacingA) {
-      [-interfaceA, interfaceA].forEach(function(zA) {
-        viewer.addSphere({
-          center: {x: xA, y: yA, z: zA},
-          radius: 1.2, color: '#94a3b8', opacity: 0.55,
-        });
-      });
-    }
-  }
-}
-
-function cgOrientationConfig() {
-  var config = {
-    method: _cgOrientMode,
-    half_thickness: Number(
-      document.getElementById('cg-orientation-half-thickness')?.value || 1.4
-    ),
-  };
-  if (_cgOrientMode === 'manual') {
-    config.z_offset = _cgOrientZOffset;
-    config.tilt = _cgOrientTilt;
-    config.phi = _cgOrientPhi;
-  }
-  return config;
-}
-
-function updateCgOrientationControlLabels() {
-  var z = document.getElementById('cg-orient-manual-z-val');
-  var tilt = document.getElementById('cg-orient-manual-tilt-val');
-  var phi = document.getElementById('cg-orient-manual-phi-val');
-  if (z) z.textContent = Number(_cgOrientZOffset).toFixed(2);
-  if (tilt) tilt.textContent = Number(_cgOrientTilt).toFixed(0);
-  if (phi) phi.textContent = Number(_cgOrientPhi).toFixed(0);
 }
 
 async function requestCgOrientationPreview(config, preserveCamera) {
@@ -1498,12 +1568,13 @@ async function requestCgOrientationPreview(config, preserveCamera) {
   if (!response.ok || data.status !== 'ok') {
     throw new Error(data.error || 'Martini orientation preview failed');
   }
-  _cgOrientedPdbContent = data.oriented_pdb || null;
-  if (!_cgOrientedPdbContent) throw new Error('Orientation preview returned no coordinates');
+  GMXOrientation.cg.rememberAutomatic(config.method, config.half_thickness, data);
+  const pdb = data.oriented_pdb;
+  if (!pdb) throw new Error('Orientation preview returned no coordinates');
   data.viewer_rendered = await renderCoarseGrainedViewer(
-    'cg_orientation', _cgOrientedPdbContent, preserveCamera === true
+    'cg_orientation', pdb, preserveCamera === true
   );
-  return data;
+  return requestId === _cgOrientPreviewRequestId ? data : null;
 }
 
 async function runCgAutomaticOrientationPreview() {
@@ -1525,6 +1596,7 @@ async function runCgAutomaticOrientationPreview() {
     }, false);
     if (!data) return;
     var metrics = data.orientation || {};
+    renderOrientationQuality(metrics, true);
     if (zResult) zResult.textContent = Number(metrics.z_offset_nm || 0).toFixed(2) + ' nm (PPM)';
     if (tiltResult) tiltResult.textContent = Number(metrics.refinement_degrees || 0).toFixed(1) + '°';
     if (status) {
@@ -1542,99 +1614,11 @@ async function runCgAutomaticOrientationPreview() {
   }
 }
 
-async function runCgManualOrientationPreview() {
-  var status = document.getElementById('cg-orient-preview-status');
-  if (status) {
-    status.textContent = 'Updating exact preview...';
-    status.style.color = '#d97706';
-  }
-  try {
-    var data = await requestCgOrientationPreview(cgOrientationConfig(), true);
-    if (data && status) {
-      status.textContent = data.viewer_rendered
-        ? 'Live preview matches the coordinates Check will save'
-        : 'Exact coordinates updated, but this browser cannot display the 3D preview';
-      status.style.color = data.viewer_rendered ? '#059669' : '#d97706';
-    }
-  } catch (error) {
-    if (status) {
-      status.textContent = error.message || 'Preview failed';
-      status.style.color = '#dc2626';
-    }
-  }
-}
-
-function scheduleCgManualOrientationPreview(delayMs) {
-  if (_cgOrientPreviewTimer !== null) clearTimeout(_cgOrientPreviewTimer);
-  ++_cgOrientPreviewRequestId;
-  _cgOrientPreviewTimer = setTimeout(
-    runCgManualOrientationPreview, delayMs == null ? 120 : delayMs
-  );
-}
-
-function showCgOrientationPreview() {
-  if (_cgOrientMode === 'manual') scheduleCgManualOrientationPreview(0);
-  else runCgAutomaticOrientationPreview();
-}
-
 function initCgOrientationControls() {
-  var controls = {
-    z: {
-      slider: document.getElementById('cg-orient-manual-z'),
-      number: document.getElementById('cg-orient-manual-z-num'),
-    },
-    tilt: {
-      slider: document.getElementById('cg-orient-manual-tilt'),
-      number: document.getElementById('cg-orient-manual-tilt-num'),
-    },
-    phi: {
-      slider: document.getElementById('cg-orient-manual-phi'),
-      number: document.getElementById('cg-orient-manual-phi-num'),
-    },
-  };
-
-  function syncPair(name, source, userChanged) {
-    var pair = controls[name];
-    if (!pair.slider || !pair.number) return;
-    if (source === 'slider') pair.number.value = pair.slider.value;
-    else pair.slider.value = pair.number.value;
-    var value = Number(source === 'slider' ? pair.slider.value : pair.number.value);
-    if (!Number.isFinite(value)) return;
-    if (name === 'z') _cgOrientZOffset = value;
-    else if (name === 'tilt') _cgOrientTilt = value;
-    else _cgOrientPhi = value;
-    updateCgOrientationControlLabels();
-    if (userChanged) {
-      invalidateCoarseGrainedFrom('cg_orientation');
-      scheduleCgManualOrientationPreview(120);
-    }
-  }
-
-  Object.keys(controls).forEach(function(name) {
-    var pair = controls[name];
-    if (pair.slider) pair.slider.addEventListener('input', function() {
-      syncPair(name, 'slider', true);
-    });
-    if (pair.number) pair.number.addEventListener('input', function() {
-      syncPair(name, 'number', true);
-    });
-  });
-
-  document.querySelectorAll('.cg-orient-tab').forEach(function(tab) {
-    tab.addEventListener('click', function() {
-      var nextMode = tab.dataset.method === 'manual' ? 'manual' : 'ppm';
-      if (_cgOrientMode !== nextMode) {
-        _cgOrientMode = nextMode;
-        invalidateCoarseGrainedFrom('cg_orientation');
-      }
-      syncCgOrientationMode();
-      showCgOrientationPreview();
-    });
-  });
+  GMXOrientation.cg.init();
   document.getElementById('cg-orient-rerun-btn')?.addEventListener(
     'click', runCgAutomaticOrientationPreview
   );
-  updateCgOrientationControlLabels();
   syncCgOrientationMode();
 }
 
@@ -1697,28 +1681,26 @@ function initCoarseGrainedControls() {
     'cg-protein-model', 'cg-secondary', 'cg-secondary-string', 'cg-elastic',
     'cg-elastic-force', 'cg-elastic-lower', 'cg-elastic-upper',
     'cg-n-lipids-per-leaflet',
-    'cg-include-solvent', 'cg-padding', 'cg-salt'
+    'cg-include-solvent', 'cg-padding', 'cg-layers', 'cg-padding-upper', 'cg-padding-lower', 'cg-salt'
   ];
   inputIds.forEach(function(id) {
     var element = document.getElementById(id);
     if (!element) return;
-    element.addEventListener('change', function() {
+    const edited = function() {
       var step = id.indexOf('cg-protein') === 0 || id.indexOf('cg-secondary') === 0 ||
         id.indexOf('cg-elastic') === 0 ? 'cg_mapping' :
         id.indexOf('cg-orient') === 0 ? 'cg_orientation' :
         id === 'cg-salt' ? 'cg_system' :
-        id === 'cg-include-solvent' || id === 'cg-padding' ? 'cg_solvation' :
+        id === 'cg-include-solvent' || id === 'cg-layers' || id.startsWith('cg-padding') ? 'cg_solvation' :
         'cg_environment';
       invalidateCoarseGrainedFrom(step);
-      if (id === 'cg-include-solvent') {
-        var padding = document.getElementById('cg-padding');
-        var salt = document.getElementById('cg-salt');
-        if (padding) padding.disabled = !element.checked;
-        if (salt) salt.disabled = !element.checked;
-      }
+      if (id === 'cg-include-solvent') syncCoarseGrainedInputControls(false);
+      if (id === 'cg-layers') syncLayers('cg');
       if (id === 'cg-padding') element.dataset.userEdited = 'true';
       if (id === 'cg-n-lipids-per-leaflet') updateCgLipidCounts();
-    });
+    };
+    element.addEventListener('change', edited);
+    if (['number','text'].includes(element.type)) element.addEventListener('input', edited);
   });
 }
 
@@ -1732,40 +1714,25 @@ function goToWizardStep(idx) {
 
   if (idx < 0 || idx >= state.wizardSteps.length || state.uploadRunning) return;
 
-  // Lock check: forward steps must have all previous completed
-  if (idx > state.currentStepIdx && !canGoToStep(idx)) {
-    shakeStepNav();
+  if (!canGoToStep(idx)) {
+    updateStepNavHighlight();
+    updateNextButtonState();
     return;
   }
 
-  // Structure processing blocking: must compute or skip protonation before proceeding
   const structIdx = state.wizardSteps.indexOf('structure');
-  const ionIdx = state.wizardSteps.indexOf("ions");
-  var solvIdx = state.wizardSteps.indexOf("solvation");
-  if (solvIdx >= 0 && idx > solvIdx && !_solvChecked) {
-    shakeStepNav();
-    alert("Please run Compute Solvent Volume before proceeding.");
-    return;
+  clearTimeout(_viewerLoadTimer);
+  if (state.buildRunning) {
+    document.getElementById('panels').prepend(document.getElementById('build-feedback'));
+  } else {
+    document.getElementById('compute-queue-status')?.classList.add('hidden');
   }
-  if (ionIdx >= 0 && idx > ionIdx && (
-      !(window._isIonsChecked ? window._isIonsChecked() : false)
-  )) {
-    shakeStepNav();
-    alert("Run Check Ion Counts before continuing to Final Structure Review.");
-    return;
-  }
-  if (structIdx >= 0 && idx > structIdx && !_protonationComputed) {
-    shakeStepNav();
-    alert('Please compute protonation (or check "Skip protonation") before proceeding.');
-    return;
-  }
-
-  document.getElementById('compute-queue-status')?.classList.add('hidden');
   state.currentStepIdx = idx;
   const modName = state.wizardSteps[idx];
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   const panel = document.getElementById(`panel-${modName}`);
   if (panel) panel.classList.add('active');
+  if (modName === 'simparams') syncReplicaOptions();
 
   // Navigation only — NO server-side execution.
   // Check buttons handle all checkpoint creation.
@@ -1778,34 +1745,25 @@ function goToWizardStep(idx) {
     _checkedSteps.delete(state.wizardSteps[i]);
     clearStepProgress(state.wizardSteps[i]);
   }
-  if (idx <= state.wizardSteps.indexOf('membrane')) { _compositionChecked = false; _membraneCheckpointPdb = null; _membraneActualBox = null; _membraneActualCounts = null; }
-  if (idx <= state.wizardSteps.indexOf('solvation')) {
-    _solvChecked = pureMembraneIncludesSolvent() ? false : true;
+  if (idx < state.wizardSteps.indexOf('membrane')) {
+    renderMembraneCompositionWarnings([]);
+    _compositionChecked = false;
+    _membraneCheckpointPdb = null;
+    _membraneActualBox = null;
+    _membraneActualCounts = null;
   }
-  if (idx <= state.wizardSteps.indexOf('structure')) _protonationComputed = false;
+  if (modName === 'solvation' && !pureMembraneIncludesSolvent()) {
+    _checkedSteps.add('solvation');
+  }
+  // Only upstream navigation discards the structure checkpoint. Revisiting
+  // the checked panel must not schedule a new calculation over saved choices.
+  if (idx < structIdx) _protonationComputed = false;
+  if (idx === structIdx) {
+    _protonationComputed = _checkedSteps.has('structure') ||
+      !!document.getElementById('proc-skip-protonation')?.checked;
+  }
 
-  // When navigating TO Step 4, restore the authoritative config and viewer
-  // checkpoint. The legacy `orient` field is normally null; step_orient_config
-  // is the value persisted by the incremental Step API.
-  if (modName === 'orient' && state.taskId) {
-    fetch('/api/task/' + state.taskId).then(function(r) { return r.json(); }).then(function(ts) {
-      var restored = _restoreOrientationConfig(ts);
-      if (restored && window._loadOrientationCheckpointPreview) {
-        window._loadOrientationCheckpointPreview().then(function(loaded) {
-          if (!loaded && _orientMode === 'ppm') runPPMAuto();
-          if (!loaded && _orientMode === 'manual' && window._scheduleManualOrientationPreview) {
-            window._scheduleManualOrientationPreview(0);
-          }
-        });
-      } else if (_orientMode === 'ppm') {
-        runPPMAuto();
-      } else if (window._scheduleManualOrientationPreview) {
-        window._scheduleManualOrientationPreview(0);
-      }
-    }).catch(function(){
-      if (_orientMode === 'ppm') runPPMAuto();
-    });
-  }
+  if (modName === 'orient' && state.taskId) GMXOrientation.aa.enter();
 
   if (modName === 'forcefield') {
     refreshForceFieldCompatibility();
@@ -1815,30 +1773,36 @@ function goToWizardStep(idx) {
   // Load viewer data from previous step's checkpoint (not current step —
   // current step's checkpoint is created by the Check button).
   if (modName === "membrane") {
-    refreshV4LipidAvailability();
-    if (_viewerLoadTimer !== null) clearTimeout(_viewerLoadTimer);
-    _viewerLoadTimer = setTimeout(async function() {
-      renderMembraneViewer();
-    }, 400);
+    if (v4AvailabilityFailed()) refreshV4LipidAvailability();
+    else refreshV4IfDue();
+    renderMixList('upper');
+    renderMixList('lower');
+    updateCompositionStatus();
+    updateLipidCounts();
+    _viewerLoadTimer = setTimeout(renderMembraneViewer, 400);
   }
 
-  if (modName === "solvation") {
-    setTimeout(async function() {
-      renderSolvationViewer();
-    }, 400);
+  if (modName === 'solvation') {
+    updateSolvationPadding();
+    _viewerLoadTimer = setTimeout(renderSolvationViewer, 400);
   }
 
   if (modName === 'final_review') window.renderFinalReview();
 
   if (modName === 'cg_orientation') {
-    setTimeout(showCgOrientationPreview, 250);
+    GMXOrientation.cg.enter();
   } else if (modName && modName.indexOf('cg_') === 0 && modName !== 'cg_model') {
-    setTimeout(function() { renderCoarseGrainedViewer(modName); }, 250);
+    _viewerLoadTimer = setTimeout(() => renderCoarseGrainedViewer(modName), 250);
   }
 
   // Structure step: auto-compute PROPKA with defaults on first visit
   if (modName === 'structure' && !_protonationComputed) {
-    setTimeout(function() { runProtonation(); }, 500);
+    const current = stepResponseGuard('structure');
+    const request = _protonationRequestId;
+    setTimeout(() => {
+      if (current() && state.currentStepIdx === idx && request === _protonationRequestId &&
+          !_protonationComputed && !_protonationRunning) runProtonation();
+    }, 500);
   }
 
   updateStepNavHighlight();
@@ -1847,11 +1811,6 @@ function goToWizardStep(idx) {
 }
 
 function goToNextStep() {
-  // Can't advance if current step unfulfilled
-  if (!isCurrentStepFulfilled()) {
-    shakeStepNav();
-    return;
-  }
   if (state.currentStepIdx + 1 < state.wizardSteps.length) {
     var prevIdx = state.currentStepIdx;
     var nextIdx = state.currentStepIdx + 1;
@@ -1875,29 +1834,38 @@ function goToPrevStep() {
 
 function updateStepNavHighlight() {
   const btns = document.querySelectorAll('#step-nav .step[data-step-module]');
+  // A locked step also locks every subsequent step. Scan prerequisites once.
+  const missing = missingCheckpointBefore(state.wizardSteps.length);
+  const busy = forwardNavigationBusy();
   btns.forEach((btn, i) => {
-    btn.classList.remove('active', 'done', 'locked');
-    const unlocked = canGoToStep(i) || i <= state.currentStepIdx;  // past steps always accessible
-    if (!unlocked && i > state.currentStepIdx) {
-      btn.classList.add('locked');
-    }
-    if (i < state.currentStepIdx) btn.classList.add('done');
-    if (i === state.currentStepIdx) btn.classList.add('active');
+    const unlocked = i <= state.currentStepIdx || (!busy && (missing < 0 || i <= missing));
+    btn.disabled = !unlocked;
+    btn.classList.toggle('locked', !unlocked);
+    btn.classList.toggle('done', i < state.currentStepIdx && _checkedSteps.has(btn.dataset.stepModule));
+    btn.classList.toggle('active', i === state.currentStepIdx);
+    if (i === state.currentStepIdx) {
+      btn.setAttribute('aria-current', 'step');
+    } else btn.removeAttribute('aria-current');
   });
+
+  const position = document.getElementById('step-position');
+  const current = btns[state.currentStepIdx];
+  if (position) {
+    position.textContent = current ? 'Step ' + (state.currentStepIdx + 1) + ' of ' + btns.length : '';
+  }
+  if (current && window.matchMedia('(max-width: 1050px)').matches) {
+    const nav = current.parentElement;
+    const left = current.getBoundingClientRect().left - nav.getBoundingClientRect().left;
+    if (left < 0 || left + current.offsetWidth > nav.clientWidth) {
+      nav.scrollLeft += left - (nav.clientWidth - current.offsetWidth) / 2;
+    }
+  }
 
   // Title step
   const titleBtn = document.querySelector('#step-nav .step:first-child');
   if (titleBtn && !titleBtn.dataset.stepModule) {
     titleBtn.classList.toggle('active', state.currentStepIdx === -1);
   }
-}
-
-/** Brief shake animation when user tries to skip ahead. */
-function shakeStepNav() {
-  const nav = document.getElementById('step-nav');
-  if (!nav) return;
-  nav.classList.add('shake');
-  setTimeout(function() { nav.classList.remove('shake'); }, 400);
 }
 
 // ===================================================================
@@ -1942,18 +1910,56 @@ document.addEventListener('keydown', function(event) {
 // ===================================================================
 
 async function resumeTask(taskId, requestedStepIdx) {
-  if (!await ensureOptionsLoaded()) return false;
-  _resumeError='';document.getElementById('task-resume-error')?.remove();
+  const navigation = beginTaskNavigation(taskId);
+  const sidebar = document.getElementById('step-nav');
+  sidebar.inert = true;
+  _resumeMissing = false;
+  _resumeError = '';
+  document.getElementById('task-resume-error')?.remove();
   try {
+    const ready = await ensureOptionsLoaded();
+    if (navigation !== _taskNavigation) return false;
+    if (!ready) throw new Error('Parameter choices are unavailable. Retry using the same Task ID.');
     state.customLipidBusy = false;
-    var res = await fetch("/api/task/" + taskId + "/resume");
-    if (!res.ok) throw new Error("Task not found, expired, or temporarily unavailable. Enter the Task ID to retry.");
+    var res = await fetch("/api/task/" + taskId + "/resume", {
+      headers: {Accept: "application/vnd.gmxbuilder.resume+json"}
+    });
+    if (navigation !== _taskNavigation) return false;
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 410) {
+        const reason = await res.json().catch(() => null);
+        if (navigation !== _taskNavigation) return false;
+        if (reason?.error === 'Task not found or expired') {
+          _resumeMissing = true;
+          throw new Error('Task not found or expired. Check the Task ID and retention period.');
+        }
+      }
+      throw new Error('Restore request failed (HTTP ' + res.status + '). Retry using the same Task ID.');
+    }
     var taskState = await res.json();
+    if (taskState.task_id && taskState.task_id !== taskId) throw new Error('Task ID mismatch. Please retry.');
+    if (Array.isArray(taskState.shared_resume_fields)) {
+      const groups = new Map([['task', taskState], ['selection', taskState.input_selection_summary],
+        ['upload', taskState.structure_summary]]);
+      const allowed = new Set(['pdb_content','sequences','small_molecules','chain_mapping',
+        'input_fragment_choices','input_source_metadata']);
+      for (const [dest, key, source, other] of taskState.shared_resume_fields) {
+        const target = groups.get(dest), origin = groups.get(source);
+        if (target && origin && allowed.has(key) && allowed.has(other) && Object.prototype.hasOwnProperty.call(origin, other)) {
+          const value = origin[other];
+          target[key] = typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value;
+        }
+      }
+      delete taskState.shared_resume_fields;
+    }
     var resumeStepData = null;
     try {
-      var resumeStepResponse = await fetch('/api/steps/' + taskId);
-      if (resumeStepResponse.ok) resumeStepData = await resumeStepResponse.json();
+      resumeStepData = await GMXHttp.json('/api/steps/' + taskId, {}, {
+        timeoutMs: 30000, current: () => navigation === _taskNavigation,
+        validate: data => Array.isArray(data.steps)
+      });
     } catch(e) { /* task state remains a valid fallback */ }
+    if (navigation !== _taskNavigation) return false;
 
     var savedTaskType = taskState.task_type || {};
     if (savedTaskType.requires_input !== false &&
@@ -1961,35 +1967,34 @@ async function resumeTask(taskId, requestedStepIdx) {
       throw new Error("Task has no structure data yet. Retry after its upload finishes.");
     }
 
-    // Initialize wizard steps from saved state; fall back to task type defaults
-    var savedTypeId = taskState.task_type_id ||
-      ((taskState.task_type || {}).id) ||
-      (resumeStepData && resumeStepData.pipeline_type);
-    if (!state.wizardSteps || state.wizardSteps.length === 0 ||
-        !state.taskType || state.taskType.id !== savedTypeId) {
-      // Try to use the actual task type from saved state
-      if (savedTypeId) {
-        try {
-          var typeRes = await fetch('/api/task-type/' + savedTypeId);
-          if (typeRes.ok) {
-            var typeDetail = await typeRes.json();
-            state.wizardSteps = typeDetail.visible_modules || [];
-            state.taskType = typeDetail;
-          }
-        } catch(e) { /* fall through to hardcoded default */ }
-      }
-      // Final fallback
-      if (!state.wizardSteps || state.wizardSteps.length === 0) {
-        // Fallback if no task type found — include all possible steps
-        state.wizardSteps = taskState.visible_modules || ["input","forcefield","structure","solvation","ions","final_review","simparams"];
-        state.taskType = { id: savedTypeId || "solvator", visible_modules: state.wizardSteps, pipeline: "solvator" };
-      }
+    // Resume already returns the server's current, task-specific workflow.
+    // A second catalog read could lose task-specific steps on a gateway error.
+    const savedTypeId = taskState.task_type_id || savedTaskType.id || resumeStepData?.pipeline_type;
+    let typeDetail = savedTaskType;
+    if (!typeDetail.id || !Array.isArray(typeDetail.visible_modules) || !typeDetail.visible_modules.length) {
+      // Older task payloads may only carry a workflow ID.
+      if (!savedTypeId) throw new Error('The saved workflow is missing. Retry using the same Task ID.');
+      typeDetail = await GMXHttp.json('/api/task-type/' + savedTypeId, {}, {
+        timeoutMs: 30000, current: () => navigation === _taskNavigation,
+        validate: data => Array.isArray(data.visible_modules) && data.visible_modules.length > 0
+      });
+      if (navigation !== _taskNavigation) return false;
     }
-    renderStepNav();
+    if (typeDetail.id !== savedTypeId) throw new Error('Saved workflow mismatch. Please retry.');
+    state.taskType = typeDetail;
+    state.wizardSteps = typeDetail.visible_modules;
+    state.currentStepIdx = -1;
     state.completedSteps = new Set();
     _checkedSteps.clear();
+    resetTaskLipids();
+    renderStepNav();
     _checkedConfig = null;
     configureTaskSpecificControls();
+    if (state.taskType.pipeline === 'pure_membrane') {
+      document.getElementById('pure-membrane-include-solvent').checked =
+        taskState.step_solvation_config?.enabled !== false;
+      syncPureMembraneSolvationOption(false);
+    }
     // Restore the force field before initializing simulation parameters.
     // CHARMM and Amber require different non-bonded defaults; initializing
     // against the page's Amber default would leave a resumed CHARMM task with
@@ -2005,13 +2010,30 @@ async function resumeTask(taskId, requestedStepIdx) {
     });
     _charmmMol2Uploads = taskState.ligand_chemistry_uploads || {};
     _charmmCompatResearch = savedForceFieldConfig.charmm_compat_allow_research === true;
-    _restoredLigandBackend = savedForceFieldConfig.ligand_ff || null;
-    var resumedProteinForceField = document.getElementById('ff-protein');
-    if (resumedProteinForceField && typeof savedForceFieldConfig.name === 'string') {
-      var savedForceFieldOption = Array.from(resumedProteinForceField.options).some(function(option) {
-        return option.value === savedForceFieldConfig.name;
-      });
-      if (savedForceFieldOption) resumedProteinForceField.value = savedForceFieldConfig.name;
+    _researchLigands = new Set(savedForceFieldConfig.charmm_compat_research_ligands || []);
+    _gaffInputKey = null;
+    if (state.wizardSteps.includes('forcefield')) {
+      _restoredForceField = savedForceFieldConfig;
+      const resumedProteinForceField = document.getElementById('ff-protein');
+      if (savedForceFieldConfig.name) {
+        resumedProteinForceField.value = savedForceFieldConfig.name;
+        restoreForceFieldChoice('ff-protein', savedForceFieldConfig.name, 'force field');
+      } else {
+        resumedProteinForceField.value = typeDetail.default_config?.forcefield?.name || 'amber14sb';
+      }
+      updateWaterModelOptions(true);
+      restoreForceFieldChoice('ff-water-model', savedForceFieldConfig.water_model, 'water model');
+      syncLockedWaterModelDisplay();
+      const systemName = savedForceFieldConfig.system_name || taskState.system_name;
+      if (systemName) document.getElementById('system-name').value = systemName;
+    }
+    const replicaToggle = document.getElementById('enable-replicas');
+    if (replicaToggle) {
+      replicaToggle.checked = Number.isInteger(taskState.replica_count) && taskState.replica_count >= 2;
+      const shared = replicaToggle.checked && taskState.replica_equilibration === 'shared';
+      document.getElementById(shared ? 'replica-shared' : 'replica-independent').checked = true;
+      document.getElementById('replica-count').value = replicaToggle.checked ? taskState.replica_count : 3;
+      syncReplicaOptions();
     }
     if (isCoarseGrainedWorkflow()) {
       restoreCoarseGrainedConfig(taskState);
@@ -2047,6 +2069,8 @@ async function resumeTask(taskId, requestedStepIdx) {
     state.pdbInfo = info;
     state.taskId = taskId;
     await loadTaskCustomLipids();
+    if (navigation !== _taskNavigation) return false;
+    resetInputIons();
     _cgenffUploads = taskState.cgenff_uploads || {};
     _smallMolState = {};
     Object.entries(taskState.small_molecule_labels || {}).forEach(function(entry) {
@@ -2073,7 +2097,7 @@ async function resumeTask(taskId, requestedStepIdx) {
     // by Step 3 and reject stale/out-of-range values such as 0.0.
     var savedStructureConfig = taskState.step_structure_config || taskState.structure || {};
     var savedPH = savedStructureConfig.pH;
-    if (savedForceFieldConfig.ligand_pH !== undefined) savedPH = savedForceFieldConfig.ligand_pH;
+    if (savedPH === undefined) savedPH = savedForceFieldConfig.ligand_pH;
     if (savedPH === undefined) savedPH = taskState.pH;
     savedPH = Number(savedPH === undefined ? 7.0 : savedPH);
     if (!Number.isFinite(savedPH) || savedPH < 1.0 || savedPH > 13.0) savedPH = 7.0;
@@ -2097,6 +2121,7 @@ async function resumeTask(taskId, requestedStepIdx) {
     // Show upload info and navigate
     if (info.num_atoms > 0) showUploadInfo(info);
     restoreInputSelection(taskState.input_selection || {});
+    restoreInputIons(taskState.input_selection || {}, taskState.ion_restraints);
     var savedInput = taskState.step_input_config || {};
     document.getElementById('input-allow-incomplete').checked = savedInput.allow_incomplete_protein === true;
     document.getElementById('input-renumber-residues').checked = savedInput.renumber_residues === true;
@@ -2116,6 +2141,12 @@ async function resumeTask(taskId, requestedStepIdx) {
     // Restore step-specific flags from actual checkpoint data
     var _resumeCheckedSteps = [];
     if (resumeStepData) {
+      for (const record of resumeStepData.steps || []) {
+        if (record.name === 'orient' || record.name === 'cg_orientation') {
+          const pose = record.name === 'orient' ? GMXOrientation.aa : GMXOrientation.cg;
+          pose.setQuality(record.orientation_quality);
+        }
+      }
       _resumeCheckedSteps = (resumeStepData.steps || []).filter(function(step) {
         return typeof step === 'string' || step.has_checkpoint;
       }).map(function(step) {
@@ -2135,13 +2166,40 @@ async function resumeTask(taskId, requestedStepIdx) {
       }
     }
     _protonationComputed = _resumeCheckedSteps.indexOf('structure') >= 0;
-    _solvChecked = _resumeCheckedSteps.indexOf('solvation') >= 0;
-    _compositionChecked = _resumeCheckedSteps.indexOf('membrane') >= 0;
+    if (!pureMembraneIncludesSolvent()) {
+      _resumeCheckedSteps = _resumeCheckedSteps.filter(name => name !== 'ions');
+      if (!_resumeCheckedSteps.includes('solvation')) _resumeCheckedSteps.push('solvation');
+    }
+    var savedSolvation = taskState.step_solvation_config || {};
+    restoreLayers('box', savedSolvation);
+    if (savedSolvation.box_padding != null) document.getElementById('box-padding').value = savedSolvation.box_padding;
+    if (savedSolvation.overlap_scale != null) document.getElementById('overlap-scale').value = savedSolvation.overlap_scale;
+    var solventRecord = (resumeStepData && resumeStepData.steps || []).find(function(step) {
+      return step && step.name === 'solvation' && step.has_checkpoint;
+    });
+    _compositionErrors = [];
+    _membraneCheckpointPdb = null;
+    _compositionChecked = _resumeCheckedSteps.includes('membrane');
     var membraneRecord = (resumeStepData && resumeStepData.steps || []).find(function(step) {
       return step && typeof step === 'object' && ['membrane', 'cg_environment'].includes(step.name);
     });
     renderMembraneCompositionWarnings(membraneRecord && membraneRecord.membrane_metrics && membraneRecord.membrane_metrics.membrane_composition_warnings || []);
     _membraneActualCounts = membraneRecord && membraneRecord.membrane_metrics && membraneRecord.membrane_metrics.membrane || null;
+    const solventMetrics = solventRecord?.solvation_metrics;
+    if (solventMetrics && pureMembraneIncludesSolvent()) {
+      // Pre-1.0.42 checkpoints could pass despite a clearance warning.
+      if (solventMetrics.solvation?.clearance_warning || solvationPaddingError()) {
+        _resumeCheckedSteps = _resumeCheckedSteps.filter(name =>
+          !['solvation', 'ions', 'final_review'].includes(name));
+        if (!solvationPaddingLimits()) {
+          document.getElementById('solv-check-status').textContent =
+            solventMetrics.solvation?.clearance_warning || '';
+        }
+        document.getElementById('solv-result').classList.add('hidden');
+      } else {
+        applySolvationMetrics(solventMetrics);
+      }
+    }
     _membraneActualBox = membraneRecord && membraneRecord.membrane_metrics && membraneRecord.membrane_metrics.box_dimensions_nm || null;
     var membraneConfig = taskState.step_membrane_config || {};
     if (membraneConfig.lipid_composition && membraneConfig.lipid_composition.upper) {
@@ -2156,33 +2214,40 @@ async function resumeTask(taskId, requestedStepIdx) {
     var savedLipidCount = document.getElementById('n-lipids-per-leaflet');
     if (savedLipidCount && membraneConfig.n_lipids_per_leaflet) savedLipidCount.value = membraneConfig.n_lipids_per_leaflet;
 
+    // The compatibility report depends on the restored membrane composition
+    // and retained molecules. Resolve it before granting a saved Check pass.
+    let forceFieldNeedsReview = false;
+    if (_resumeCheckedSteps.includes('forcefield')) {
+      const savedSources = savedForceFieldConfig.lipid_ff ||
+        (savedForceFieldConfig.ligand_ff && savedForceFieldConfig.ligand_ff !== 'none');
+      if (savedSources && !unavailableForceFields.has('ff-protein')) {
+        await refreshForceFieldCompatibility();
+        if (navigation !== _taskNavigation) return false;
+      }
+      forceFieldNeedsReview = unavailableForceFields.size > 0 || (savedSources && !_ffCompatibilityValid);
+      if (forceFieldNeedsReview) {
+        const ffIndex = state.wizardSteps.indexOf('forcefield');
+        _resumeCheckedSteps = _resumeCheckedSteps.filter(name => state.wizardSteps.indexOf(name) < ffIndex);
+        _compositionChecked = false;
+      } else if (savedForceFieldConfig.name) {
+        _checkedConfig = {forcefield: savedForceFieldConfig};
+      }
+    }
+    if (state.wizardSteps.includes('solvation') && window.restoreIonConfig) {
+      window.restoreIonConfig(taskState.step_ions_config || typeDetail.default_config?.ions || {});
+    }
     var hasIonCheckpoint = _resumeCheckedSteps.indexOf('ions') >= 0;
     if (window._setIonsChecked) window._setIonsChecked(hasIonCheckpoint);
     if (window._setSystemConfirmed) window._setSystemConfirmed(false);
     if (window.invalidateFinalReview) window.invalidateFinalReview();
-    // Pre-mark completed steps
-    var completedSteps = _resumeCheckedSteps;
-    completedSteps.forEach(function(stepName) {
-      var si = state.wizardSteps.indexOf(stepName);
-      if (si >= 0) markStepComplete(si);
-    });
-
-    if (_resumeCheckedSteps.includes('input') && info.num_atoms > 0) showCheckedInputSummary(info);
-
-    if (isCoarseGrainedWorkflow()) {
-      var cgSystemRecord = (resumeStepData && resumeStepData.steps || []).find(function(step) {
-        return step && typeof step === 'object' && step.name === 'cg_system';
-      });
-      var cgConfirmation = document.getElementById('cg-confirm-system');
-      if (cgConfirmation && cgSystemRecord) {
-        cgConfirmation.checked = cgSystemRecord.confirmed === true;
-        cgConfirmation.disabled = cgSystemRecord.preview_available !== true;
-        if (cgSystemRecord.confirmed === true) _checkedSteps.add('cg_system');
-      }
+    // Restore locks in one pass. Render the sidebar once on entering the panel.
+    const completedSteps = _resumeCheckedSteps.filter(name => state.wizardSteps.includes(name));
+    for (const name of completedSteps) {
+      _checkedSteps.add(name);
+      state.completedSteps.add(state.wizardSteps.indexOf(name));
     }
 
-    // Navigation still checks the restored server checkpoints.
-    state.currentStepIdx = 0;
+    if (_resumeCheckedSteps.includes('input') && info.num_atoms > 0) showCheckedInputSummary(info);
 
     var resumedBuild = taskState.build_status || {};
     var completedBuild = resumedBuild.status === "completed" &&
@@ -2195,7 +2260,8 @@ async function resumeTask(taskId, requestedStepIdx) {
     var currentStep = taskState.resume_step || taskState.current_step ||
       state.wizardSteps[0] || "input";
     if (currentStep === 'simparams' && !completedBuild) currentStep = 'final_review';
-    var stepIdx = state.wizardSteps.indexOf(currentStep);
+    var stepIdx = Math.max(0, state.wizardSteps.indexOf(currentStep));
+    if (currentStep === 'ions' && !pureMembraneIncludesSolvent()) stepIdx = state.wizardSteps.indexOf('final_review');
     if (taskState.input_check_required) {
       stepIdx = state.wizardSteps.indexOf('input');
     } else if (Number.isInteger(requestedStepIdx)) {
@@ -2204,14 +2270,16 @@ async function resumeTask(taskId, requestedStepIdx) {
       var resultStepIdx = state.wizardSteps.indexOf("simparams");
       if (resultStepIdx >= 0) stepIdx = resultStepIdx;
     }
-    if (completedBuild && state.wizardSteps[stepIdx] === 'simparams') {
+    if (completedBuild && !forceFieldNeedsReview && state.wizardSteps[stepIdx] === 'simparams') {
       // Restore access to an existing download without fabricating fresh approval.
       state.currentStepIdx=stepIdx;
       document.querySelectorAll('.panel').forEach(panel=>panel.classList.toggle('active',panel.id==='panel-simparams'));
       updateStepNavHighlight();
     } else {
-      while (stepIdx > 0 && !canGoToStep(stepIdx)) stepIdx--;
-      if (stepIdx >= 0) goToWizardStep(stepIdx);
+      const missing = missingCheckpointBefore(stepIdx);
+      if (missing >= 0) stepIdx = missing;
+      goToWizardStep(stepIdx);
+      if (state.currentStepIdx !== stepIdx) throw new Error('Could not open the saved step. Retry using the same Task ID.');
     }
 
     // Show success message after navigation
@@ -2221,34 +2289,43 @@ async function resumeTask(taskId, requestedStepIdx) {
     var headerSub = document.getElementById("header-task-title");
     if (headerSub) {
       headerSub.textContent = "Task " + taskId + " resumed — " + completedSteps.length + " steps restored.";
-      setTimeout(function() { headerSub.textContent = state.taskType?.title || ""; }, 5000);
+      setTimeout(() => {
+        if (navigation === _taskNavigation) headerSub.textContent = state.taskType?.title || '';
+      }, 5000);
     }
-    if (completedBuild && state.wizardSteps[stepIdx] === "simparams") {
-      var progressSection = document.getElementById("progress-section");
-      if (progressSection) progressSection.classList.remove("hidden");
+    if (completedBuild) {
+      if (state.wizardSteps[stepIdx] !== 'simparams') {
+        document.getElementById('panels').prepend(document.getElementById('build-feedback'));
+      }
       _showBuildResult(resumedBuild.result);
       syncTaskRoute(stepIdx, true);
-    } else if (resumedBuild.status === "queued" || resumedBuild.status === "running") {
-      state.buildRunning = true;
-      startBuildProgress(true);
-      setBuildProgressPhase('Reconnected to build — waiting for status…');
-      watchBuildResult({task_id:taskId}, 2000, null);
-      try {
-        var queueResponse = await fetch("/api/build/" + taskId + "/queue-status");
-        var queueState = queueResponse.ok ? await queueResponse.json() : resumedBuild;
-        queueState.task_id = taskId;
-        showComputeQueueStatus(queueState);
-      } catch (error) {
-        resumedBuild.task_id = taskId;
-        showComputeQueueStatus(resumedBuild);
+    } else if (['queued', 'running', 'failed', 'cancelled'].includes(resumedBuild.status)) {
+      // Keep the read-only receipt visible above the wizard. Its presence
+      // does not authorize entry to Simulation Parameters or a new build.
+      document.getElementById('panels').prepend(document.getElementById('build-feedback'));
+      if (['failed', 'cancelled'].includes(resumedBuild.status)) {
+        showBuildFailure(resumedBuild.error, resumedBuild.input_check_required);
+      } else {
+        state.buildRunning = true;
+        document.getElementById('run-btn').disabled = true;
+        startBuildProgress(true);
+        showComputeQueueStatus({...resumedBuild, task_id: taskId});
+        showBuildProgress(resumedBuild);
+        watchBuildResult(buildOwner(), 2000, true);
       }
     }
     rememberCurrentTask();
     return true;
   } catch (e) {
+    if (navigation !== _taskNavigation) return false;
     _resumeError='Could not restore task: '+e.message;
-    showResumeError(_resumeError);
+    if (!_restoringRoute) {
+      showTaskPicker();
+      showResumeError(_resumeError);
+    }
     return false;
+  } finally {
+    if (navigation === _taskNavigation) sidebar.inert = false;
   }
 }
 
@@ -2273,20 +2350,25 @@ function loadOptions() {
   _optionsPromise = (async () => {
     try {
       optionNotice('Loading parameter choices… You can open a workflow now.');
-      const deadline = performance.now() + 60000;
+      let pollDelay = 750;
       let opts;
       do {
         opts = await GMXHttp.json('/api/options', {}, {
+          timeoutMs: 30000, firstAttemptMs: 5000,
           validate: data => Array.isArray(data.lipids) && Array.isArray(data.force_fields) &&
             Array.isArray(data.water_models)
         });
+        if (opts.status === 'error' ||
+            (opts.status === 'checking' && opts.availability?.status === 'error')) {
+          throw new Error('Parameter catalog refresh failed.');
+        }
         if (opts.status !== 'checking') break;
-        if (performance.now() >= deadline) throw new Error('Parameter choices are still preparing.');
-        await new Promise(resolve => setTimeout(resolve, 750));
+        await new Promise(resolve => setTimeout(resolve, pollDelay));
+        pollDelay = Math.min(pollDelay * 2, 8000);
       } while (true);
-      buildLipidPicker(opts.lipids, opts.lipid_categories, opts.availability);
+      buildLipidPicker(opts.lipids, opts.lipid_categories, opts.availability, opts.availability_etag);
       initLipidMixing();
-      if (state.taskId) setTimeout(loadTaskCustomLipids, 0);
+      if (state.taskId) scheduleTaskCustomLipids();
       window._allWaterModels = opts.water_models || [];
       window._allSolvents = opts.solvents || [];
       window._forceFieldOptions = opts.force_fields || [];
@@ -2297,7 +2379,7 @@ function loadOptions() {
       document.getElementById('options-load-status')?.remove();
       return true;
     } catch (err) {
-      const notice = optionNotice('Parameter choices could not be loaded.');
+      const notice = optionNotice('Parameter choices could not be loaded. ' + err.message);
       const retry = document.createElement('button'); retry.type = 'button';
       retry.textContent = 'Retry loading choices'; retry.addEventListener('click', loadOptions);
       notice.appendChild(retry);
@@ -2404,12 +2486,34 @@ window._ffCompatibility = null;
 let _ffCompatibilityRequest = 0;
 let _ffCompatibilityController = null;
 let _ffCompatibilityValid = false;
-let _forceFieldRevision = 0;
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, function(character) {
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character];
   });
+}
+
+function resetCompatibilityChoices() {
+  _ffCompatibilityController?.abort();
+  ++_ffCompatibilityRequest;
+  window._ffCompatibility = null;
+  _ffCompatibilityValid = false;
+  _restoredForceField = null;
+  unavailableForceFields.clear();
+  for (const id of ['ff-lipid', 'ff-ligand', 'forcefield-check-status', 'ff-compatibility-status']) {
+    document.getElementById(id).replaceChildren();
+  }
+}
+
+function restoreForceFieldChoice(id, saved, label) {
+  const select = document.getElementById(id);
+  if (saved && [...select.options].some(option => option.value === saved && !option.disabled)) {
+    select.value = saved;
+    unavailableForceFields.delete(id);
+  } else if (saved) {
+    unavailableForceFields.set(id, 'Saved ' + label + ' "' + saved + '" is unavailable. Choose a replacement and confirm again.');
+  }
+  if (unavailableForceFields.has(id)) select.selectedIndex = -1;
 }
 
 function populateCompatibilitySelect(id, options) {
@@ -2444,6 +2548,12 @@ async function refreshForceFieldCompatibility() {
   var status = document.getElementById('ff-compatibility-status');
   var confirm = document.getElementById('forcefield-check-btn');
   if (!protein) return;
+  if (unavailableForceFields.has('ff-protein')) {
+    status.textContent = unavailableForceFields.get('ff-protein');
+    status.style.color = '#b91c1c';
+    confirm.disabled = true;
+    return;
+  }
   const proteinName = protein.value, lipids = JSON.stringify(currentMembraneLipidNames());
   const current = () => request === _ffCompatibilityRequest && task === state.taskId &&
     proteinName === protein.value && lipids === JSON.stringify(currentMembraneLipidNames());
@@ -2452,6 +2562,7 @@ async function refreshForceFieldCompatibility() {
   if (confirm) confirm.disabled = true;
   selects.forEach(select => { if (select) select.disabled = true; });
   updateNextButtonState();
+  updateStepNavHighlight();
   try {
     if (status) {
       status.textContent = 'Checking installed parameter families...';
@@ -2480,14 +2591,12 @@ async function refreshForceFieldCompatibility() {
     window._ffCompatibility = report;
     var lipidOk = populateCompatibilitySelect('ff-lipid', report.lipid_options);
     var ligandOk = populateCompatibilitySelect('ff-ligand', report.ligand_options);
-    if (_restoredLigandBackend) {
-      if ((report.ligand_options || []).some(function(item) {
-        return item.enabled && item.value === _restoredLigandBackend;
-      })) document.getElementById('ff-ligand').value = _restoredLigandBackend;
-      _restoredLigandBackend = null;
-    }
+    const saved = _restoredForceField || _checkedConfig?.forcefield;
+    restoreForceFieldChoice('ff-lipid', saved?.lipid_ff, 'lipid source');
+    restoreForceFieldChoice('ff-ligand', saved?.ligand_ff, 'ligand source');
+    _restoredForceField = null;
     renderLigandChargeInputs();
-    var warnings = [];
+    var warnings = [...unavailableForceFields.values()];
     (report.lipid_options || []).forEach(function(item) {
       if (!item.enabled && item.reason) warnings.push('Lipid: ' + item.reason);
     });
@@ -2507,7 +2616,8 @@ async function refreshForceFieldCompatibility() {
         nucleic.residues + ' residues): ' + nucleic.reason
       );
     }
-    var valid = lipidOk && ligandOk && nucleicOk;
+    var valid = lipidOk && ligandOk && nucleicOk && unavailableForceFields.size === 0;
+    if (!valid && _checkedSteps.has('forcefield')) resetForceFieldCheck();
     _ffCompatibilityValid = valid;
     if (status) {
       status.innerHTML = '<strong>' + (valid ? '✓ Compatible family: ' : '✗ No complete compatible combination for ') +
@@ -2535,13 +2645,17 @@ async function refreshForceFieldCompatibility() {
     if (current()) {
       selects.forEach(select => { if (select) select.disabled = false; });
       updateNextButtonState();
+      updateStepNavHighlight();
     }
   }
 }
 
 function resetLigandPHState() {
+  clearTimeout(cgenffReviewTimer);
+  _cgenffUploads = {};
   _charmmIdentityRequest++;
   _charmmIdentitySources = {}; _charmmMol2Uploads = {};
+  _researchLigands.clear(); _gaffInputKey = null;
   clearTimeout(_charmmIdentityTimer);
   _ligandChargeRequest++;
   _computedLigandCharges = {}; _computedLigandChargePH = null;
@@ -2559,6 +2673,7 @@ function setLigandEnvironmentPH(value) {
   if (Object.is(pH, _systemPH)) return;
   _systemPH = pH;
   scheduleCharmmIdentity();
+  refreshCgenffPH();
   _ligandChargeRequest++; // A late response for an earlier pH cannot overwrite this state.
   _computedLigandCharges = {}; _computedLigandChargePH = null;
   ['ff-ligand-ph', 'proc-pH'].forEach(function(id) {
@@ -2574,7 +2689,9 @@ function setLigandEnvironmentPH(value) {
     _computedLigandCharges[name] = {status: 'stale', error: 'pH changed; recalculate the suggestion and review any manual charge.'};
     updateLigandChargeStatus(name);
   });
-  resetForceFieldCheck();
+  // A checked ligand-free force field has no pH-dependent parameters.
+  // Unknown and ligand-bearing protocols still require explicit reconfirmation.
+  if (_checkedConfig?.forcefield?.ligand_ff !== 'none') resetForceFieldCheck();
   if (typeof invalidateProtonationState === 'function') {
     invalidateProtonationState('Environment pH changed; recompute protein protonation.');
   }
@@ -2587,6 +2704,8 @@ function renderLigandChargeInputs() {
   container.innerHTML = '';
   var report = window._ffCompatibility;
   if (!report || !source) return;
+  const amberHint = document.getElementById('ff-amber-hint');
+  if (amberHint) amberHint.hidden = report.family !== 'amber';
   if ((report.ligand_names || []).length && ['gaff2', 'charmm_compat', 'cgenff'].includes(source.value)) {
     var phLabel = document.createElement('label');
     phLabel.className = 'field'; phLabel.textContent = 'Solution pH for ligand protonation (1.0–13.0)';
@@ -2602,10 +2721,10 @@ function renderLigandChargeInputs() {
     phLabel.appendChild(phInput); container.appendChild(phLabel);
     var phHint = document.createElement('p'); phHint.className = 'hint';
     phHint.textContent = source.value === 'gaff2'
-      ? 'This pH controls charge suggestions and GAFF2 protonation, and is shared with protein processing. Changing pH invalidates previous checks.'
+      ? 'Automatic mode uses the solution pH shared with protein processing. To specify a different molecular state, provide MOL2 or SMILES. Explicit states are preserved.'
       : source.value === 'charmm_compat'
         ? 'Automatic identification uses a solution-pH protonation model. Explicit MOL2/SMILES overrides retain their supplied state. This pH is shared with protein processing.'
-        : 'CHARMM uses the explicit state in the uploaded CGenFF package; pH does not rewrite its hydrogens or charges.';
+        : 'pH guides optional MOL2 generation and state review. Uploaded hydrogens and charges stay unchanged.';
     container.appendChild(phHint);
   }
   if (source.value === 'charmm_compat') {
@@ -2613,9 +2732,11 @@ function renderLigandChargeInputs() {
     localIntro.className = 'hint';
     localIntro.textContent = 'Ligands are identified automatically from the uploaded structure, ' +
       'public chemical definitions and coordinate perception. Provide MOL2 or SMILES only when ' +
-      'identification needs clarification, or to override the molecular state. Identification ' +
-      'does not guarantee local force-field coverage; unsupported parameters still require CGenFF import.';
+      'identification needs clarification, or to override the molecular state. Run Check to verify ' +
+      'local force-field coverage. Import CGenFF parameters for unsupported molecules.';
     container.appendChild(localIntro);
+  }
+  if (['charmm_compat', 'gaff2'].includes(source.value)) {
     (report.ligand_names || []).forEach(function(name) {
       var row = document.createElement('div');
       row.className = 'field charmm-compat-row';
@@ -2629,7 +2750,7 @@ function renderLigandChargeInputs() {
       mode.value = _charmmIdentitySources[name] || 'auto';
       mode.addEventListener('change', function() {
         _charmmIdentitySources[name] = mode.value;
-        _charmmIdentityRequest++; resetForceFieldCheck(); renderLigandChargeInputs();
+        invalidateLigandState(name); renderLigandChargeInputs();
       });
       label.appendChild(mode); row.appendChild(label);
       var input = document.createElement('input');
@@ -2640,7 +2761,11 @@ function renderLigandChargeInputs() {
       input.hidden = mode.value !== 'smiles';
       input.addEventListener('input', function() {
         _charmmCompatSmiles[name] = input.value.trim();
-        resetForceFieldCheck(); scheduleCharmmIdentity();
+        invalidateLigandState(name);
+        if (source.value === 'gaff2') {
+          clearTimeout(_charmmIdentityTimer);
+          _charmmIdentityTimer = setTimeout(() => loadGaffChargeSuggestions(true), 400);
+        } else scheduleCharmmIdentity();
       });
       row.appendChild(input);
       var smilesHint = document.createElement('p'); smilesHint.className = 'hint';
@@ -2656,27 +2781,34 @@ function renderLigandChargeInputs() {
       fileLabel.appendChild(file); row.appendChild(fileLabel);
       var status = document.createElement('p'); status.className = 'hint';
       status.dataset.ligandIdentityStatus = name;
-      status.textContent = 'Identifying ligand chemistry…'; row.appendChild(status);
+      if (source.value === 'charmm_compat') status.textContent = 'Identifying ligand chemistry…';
+      else if (mode.value === 'mol2') status.textContent = _charmmMol2Uploads[name]?.ready ? 'MOL2 selected.' : 'Upload a MOL2 to continue.';
+      row.appendChild(status);
       container.appendChild(row);
     });
-    var researchLabel = document.createElement('label');
-    researchLabel.className = 'experimental-assignment-warning';
-    var research = document.createElement('input');
-    research.type = 'checkbox'; research.id = 'ff-charmm-research';
-    research.checked = _charmmCompatResearch;
-    research.addEventListener('change', function() {
-      _charmmCompatResearch = research.checked; resetForceFieldCheck();
+  }
+  if (source.value === 'charmm_compat') {
+    var multiple = (report.ligand_names || []).length > 1;
+    (multiple ? report.ligand_names : ['']).forEach(function(name, index) {
+      var researchLabel = document.createElement('label');
+      researchLabel.className = 'experimental-assignment-warning';
+      var research = document.createElement('input');
+      research.type = 'checkbox'; research.id = 'ff-charmm-research' + (index ? '-' + index : '');
+      research.checked = multiple ? _researchLigands.has(name) : _charmmCompatResearch;
+      research.addEventListener('change', function() {
+        if (multiple) {
+          if (research.checked) _researchLigands.add(name);
+          else _researchLigands.delete(name);
+        } else _charmmCompatResearch = research.checked;
+        resetForceFieldCheck();
+      });
+      var researchText = document.createElement('span');
+      researchText.textContent = 'Allow experimental assignment' + (multiple ? ' for ' + name : '') +
+        '. Where a complete template is unavailable, the builder may use related atom environments and bonded parameters. ' +
+        'Experimental assignments omit improper torsions. Review planar centers, charges and torsions in the exported report. Physical accuracy has not been validated.';
+      researchLabel.append(research, researchText);
+      container.appendChild(researchLabel);
     });
-    researchLabel.appendChild(research);
-    var researchText = document.createElement('span');
-    researchText.textContent = 'Allow experimental assignment: atom types and ' +
-      'charges are read from environments the installed CHARMM release itself contains, so the range is ' +
-      'no longer a fixed list -- aldehydes, amides, nitroaromatics and heterocycles are accepted where ' +
-      'the release covers them. Out-of-plane (improper) terms are NOT assigned, so any planar centre is ' +
-      'unrestrained. Every export reports which atoms had no corroborating environment and how far the ' +
-      'charges of the matched ones spread. Physical accuracy has not been validated.';
-    researchLabel.appendChild(researchText);
-    container.appendChild(researchLabel);
     loadCharmmIdentity();
     return;
   }
@@ -2728,8 +2860,22 @@ function renderLigandChargeInputs() {
       button.type = 'button'; button.className = 'btn'; button.textContent = 'Upload and validate';
       var status = document.createElement('span');
       status.className = 'hint'; status.dataset.cgenffStatus = name;
+      const reviewPanel = document.createElement('div');
+      reviewPanel.dataset.cgenffReview = name;
+      reviewPanel.setAttribute('aria-live', 'polite');
+      for (const file of [mol2, stream]) {
+        file.addEventListener('change', () => {
+          const saved = _cgenffUploads[name];
+          if (!saved?.ready) return;
+          saved.confirmed = null;
+          status.textContent = 'Validate the new pair to replace the selected package.';
+          status.style.color = '#d97706';
+          showCgenffReview(reviewPanel);
+          resetForceFieldCheck();
+        });
+      }
       var saved = _cgenffUploads[name];
-      if (saved && saved.force_field === document.getElementById('ff-protein').value) {
+      if (saved?.ready && saved.force_field === document.getElementById('ff-protein').value) {
         status.textContent = '✓ Validated package already uploaded';
         status.style.color = '#059669';
       } else {
@@ -2748,27 +2894,35 @@ function renderLigandChargeInputs() {
         form.append('force_field', document.getElementById('ff-protein').value);
         form.append('mol2_file', mol2.files[0]);
         form.append('str_file', stream.files[0]);
+        form.append('ligand_pH', String(_systemPH));
+        const uploadTask = state.taskId;
+        const navigation = _taskNavigation;
         try {
-          var response = await fetch('/api/cgenff-upload/' + state.taskId, { method: 'POST', body: form });
+          var response = await fetch('/api/cgenff-upload/' + uploadTask, { method: 'POST', body: form });
           var result = await response.json();
+          if (state.taskId !== uploadTask || navigation !== _taskNavigation) return;
           if (!response.ok || result.error) throw new Error(result.error || 'CGenFF upload failed');
           _cgenffUploads[name] = result;
+          if (reviewPanel.isConnected) showCgenffReview(reviewPanel);
+          else renderLigandChargeInputs();
           status.textContent = '✓ Validated CGenFF ' + (result.cgenff_version || 'version not declared') +
             (result.maximum_penalty == null ? '' : ', max penalty ' + result.maximum_penalty) +
             (result.warning ? ' — ' + result.warning : '');
           status.style.color = result.warning ? '#d97706' : '#059669';
           resetForceFieldCheck();
         } catch (error) {
-          delete _cgenffUploads[name];
-          status.textContent = '✗ ' + error.message; status.style.color = '#dc2626';
+          if (state.taskId !== uploadTask || navigation !== _taskNavigation) return;
+          const retained = _cgenffUploads[name]?.ready ? ' Last confirmed package is still selected.' : '';
+          status.textContent = '✗ ' + error.message + retained; status.style.color = '#dc2626';
           resetForceFieldCheck();
         } finally {
           button.disabled = false;
         }
       });
-      row.appendChild(label); row.appendChild(mol2Control.element); row.appendChild(streamControl.element);
-      row.appendChild(button); row.appendChild(status);
+      row.append(label, cgenffDownload(name), mol2Control.element, streamControl.element);
+      row.append(button, status, reviewPanel);
       container.appendChild(row);
+      showCgenffReview(reviewPanel);
     });
     return;
   }
@@ -2819,6 +2973,20 @@ function formatIntegerCharge(value) {
   return value > 0 ? '+' + value : String(value);
 }
 
+function invalidateLigandState(name) {
+  _charmmIdentityRequest++;
+  _ligandChargeRequest++;
+  _gaffInputKey = null;
+  delete _computedLigandCharges[name];
+  if (_ligandChargeOrigins[name] !== 'manual') {
+    delete _ligandChargeDrafts[name];
+    var input = document.querySelector('[data-ligand-charge="' + name + '"]');
+    if (input) input.value = '';
+  }
+  updateLigandChargeStatus(name);
+  resetForceFieldCheck();
+}
+
 function updateLigandChargeStatus(name) {
   var status = document.querySelector('[data-ligand-charge-status="' + name + '"]');
   var input = document.querySelector('[data-ligand-charge="' + name + '"]');
@@ -2832,19 +3000,22 @@ function updateLigandChargeStatus(name) {
     return;
   }
   var computed = formatIntegerCharge(suggestion.net_charge);
-  var base = 'Computed suggestion: ' + computed + ' at pH ' + Number(suggestion.pH).toFixed(1) +
+  var explicit = ['user_mol2', 'user_smiles'].includes(suggestion.method);
+  var base = (explicit ? 'Explicit state: ' + computed : 'Computed suggestion: ' + computed + ' at pH ' + Number(suggestion.pH).toFixed(1)) +
     ' (' + suggestion.formula + '). ';
   if (_ligandChargeOrigins[name] === 'manual') {
-    status.textContent = base + 'User override: ' + (input.value || 'blank') + '.';
+    status.textContent = base + 'Entered charge: ' + (input.value || 'blank') + '. The charge must match the molecular state.';
     status.style.color = '#b45309';
   } else {
-    status.textContent = base + 'Edit the integer field to override.';
+    status.textContent = base + 'The integer charge must match this state.';
     status.style.color = '#059669';
   }
 }
 
 async function loadGaffChargeSuggestions(force) {
-  if (!state.taskId) return;
+  if (!state.taskId || document.getElementById('ff-ligand')?.value !== 'gaff2') return;
+  var inputs = {pH: _systemPH, charmm_compat_smiles: collectCharmmCompatSmiles(), charmm_compat_mol2: collectCharmmCompatMol2()};
+  var inputKey = JSON.stringify(inputs);
   var targetPH = Number(_systemPH);
   var names = ((window._ffCompatibility || {}).ligand_names || []);
   if (!names.length) return;
@@ -2855,7 +3026,7 @@ async function loadGaffChargeSuggestions(force) {
     });
     return;
   }
-  if (!force && _computedLigandChargePH === targetPH && Object.keys(_computedLigandCharges).length) {
+  if (!force && _gaffInputKey === inputKey && _computedLigandChargePH === targetPH && Object.keys(_computedLigandCharges).length) {
     names.forEach(updateLigandChargeStatus);
     return;
   }
@@ -2868,17 +3039,23 @@ async function loadGaffChargeSuggestions(force) {
   try {
     var result = await GMXHttp.json('/api/ligand-charge-suggestions/' + requestTask, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({pH: targetPH}),
+      body: inputKey,
     }, {
       current: () => requestId === _ligandChargeRequest && requestTask === state.taskId && targetPH === _systemPH,
       validate: data => data.suggestions && typeof data.suggestions === 'object' && Number.isFinite(Number(data.pH))
     });
     if (requestId !== _ligandChargeRequest || requestTask !== state.taskId || targetPH !== _systemPH) return;
+    if (document.getElementById('ff-ligand')?.value !== 'gaff2') return;
+    _gaffInputKey = inputKey;
     _computedLigandCharges = result.suggestions || {};
     _computedLigandChargePH = Number(result.pH);
     names.forEach(function(name) {
       var suggestion = _computedLigandCharges[name];
       var input = document.querySelector('[data-ligand-charge="' + name + '"]');
+      if (input && _ligandChargeOrigins[name] !== 'manual' && suggestion?.status !== 'ok') {
+        input.value = '';
+        delete _ligandChargeDrafts[name];
+      }
       if (suggestion && suggestion.status === 'ok' && input && _ligandChargeOrigins[name] !== 'manual') {
         input.value = String(suggestion.net_charge);
         _ligandChargeDrafts[name] = input.value;
@@ -2907,7 +3084,7 @@ function collectLigandCharges() {
 }
 
 function collectCharmmCompatSmiles() {
-  if (document.getElementById('ff-ligand')?.value !== 'charmm_compat') return {};
+  if (!['charmm_compat', 'gaff2'].includes(document.getElementById('ff-ligand')?.value)) return {};
   var result = {};
   ((window._ffCompatibility || {}).ligand_names || []).forEach(function(name) {
     if (_charmmIdentitySources[name] === 'smiles') result[name] = _charmmCompatSmiles[name] || '';
@@ -2917,7 +3094,7 @@ function collectCharmmCompatSmiles() {
 
 function collectCharmmCompatMol2() {
   var result = {};
-  if (document.getElementById('ff-ligand')?.value !== 'charmm_compat') return result;
+  if (!['charmm_compat', 'gaff2'].includes(document.getElementById('ff-ligand')?.value)) return result;
   ((window._ffCompatibility || {}).ligand_names || []).forEach(function(name) {
     if (_charmmIdentitySources[name] === 'mol2') result[name] = {uploaded: true, sha256: _charmmMol2Uploads[name]?.sha256 || null};
   });
@@ -2978,7 +3155,7 @@ async function uploadCharmmIdentity(name, fileInput) {
   var taskId = state.taskId, selected = fileInput.files[0];
   delete _charmmMol2Uploads[name];
   var status = document.querySelector('[data-ligand-identity-status="' + name + '"]');
-  _charmmIdentityRequest++; resetForceFieldCheck();
+  invalidateLigandState(name);
   if (status) status.textContent = 'Checking MOL2 against the retained ligand…';
   var form = new FormData(); form.append('ligand_name', name); form.append('mol2_file', selected);
   try {
@@ -2987,11 +3164,139 @@ async function uploadCharmmIdentity(name, fileInput) {
     if (taskId !== state.taskId || fileInput.files[0] !== selected) return;
     if (!response.ok || result.error) throw new Error(result.error || 'MOL2 validation failed');
     _charmmMol2Uploads[name] = result;
-    loadCharmmIdentity();
+    if (document.getElementById('ff-ligand')?.value === 'gaff2') {
+      if (status) status.textContent = 'MOL2 selected.';
+      loadGaffChargeSuggestions(true);
+    } else loadCharmmIdentity();
   } catch (error) {
     if (taskId !== state.taskId || fileInput.files[0] !== selected) return;
     if (status) status.textContent = error.message;
   }
+}
+
+function cgenffCharge(q) {
+  return q > 0 ? '+' + q : String(q);
+}
+
+async function cgenffRequest(backend, name) {
+  const body = {backend, ligand_name: name, ligand_pH: _systemPH,
+    force_field: document.getElementById('ff-protein').value};
+  if (!Number.isFinite(_systemPH)) throw new Error('Enter a solution pH between 1 and 13.');
+  const response = await fetch('/api/ligand-chemistry/' + state.taskId, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  const data = await response.json();
+  if (!response.ok || data.error) throw new Error(data.error || 'Ligand preparation failed.');
+  return data;
+}
+
+function cgenffDownload(name) {
+  const field = document.createElement('div');
+  field.className = 'field';
+  const download = document.createElement('button');
+  download.type = 'button'; download.className = 'btn'; download.dataset.cgenffDownload = name;
+  download.textContent = 'Generate and download MOL2 at current pH';
+  const note = document.createElement('span');
+  note.className = 'hint'; note.setAttribute('role', 'status');
+  note.textContent = 'Optional. Uses the retained ligand pose. Verify the predicted state and bond orders before submitting to CGenFF.';
+  download.addEventListener('click', async () => {
+    const ph = _systemPH, nav = _taskNavigation, task = state.taskId;
+    download.disabled = true;
+    note.textContent = 'Preparing a separate MOL2…';
+    try {
+      const result = await cgenffRequest('cgenff_prepare', name);
+      if (!field.isConnected || nav !== _taskNavigation || task !== state.taskId) return;
+      if (ph !== _systemPH) {
+        note.textContent = 'pH changed. Generate a new MOL2 at the current pH.';
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([result.mol2], {type: 'chemical/x-mol2'}));
+      const link = document.createElement('a');
+      link.href = url; link.download = result.filename;
+      field.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      note.textContent = 'Downloaded ' + result.filename + ' at pH ' + ph + ', charge ' +
+        cgenffCharge(result.net_charge) + ' (' + result.smiles + '). ' +
+        (result.source === 'coordinate_perception' ? 'Bond orders inferred from coordinates. ' : '') +
+        'Verify the structure and obtain a new STR for this exact MOL2. The selected package is unchanged.';
+    } catch (error) {
+      note.textContent = error.message;
+    } finally {
+      download.disabled = false;
+    }
+  });
+  field.append(download, note);
+  return field;
+}
+
+async function showCgenffReview(panel) {
+  const name = panel.dataset.cgenffReview;
+  const item = _cgenffUploads[name];
+  const ph = _systemPH, nav = _taskNavigation;
+  const ticket = panel.reviewTicket = (panel.reviewTicket || 0) + 1;
+  const ff = document.getElementById('ff-protein').value;
+  panel.replaceChildren();
+  if (!item?.ready || item.force_field !== ff || !Number.isFinite(ph)) return;
+  const current = () => panel.reviewTicket === ticket && panel.isConnected &&
+    nav === _taskNavigation && item === _cgenffUploads[name] &&
+    ph === _systemPH && ff === document.getElementById('ff-protein').value;
+  if (item.review?.pH !== ph) {
+    panel.textContent = 'Checking the uploaded ligand state…';
+    try {
+      const data = await cgenffRequest('cgenff', name);
+      if (!current()) return;
+      item.review = data.review;
+    } catch (error) {
+      if (current()) panel.textContent = error.message;
+      return;
+    }
+  }
+  const r = item.review;
+  if (!r || r.pH !== ph) return;
+  panel.className = r.status === 'match' ? 'hint' : 'validation-warnings';
+  panel.textContent = 'Retained ' + name + ' · MOL2 ' + (r.mol2_residue || r.mol2_title) +
+    ' · STR ' + r.str_residue + '. Uploaded charge ' + cgenffCharge(r.net_charge) + '. ' +
+    (r.status === 'unavailable' ? 'Solution prediction unavailable. Review protonation manually.' :
+      'Predicted charge at pH ' + ph + ' is ' + cgenffCharge(r.predicted_charge) + '.');
+  if (r.status !== 'mismatch') return;
+  const detail = document.createElement('p');
+  detail.textContent = r.differences.map(d => d.atom + ' has ' + d.uploaded_h +
+    ' H (predicted ' + d.predicted_h + ' H).').join(' ') +
+    ' The binding site may favor another state. Confirm the uploaded state or replace both files.';
+  const label = document.createElement('label');
+  label.className = 'checkbox-field';
+  const check = document.createElement('input');
+  check.type = 'checkbox'; check.dataset.cgenffConfirm = name;
+  check.addEventListener('change', () => {
+    if (!current() || r !== item.review) return;
+    item.confirmed = check.checked ? r.confirmation : null;
+    resetForceFieldCheck();
+  });
+  check.checked = !!r.confirmation && item.confirmed === r.confirmation;
+  label.append(check, ' I confirm the uploaded state for ' + name + ' at pH ' + ph +
+    ' (charge ' + cgenffCharge(r.net_charge) + ').');
+  panel.append(detail, label);
+}
+
+let cgenffReviewTimer;
+function refreshCgenffPH() {
+  clearTimeout(cgenffReviewTimer);
+  for (const item of Object.values(_cgenffUploads)) item.confirmed = null;
+  document.querySelectorAll('[data-cgenff-review]').forEach(panel => panel.replaceChildren());
+  cgenffReviewTimer = setTimeout(() => {
+    document.querySelectorAll('[data-cgenff-review]').forEach(showCgenffReview);
+  }, 350);
+}
+
+function collectCGenFFConfirmations() {
+  const result = {};
+  for (const name of Object.keys(collectCGenFFParameters())) {
+    const item = _cgenffUploads[name];
+    if (item.confirmed && item.review?.pH === _systemPH && item.confirmed === item.review.confirmation) {
+      result[name] = item.confirmed;
+    }
+  }
+  return result;
 }
 
 function collectCGenFFParameters() {
@@ -3021,9 +3326,7 @@ function applyForceFieldResolution(metrics) {
 }
 
 function resetForceFieldCheck() {
-  _forceFieldRevision++;
-  _checkedSteps.delete('forcefield');
-  if (_checkedConfig) delete _checkedConfig.forcefield;
+  revokeStepPass('forcefield');
   var status = document.getElementById('forcefield-check-status');
   if (status) status.textContent = '';
   updateNextButtonState();
@@ -3039,18 +3342,17 @@ function resetForceFieldCheck() {
 // ===================================================================
 
 let _dominantLipidDHH = null;  // nm, set when lipid selected; used for membrane plane rendering
-// _orientMode: UI tab selection ('ppm' = auto tab, 'manual' = manual tab)
+// _orientMode: 'ppm' (automatic), 'manual' or 'tm_guided'.
 // _orientAlgorithm: which auto algorithm is selected (ppm/hmoment/tmd/com)
 let _orientMode = 'ppm';
 let _orientAlgorithm = 'ppm';
 let _orientZOffset = 0.0;
 let _orientTilt = 0.0;
-let _orientPhi = 0.0;  // azimuthal tilt direction (degrees)
 let _orientedPdbContent = null;  // backend-generated Step 4 coordinates for preview
 let _orientPreviewRequestId = 0;
-let _orientPreviewTimer = null;
 
-function orientationHydrophobicHalfThickness() {
+
+function orientationHeadgroupHalfThickness() {
   function leafletDhh(entries) {
     var weighted = 0.0;
     var total = 0.0;
@@ -3073,16 +3375,20 @@ function orientationHydrophobicHalfThickness() {
   var dhh = values.length
     ? values.reduce(function(sum, value) { return sum + value; }, 0.0) / values.length
     : Number(_dominantLipidDHH || 3.8);
+  return dhh * 0.5;
+}
+
+function orientationHydrophobicHalfThickness() {
   // DHH measures headgroup-to-headgroup separation; the PPM transfer-energy
   // slab represents only the hydrocarbon core, approximately 80% of DHH.
-  return Math.max(0.5, Math.min(3.0, dhh * 0.4));
+  return Math.max(0.5, Math.min(3.0, orientationHeadgroupHalfThickness() * 0.8));
 }
 
 const _ALGO_DESC = {
   'ppm': 'PPM-like Wimley-White whole-residue transfer free energy minimization. A confident hydrophobic transmembrane-helix consensus defines the membrane normal; whole-protein PCA is used only as a fallback. Hydrophobic residues favour the membrane core and charged/polar residues favour the aqueous phase. Review the physical-quality report because this is not the external OPM/PPM server.',
   'hmoment': 'Computes the 3D hydrophobic-moment vector (Eisenberg consensus scale) and aligns it to the membrane normal. Best for α-helical proteins with clear amphipathic character.',
   'tmd': 'Sliding-window Kyte-Doolittle hydropathy scan (window=19, threshold=1.6) to detect trans-membrane helices. Positions the membrane midplane at the centre of predicted TM segments.',
-  'com': 'Places the protein centre of mass at the membrane midplane (z=0). Simplest method — no hydrophobicity information used.',
+  'com': 'Places the protein geometric centre at the membrane midplane (z=0). Simplest method — no hydrophobicity information used.',
 };
 
 function _setOrientationModeUI() {
@@ -3102,46 +3408,18 @@ function _restoreOrientationConfig(taskState) {
   var savedResult = taskState && taskState.orient;
   var saved = savedConfig || savedResult;
   if (!saved || !saved.method) return false;
-  _orientMode = saved.method === 'manual' ? 'manual' : 'ppm';
-  if (saved.method !== 'manual') _orientAlgorithm = saved.method;
-  var z = Number(saved.z_offset != null ? saved.z_offset : savedResult && savedResult.z_offset);
-  var tilt = Number(saved.tilt != null ? saved.tilt : savedResult && savedResult.tilt);
-  var phi = Number(saved.phi != null ? saved.phi : savedResult && savedResult.phi);
-  if (Number.isFinite(z)) _orientZOffset = z;
-  if (Number.isFinite(tilt)) _orientTilt = tilt;
-  if (Number.isFinite(phi)) _orientPhi = phi;
-
-  var values = [
-    ['orient-manual-z', _orientZOffset],
-    ['orient-manual-z-num', _orientZOffset],
-    ['orient-manual-tilt', _orientTilt],
-    ['orient-manual-tilt-num', _orientTilt],
-    ['orient-manual-phi', _orientPhi],
-    ['orient-manual-phi-num', _orientPhi],
-  ];
-  values.forEach(function(entry) {
-    var element = document.getElementById(entry[0]);
-    if (element) element.value = entry[1];
-  });
-  var zValue = document.getElementById('orient-manual-z-val');
-  var tiltValue = document.getElementById('orient-manual-tilt-val');
-  var phiValue = document.getElementById('orient-manual-phi-val');
-  if (zValue) zValue.textContent = _orientZOffset.toFixed(2);
-  if (tiltValue) tiltValue.textContent = _orientTilt;
-  if (phiValue) phiValue.textContent = _orientPhi;
-  _setOrientationModeUI();
+  // Legacy result-only tasks may have measured angles on auto results.
+  // Only replay configuration fields, never turn those metrics into overrides.
+  const config = savedConfig || {method:saved.method};
+  if (!savedConfig && saved.method === 'manual') {
+    for (const k of ['tilt','phi','z_offset']) config[k] = saved[k] || 0;
+  }
+  GMXOrientation.aa.restore(config);
   return true;
 }
 
 function invalidateOrientationCheck(message) {
-  var orientIndex = state.wizardSteps.indexOf('orient');
-  if (orientIndex >= 0) {
-    for (var i = orientIndex; i < state.wizardSteps.length; i++) {
-      state.completedSteps.delete(i);
-      _checkedSteps.delete(state.wizardSteps[i]);
-      if (_checkedConfig) delete _checkedConfig[state.wizardSteps[i]];
-    }
-  }
+  revokeStepPass('orient');
   var status = document.getElementById('orient-check-status');
   if (status) {
     status.textContent = message || 'Orientation changed — run Check Orientation again';
@@ -3151,8 +3429,8 @@ function invalidateOrientationCheck(message) {
   updateStepNavHighlight();
 }
 
-function renderOrientationQuality(quality) {
-  var report = document.getElementById('orient-quality-report');
+function renderOrientationQuality(quality, cg = false) {
+  var report = document.getElementById(cg ? 'cg-orient-quality-report' : 'orient-quality-report');
   if (!report) return;
   report.replaceChildren();
   var warnings = quality && Array.isArray(quality.warnings) ? quality.warnings : [];
@@ -3174,6 +3452,38 @@ function renderOrientationQuality(quality) {
       list.appendChild(item);
     });
     report.appendChild(list);
+  }
+  const topology = quality.topology;
+  if (topology) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Chain topology · ' + topology.extra_crossings + ' unassigned crossings · ' +
+      topology.deep_charge_sites + ' deep charge sites';
+    details.append(summary);
+    const line = text => {
+      const p = document.createElement('p');
+      p.textContent = text;
+      details.append(p);
+    };
+    line('N → C · core ranges · * outside ' + (topology.basis === 'guided' ? 'selected spans' : 'detected hydrophobic windows'));
+    for (const [chain, spans] of Object.entries(topology.chains)) {
+      line('Chain ' + (chain || '–') + ' · ' + (spans.map(c => c.start+'–'+c.end+
+        (c.direction === 'up' ? ' (−Z → +Z)' : ' (+Z → −Z)') + (c.supported ? '' : ' *')
+      ).join(' · ') || 'no full crossing'));
+    }
+    if (topology.incomplete_charge_sites == null) {
+      line('Side-chain charge data unavailable.');
+    } else {
+      line('Screened ' + topology.charge_sites + ' charged side-chain sites · ' +
+        topology.core_charge_sites + ' in core · ' + topology.incomplete_charge_sites + ' incomplete groups skipped.');
+      if (topology.charged.length) {
+        line('Z from midplane, nm · deep within the inner half of the core · ' +
+          topology.charged.map(r => (r.chain || '–') + ' ' + r.name + r.number + ' ' + r.z_nm.toFixed(2) +
+          (r.deep ? ' (deep)' : ' (outer)')).join(' · ') +
+          (topology.core_charge_sites > topology.charged.length ? ' · showing deepest 64' : ''));
+      }
+    }
+    report.append(details);
   }
   if (quality.core_fraction != null) {
     var metrics = document.createElement('p');
@@ -3211,9 +3521,9 @@ async function requestOrientationPreview(config) {
   if (!response.ok || data.status !== 'ok') {
     throw new Error(data.error || 'Orientation preview failed');
   }
+  GMXOrientation.aa.rememberAutomatic(config.method, config.half_thickness, data);
   _orientedPdbContent = data.oriented_pdb || null;
   renderOrientationQuality(data.orientation_quality || {});
-  if (window._redrawOrientViewer) window._redrawOrientViewer();
   return data;
 }
 
@@ -3289,11 +3599,35 @@ function operationHasFeedbackOwner(queueState) {
     !!document.querySelector('.step-progress[data-state="running"]');
 }
 
+// Edits invalidate all downstream responses, even if the user later undoes the edit.
+const stepRevisions = new Map();
+function stepResponseGuard(step, progress = null) {
+  const task = state.taskId, navigation = _taskNavigation, revision = stepRevisions.get(step);
+  return () => {
+    if (task !== state.taskId || navigation !== _taskNavigation) return false;
+    if (revision === stepRevisions.get(step)) return true;
+    if (progress && !progress.done) {
+      const reason = {
+        input: 'Input selection changed while checking. Run Check Upload again.',
+        structure: 'Chemistry changed while checking. Run Check Structure again.',
+        forcefield: 'Force-field settings changed while checking. Confirm the current settings again.',
+      }[step] || 'Settings changed while checking. Check the current settings again.';
+      finishStepProgress(progress, false, reason);
+    }
+    return false;
+  };
+}
+
 function revokeStepPass(stepName) {
   var start = state.wizardSteps.indexOf(stepName);
   if (start < 0) return;
+  if (start <= state.wizardSteps.indexOf('ions')) window._setIonsChecked?.(false);
+  if (start <= state.wizardSteps.indexOf('final_review')) window.invalidateFinalReview?.();
   for (var i = start; i < state.wizardSteps.length; i++) {
-    _checkedSteps.delete(state.wizardSteps[i]);
+    const name = state.wizardSteps[i];
+    stepRevisions.set(name, (stepRevisions.get(name) || 0) + 1);
+    if (_checkedSteps.has(name)) clearStepProgress(name);
+    _checkedSteps.delete(name);
     state.completedSteps.delete(i);
     if (_checkedConfig) delete _checkedConfig[state.wizardSteps[i]];
   }
@@ -3672,6 +4006,7 @@ function finishUnfinishedStepProgress(handle) {
   if (handle && !handle.done) finishStepProgress(handle, false, 'Stopped before completion');
   if (handle) handle.settled = true;
   updateNextButtonState();
+  updateStepNavHighlight();
 }
 
 /**
@@ -3744,6 +4079,7 @@ function clearStepProgress(stepName) {
 }
 
 async function _doCheckStep(stepName, statusElId, btnId) {
+  if (stepName === 'solvation' && !updateSolvationPadding()) return;
   var statusEl = document.getElementById(statusElId);
   var btn = document.getElementById(btnId);
   if (!state.taskId) {
@@ -3751,6 +4087,11 @@ async function _doCheckStep(stepName, statusElId, btnId) {
     return;
   }
   if (stepName === 'structure') {
+    if (state.wizardSteps[state.currentStepIdx] === stepName &&
+        missingCheckpointBefore(state.currentStepIdx) >= 0) {
+      updateNextButtonState();
+      return;
+    }
     var protonationError = validateStructureProtonationReady();
     if (protonationError) {
       if (statusEl) { statusEl.textContent = '\u2717 ' + protonationError; statusEl.style.color = '#dc2626'; }
@@ -3762,6 +4103,9 @@ async function _doCheckStep(stepName, statusElId, btnId) {
     if (statusEl) { statusEl.textContent = 'Please wait — another step is running'; statusEl.style.color = '#d97706'; }
     return;
   }
+  const pose = stepName === 'cg_orientation' ? GMXOrientation.cg : null;
+  if (pose && !pose.ready()) return;
+  const currentPose = pose?.lock();
   try {
     if (statusEl) { statusEl.textContent = 'Running...'; statusEl.style.color = '#d97706'; }
     if (stepName === 'input' && !(isCoarseGrainedWorkflow() && !coarseGrainedIncludesProtein())) {
@@ -3772,8 +4116,8 @@ async function _doCheckStep(stepName, statusElId, btnId) {
     revokeStepPass(stepName);
     _stepRunning = true;
     _progressHandle = startStepProgress(stepName, btnId, statusElId);
+    var currentCheck = stepResponseGuard(stepName, _progressHandle);
 
-    var inputRevision = _inputRevision;
     // Input step: first filter PDB by chain/molecule selections
     if (stepName === 'input' && !(isCoarseGrainedWorkflow() && !coarseGrainedIncludesProtein())) {
       var includedChains = [];
@@ -3801,39 +4145,27 @@ async function _doCheckStep(stepName, statusElId, btnId) {
       Object.keys(_smallMolState).forEach(function(key) {
         smallMoleculeLabels[key] = _smallMolState[key].name || key;
       });
-      var filterResponse = await fetch('/api/filter-pdb/' + state.taskId, {
+      await GMXHttp.json('/api/filter-pdb/' + state.taskId, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           include_chains: includedChains,
           exclude_resnames: excludedResn,
+          exclude_ion_ids: Array.from(removedIonIds),
           small_molecule_labels: smallMoleculeLabels,
         }),
-      });
-      var filterResult = await filterResponse.json();
-      if (!filterResponse.ok || filterResult.error) {
-        throw new Error(filterResult.error || 'PDB filtering failed');
-      }
+      }, {validate: result => result.status === 'ok'});
+      if (!currentCheck()) return;
     }
 
     var cfg = buildModuleConfig(stepName)[stepName] || {};
-    var chemistryRevision = _structureRevision;
-    var forceFieldRevision = _forceFieldRevision;
     var result = await _apiFetch('/api/step/' + state.taskId + '/' + stepName, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ config: cfg }),
     });
+    if (!currentCheck?.() || (pose && !currentPose())) return;
     if (result.status === 'ok') {
-      if (stepName === 'input' && inputRevision !== _inputRevision) {
-        throw new Error('Input selection changed while checking. Run Check Upload again.');
-      }
-      if (stepName === 'structure' && chemistryRevision !== _structureRevision) {
-        throw new Error('Chemistry changed while checking. Run Check Structure again.');
-      }
-      if (stepName === 'forcefield' && forceFieldRevision !== _forceFieldRevision) {
-        throw new Error('Force-field settings changed while checking. Confirm the current settings again.');
-      }
       if (stepName === 'input') {
         _progressHandle.awaitingPreview = true;
         GMXPoll.stop(_progressHandle.poll);
@@ -3850,12 +4182,6 @@ async function _doCheckStep(stepName, statusElId, btnId) {
           ? '✓ Quality gates passed; inspect and confirm below'
           : '';
         statusEl.style.color = '#059669';
-      }
-      var cgConfirmation = stepName === 'cg_system'
-        ? document.getElementById('cg-confirm-system') : null;
-      if (cgConfirmation) {
-        cgConfirmation.checked = false;
-        cgConfirmation.disabled = true;
       }
       updateNextButtonState();
       updateStepNavHighlight();
@@ -3890,16 +4216,17 @@ async function _doCheckStep(stepName, statusElId, btnId) {
           _progressHandle.element.querySelector('.step-progress-phase').textContent =
             'Loading the checked structure preview…';
           await refreshCheckedInputPreview();
+          if (!currentCheck()) return;
         }
         finishStepProgress(_progressHandle, true);
       } else if (stepName === 'forcefield') {
         applyForceFieldResolution(result.metrics || {});
       } else if (stepName === 'structure') {
+        _protonationComputed = true;
         renderModificationGeometryReport(
           (result.metrics || {}).modification_geometry || []
         );
       } else if (stepName === 'solvation') {
-        _solvChecked = true;
         applySolvationMetrics(result.metrics || {});
         updateNextButtonState();
         renderSolvationViewer();
@@ -3907,26 +4234,12 @@ async function _doCheckStep(stepName, statusElId, btnId) {
         if (stepName === 'cg_mapping' && statusEl) {
           statusEl.textContent = 'Downstream box dimensions are derived automatically from this mapped extent.';
         }
-        var cgViewerRendered;
         if (stepName === 'cg_orientation') {
-          _cgOrientedPdbContent = await _loadStepViewerPdb('cg_orientation');
-          cgViewerRendered = await renderCoarseGrainedViewer(
-            stepName, _cgOrientedPdbContent, false
-          );
-          var cgPreviewStatus = document.getElementById('cg-orient-preview-status');
-          if (cgPreviewStatus) {
-            cgPreviewStatus.textContent = 'Showing saved Step 4 coordinates';
-            cgPreviewStatus.style.color = '#059669';
-          }
+          await pose.loadChecked(currentPose);
+          if (!currentPose() || !currentCheck()) return;
+          pose.committed(cfg, result.metrics?.orientation_quality);
         } else {
-          cgViewerRendered = await renderCoarseGrainedViewer(stepName);
-        }
-        if (cgConfirmation) {
-          cgConfirmation.disabled = cgViewerRendered !== true;
-          if (!cgViewerRendered && statusEl) {
-            statusEl.textContent = '✓ Quality gates passed; WebGL viewer unavailable, so confirmation is disabled in this browser';
-            statusEl.style.color = '#d97706';
-          }
+          await renderCoarseGrainedViewer(stepName);
         }
       }
     } else {
@@ -3935,6 +4248,7 @@ async function _doCheckStep(stepName, statusElId, btnId) {
       if (stepName === 'structure') renderModificationGeometryReport([]);
     }
   } catch(e) {
+    if (!currentCheck?.() || (pose && !currentPose())) return;
     revokeStepPass(stepName);
     finishStepProgress(_progressHandle, false, e.message || 'Network error');
 
@@ -3942,10 +4256,12 @@ async function _doCheckStep(stepName, statusElId, btnId) {
   } finally {
     _stepRunning = false;
     if (btn) btn.disabled = stepName === 'forcefield' && !_ffCompatibilityValid;
+    if (stepName === 'solvation') updateSolvationPadding();
     // Safety net: any path that left the bar running closes it here, so a
     // Check can never leave a bar polling forever.
     finishUnfinishedStepProgress(_progressHandle);
     _progressHandle = null;
+    pose?.unlock();
   }
 }
 
@@ -3974,6 +4290,11 @@ function _applyUnifiedStyle(viewer, pdbContent, onlyChains) {
     onlyChains: onlyChains,
     moleculeState: _smallMolState,
   });
+  if (!_checkedSteps.has('input') && removedIonIds.size) {
+    const hidden = inputIonSites.filter(site => removedIonIds.has(site.id))
+      .map(site => ({resn: site.resname, chain: site.chain, resi: site.resid}));
+    if (hidden.length) viewer.setStyle({or: hidden}, {});
+  }
 }
 
 function initOrientationStep() {
@@ -3985,22 +4306,30 @@ function initOrientationStep() {
     if (window._orientViewer) return;
     var el = document.getElementById('orient-viewer');
     if (!el) return;
-    await GMXAssets.viewer();
-    if (window._orientViewer) return;
-    window._orientViewer = $3Dmol.createViewer(el, {
-      backgroundColor: window.gmxViewerBackground(), antialias: true,
-    });
-    window._orientViewer.setBackgroundColor(window.gmxViewerBackground());
-    window._orientViewer.setSlab(-10000, 10000);
+    try {
+      await GMXAssets.viewer();
+      if (window._orientViewer) return;
+      el.classList.remove('viewer-unavailable');
+      el.replaceChildren();
+      const viewer = $3Dmol.createViewer(el, {
+        backgroundColor: window.gmxViewerBackground(), antialias: true,
+      });
+      viewer.setBackgroundColor(window.gmxViewerBackground());
+      viewer.setSlab(-10000, 10000);
+      window._orientViewer = viewer;
+    } catch (error) {
+      // The server's reference pose and Check are usable without WebGL.
+      if (window._orientViewer) return;
+      el.textContent = '3D viewer unavailable. Check WebGL support or reload to preview the structure.';
+      el.classList.add('viewer-unavailable');
+    }
   }
   window._createOrientViewer = _createOrientViewer;
 
   // ====================================================================
-  // Redraw backend-generated Step 4 coordinates against a fixed membrane.
-  // Auto, Manual preview, Check and Step 5 now share the exact same module;
-  // the browser never substitutes a moving plane for a protein transform.
-  // ====================================================================
-  function _redrawOrientViewer() {
+  // Draw the model once per reference or saved checkpoint. During a
+  // manual adjustment only the membrane shapes change.
+  function _redrawOrientViewer(preserveCamera = false) {
     if (!window._orientViewer) return;
     var v = window._orientViewer;
     var pdb = _orientedPdbContent || (state.pdbInfo && state.pdbInfo.pdb_content);
@@ -4008,121 +4337,15 @@ function initOrientationStep() {
     v.removeAllModels();
     v.addModel(pdb, 'pdb');
     _applyUnifiedStyle(v, pdb);
-    var halfThick = (_dominantLipidDHH || 3.8) * 0.5;
-    drawMembranePlane(v, 0.0, halfThick, 0.0, 0.0);
-    v.setStyle({elem: 'X'}, {sphere: {radius: 1.2, color: '0x6b7280', opacity: 0.55}});
+    GMXOrientation.aa.planes(v, pdb);
+    v.resize();
+    if (!preserveCamera) { v.zoomTo(); GMXOrientation.sideView(v); }
     v.render();
     v.setSlab(-10000, 10000);
   }
   window._redrawOrientViewer = _redrawOrientViewer;
 
-  window._loadOrientationCheckpointPreview = async function() {
-    var requestId = ++_orientPreviewRequestId;
-    var pdb = await _loadStepViewerPdb('orient');
-    if (!pdb || requestId !== _orientPreviewRequestId) return false;
-    _orientedPdbContent = pdb;
-    await _createOrientViewer();
-    _redrawOrientViewer();
-    var previewStatus = document.getElementById('orient-preview-status');
-    if (previewStatus) {
-      previewStatus.textContent = 'Showing saved Step 4 coordinates';
-      previewStatus.style.color = '#059669';
-    }
-    return true;
-  };
-
-  async function _runManualOrientationPreview() {
-    var previewStatus = document.getElementById('orient-preview-status');
-    if (previewStatus) {
-      previewStatus.textContent = 'Updating exact preview...';
-      previewStatus.style.color = '#d97706';
-    }
-    try {
-      var data = await requestOrientationPreview({
-        method: 'manual',
-        z_offset: _orientZOffset,
-        tilt: _orientTilt,
-        phi: _orientPhi,
-      });
-      if (data && previewStatus) {
-        previewStatus.textContent = 'Preview matches the coordinates Check will save';
-        previewStatus.style.color = '#059669';
-      }
-    } catch (error) {
-      if (previewStatus) {
-        previewStatus.textContent = error.message || 'Preview failed';
-        previewStatus.style.color = '#dc2626';
-      }
-    }
-  }
-
-  window._scheduleManualOrientationPreview = function(delayMs) {
-    if (_orientPreviewTimer !== null) clearTimeout(_orientPreviewTimer);
-    ++_orientPreviewRequestId;  // invalidate any in-flight auto/manual response
-    _orientPreviewTimer = setTimeout(_runManualOrientationPreview, delayMs == null ? 180 : delayMs);
-  };
-
-  // ====================================================================
-  // Slider sync
-  // ====================================================================
-  var _zSlider2 = document.getElementById('orient-manual-z');
-  var _tiltSlider2 = document.getElementById('orient-manual-tilt');
-  var _phiSlider2 = document.getElementById('orient-manual-phi');
-  var _zNum2 = document.getElementById('orient-manual-z-num');
-  var _tiltNum2 = document.getElementById('orient-manual-tilt-num');
-  var _phiNum2 = document.getElementById('orient-manual-phi-num');
-
-  function _syncOrientSliders(source, userChanged) {
-    if (source !== 'num') { if (_zNum2) _zNum2.value = parseFloat(_zSlider2.value).toFixed(2); }
-    if (source !== 'num') { if (_tiltNum2) _tiltNum2.value = _tiltSlider2.value; }
-    if (source !== 'num') { if (_phiNum2) _phiNum2.value = _phiSlider2.value; }
-    if (source !== 'slider') { if (_zSlider2) _zSlider2.value = _zNum2.value; }
-    if (source !== 'slider') { if (_tiltSlider2) _tiltSlider2.value = _tiltNum2.value; }
-    if (source !== 'slider') { if (_phiSlider2) _phiSlider2.value = _phiNum2.value; }
-    _orientZOffset = parseFloat(_zSlider2 ? _zSlider2.value : 0);
-    _orientTilt = parseFloat(_tiltSlider2 ? _tiltSlider2.value : 0);
-    _orientPhi = parseFloat(_phiSlider2 ? _phiSlider2.value : 0);
-    var zV = document.getElementById('orient-manual-z-val');
-    var tV = document.getElementById('orient-manual-tilt-val');
-    var pV = document.getElementById('orient-manual-phi-val');
-    if (zV) zV.textContent = _orientZOffset.toFixed(2);
-    if (tV) tV.textContent = _orientTilt;
-    if (pV) pV.textContent = _orientPhi;
-    if (userChanged !== false) {
-      invalidateOrientationCheck();
-      window._scheduleManualOrientationPreview(180);
-    }
-  }
-
-  if (_zSlider2) _zSlider2.addEventListener('input', function() { _syncOrientSliders('slider', true); });
-  if (_tiltSlider2) _tiltSlider2.addEventListener('input', function() { _syncOrientSliders('slider', true); });
-  if (_phiSlider2) _phiSlider2.addEventListener('input', function() { _syncOrientSliders('slider', true); });
-  if (_zNum2) _zNum2.addEventListener('input', function() { _syncOrientSliders('num', true); });
-  if (_tiltNum2) _tiltNum2.addEventListener('input', function() { _syncOrientSliders('num', true); });
-  if (_phiNum2) _phiNum2.addEventListener('input', function() { _syncOrientSliders('num', true); });
-
-  // ====================================================================
-  // Tab switching — show/hide controls only, viewer stays
-  // ====================================================================
-  document.querySelectorAll('.orient-tab').forEach(function(tab) {
-    tab.addEventListener('click', function() {
-      var oldMode = _orientMode;
-      _orientMode = tab.dataset.method;
-      _setOrientationModeUI();
-      if (oldMode !== _orientMode) invalidateOrientationCheck();
-      if (_orientMode === 'ppm') {
-        runPPMAuto();
-      } else {
-        // Force viewer resize after showing the manual div
-        if (window._orientViewer) { window._orientViewer.resize(); }
-        if (_zSlider2) { _zSlider2.value = _orientZOffset; if (_zNum2) _zNum2.value = parseFloat(_orientZOffset).toFixed(2); }
-        if (_tiltSlider2) { _tiltSlider2.value = _orientTilt; if (_tiltNum2) _tiltNum2.value = _orientTilt; }
-        if (_phiSlider2) { _phiSlider2.value = _orientPhi; if (_phiNum2) _phiNum2.value = _orientPhi; }
-        _syncOrientSliders('slider', false);
-        window._scheduleManualOrientationPreview(0);
-      }
-    });
-  });
+  GMXOrientation.aa.init();
 
   // Algorithm selector
   var algoSelect = document.getElementById('orient-algorithm');
@@ -4130,7 +4353,7 @@ function initOrientationStep() {
     algoSelect.addEventListener('change', function() {
       _orientAlgorithm = algoSelect.value;
       document.getElementById('orient-algo-desc').textContent = _ALGO_DESC[_orientAlgorithm] || '';
-      invalidateOrientationCheck();
+      GMXOrientation.aa.algorithmChanged();
       runPPMAuto();
     });
     document.getElementById('orient-algo-desc').textContent = _ALGO_DESC[_orientAlgorithm] || '';
@@ -4155,17 +4378,21 @@ function initOrientationStep() {
         if (statusEl) { statusEl.textContent = 'Step already running — please wait'; statusEl.style.color = '#d97706'; }
         return;
       }
+      const pose = GMXOrientation.aa;
+      if (!pose.ready()) return;
+      const currentPose = pose.lock();
       revokeStepPass('orient');
       _stepRunning = true;
       var progress = startStepProgress('orient', 'orient-check-btn', 'orient-check-status');
       try {
         checkBtn.disabled = true;
-        var orientConfig = buildModuleConfig().orient || { method: 'ppm' };
+        var orientConfig = buildModuleConfig('orient').orient || { method: 'ppm' };
         var resp = await fetch('/api/step/' + state.taskId + '/orient', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ config: orientConfig }),
         });
         var result = await resp.json();
+        if (!currentPose()) return;
         if (result.status === 'ok') {
           finishStepProgress(progress, true);
           _checkedSteps.add('orient');
@@ -4184,8 +4411,9 @@ function initOrientationStep() {
           // The saved checkpoint is authoritative. Reload it even though the
           // preview used the same backend module, so Check visibly confirms
           // the exact coordinates that Step 5 will consume.
-          await _createOrientViewer();
-          var loaded = await window._loadOrientationCheckpointPreview();
+          var loaded = await pose.loadChecked(currentPose);
+          if (!currentPose()) return;
+          pose.committed(orientConfig, quality);
           if (!loaded && statusEl) {
             statusEl.textContent = '⚠ Check saved, but the saved viewer could not be reloaded';
             statusEl.style.color = '#d97706';
@@ -4195,19 +4423,20 @@ function initOrientationStep() {
 
         }
       } catch(e) {
+        if (!currentPose()) return;
         revokeStepPass('orient');
         finishStepProgress(progress, false, e.message || 'Network error');
       } finally {
         _stepRunning = false;
-        checkBtn.disabled = false;
         finishUnfinishedStepProgress(progress);
+        pose.unlock();
       }
     });
   }
 }
 
 async function runPPMAuto() {
-  if (!state.pdbInfo || !state.taskId) {
+  if (!state.taskId) {
     document.getElementById('orient-result-z').textContent = 'No PDB loaded';
     document.getElementById('orient-result-tilt').textContent = '—';
     return;
@@ -4224,35 +4453,18 @@ async function runPPMAuto() {
     _orientAlgorithm = algo;
     var data = await requestOrientationPreview({method: algo});
     if (!data) return;
+    const currentPose = GMXOrientation.aa.guard();
     var orientation = data.orientation || {};
     _orientZOffset = Number(orientation.z_offset || 0);
     _orientTilt = Number(orientation.tilt || 0);
-    _orientPhi = Number(orientation.phi || 0);
     document.getElementById('orient-result-z').textContent = _orientZOffset.toFixed(2) + ' nm  (' + algo.toUpperCase() + ')';
     var quality = data.orientation_quality || {};
     var measuredTilt = Number(quality.tm_bundle_tilt_degrees);
     document.getElementById('orient-result-tilt').textContent =
       Number.isFinite(measuredTilt) ? measuredTilt.toFixed(1) + '°' : _orientTilt.toFixed(1) + '°';
 
-    // Manual mode starts from the displayed automatic values, while its
-    // backend preview treats them as explicit replacement values.
-    var values = [
-      ['orient-manual-z', _orientZOffset], ['orient-manual-z-num', _orientZOffset.toFixed(2)],
-      ['orient-manual-tilt', _orientTilt], ['orient-manual-tilt-num', _orientTilt],
-      ['orient-manual-phi', _orientPhi], ['orient-manual-phi-num', _orientPhi],
-    ];
-    values.forEach(function(entry) {
-      var element = document.getElementById(entry[0]);
-      if (element) element.value = entry[1];
-    });
-    var zV = document.getElementById('orient-manual-z-val');
-    var tV = document.getElementById('orient-manual-tilt-val');
-    var pV = document.getElementById('orient-manual-phi-val');
-    if (zV) zV.textContent = _orientZOffset.toFixed(2);
-    if (tV) tV.textContent = _orientTilt;
-    if (pV) pV.textContent = _orientPhi;
-
     if (window._createOrientViewer) await window._createOrientViewer();
+    if (!currentPose()) return;
     if (window._redrawOrientViewer) window._redrawOrientViewer();
     if (previewStatus) {
       previewStatus.textContent = 'Preview matches the coordinates Check will save';
@@ -4325,17 +4537,6 @@ function drawMembranePlane(viewer, zOffset, halfThickness, tiltDeg, phiDeg) {
   viewer.addModel(atoms, 'pdb');
 }
 
-function updateOrientSliderRanges() {
-  if (!state.pdbInfo || !state.pdbInfo.box_nm) return;
-  const box = state.pdbInfo.box_nm;
-  const zSlider = document.getElementById('orient-manual-z');
-  if (zSlider) {
-    zSlider.min = -box[2];
-    zSlider.max = box[2];
-  }
-}
-
-
 // Compute protein extent from PDB content (returns {x, y, z} in nm)
 function _proteinExtent(pdbContent) {
   var xMin=Infinity,xMax=-Infinity,yMin=Infinity,yMax=-Infinity,zMin=Infinity,zMax=-Infinity;
@@ -4353,8 +4554,14 @@ function _proteinExtent(pdbContent) {
       }
     }
   }
-  if (!isFinite(xMin)) return {x:3,y:3,z:6};
-  return {x:xMax-xMin, y:yMax-yMin, z:zMax-zMin};
+  if (!isFinite(xMin)) return {x:3,y:3,z:6, membraneZ:6};
+  return {x:xMax-xMin, y:yMax-yMin, z:zMax-zMin, membraneZ:_membraneBoxHeight(zMin,zMax)};
+}
+
+// The oriented coordinates already contain the protein translation.
+// Both faces must clear the more distant end, with the bilayer fixed at Z=0.
+function _membraneBoxHeight(zMin,zMax) {
+  return 2 * Math.max(Math.abs(zMin), Math.abs(zMax));
 }
 
 // Apply tilt + z_offset to a point (same transform as drawMembranePlane)
@@ -4427,16 +4634,109 @@ function _drawTiltedBox(viewer, halfXY_A, halfZ_A, zOffset, tiltDeg, phiDeg) {
 // Solvation Check
 // ===================================================================
 
+function layersAvailable(tag) {
+  return tag === 'cg'
+    ? coarseGrainedEnvironment() === 'bilayer' && document.getElementById('cg-include-solvent').checked
+    : state.wizardSteps.includes('membrane') && pureMembraneIncludesSolvent();
+}
+
+function separateLayers(tag) {
+  if (!layersAvailable(tag) || document.getElementById(tag+'-layers').value !== 'separate') return null;
+  return {
+    padding_upper_nm: document.getElementById(tag+'-padding-upper').valueAsNumber,
+    padding_lower_nm: document.getElementById(tag+'-padding-lower').valueAsNumber
+  };
+}
+
+function syncLayers(tag) {
+  const split = !!separateLayers(tag);
+  document.getElementById(tag+'-layer-mode').classList.toggle('hidden', !layersAvailable(tag));
+  document.getElementById(tag+'-layer-fields').classList.toggle('hidden', !split);
+  for (const suffix of ['', '-label', '-hint']) {
+    document.getElementById(tag+'-padding'+suffix).classList.toggle('hidden', split);
+  }
+}
+
+function restoreLayers(tag, config) {
+  document.getElementById(tag+'-layers').value = config.padding_lower_nm != null ? 'separate' : 'equal';
+  for (const side of ['upper','lower']) {
+    document.getElementById(tag+'-padding-'+side).value = config['padding_'+side+'_nm'] ?? 2;
+  }
+  syncLayers(tag);
+}
+
+function layerMinimum(side) {
+  return _membraneActualCounts?.z_padding_sides?.[side]?.minimum_nm ?? 1;
+}
+
+function solvationPaddingLimits() {
+  if (!state.wizardSteps.includes('membrane') || !pureMembraneIncludesSolvent()) return null;
+  return _membraneActualCounts?.z_padding;
+}
+
+function solvationPaddingError() {
+  const split = separateLayers('box');
+  if (split) {
+    for (const side of ['upper', 'lower']) {
+      const value = split['padding_'+side+'_nm'];
+      const min = layerMinimum(side);
+      if (min > 20) return 'The ' + side + ' layer requires more than 20 nm. Review the orientation.';
+      if (!Number.isFinite(value) || value < min || value > 20) {
+        return 'Set the '+side+' layer between '+min.toFixed(1)+' and 20 nm.';
+      }
+    }
+    return '';
+  }
+  const limits = solvationPaddingLimits();
+  if (!limits) return '';
+  const minimum = limits.minimum_nm.toFixed(1);
+  const value = document.getElementById('box-padding').valueAsNumber;
+  if (limits.minimum_nm > 20) {
+    return 'The required Z Padding exceeds the 20 nm limit. Review the structure and orientation.';
+  }
+  if (!Number.isFinite(value) || value < limits.minimum_nm) {
+    return 'Set Z Padding to at least ' + minimum + ' nm, then compute solvent volume to continue.';
+  }
+  if (value > 20) return 'Z Padding cannot exceed 20 nm.';
+  return '';
+}
+
+function updateSolvationPadding() {
+  syncLayers('box');
+  const limits = solvationPaddingLimits();
+  const input = document.getElementById('box-padding');
+  const hint = document.getElementById('solv-padding-minimum');
+  const warning = document.getElementById('solv-clearance-warning');
+  const error = solvationPaddingError();
+  input.min = limits ? limits.minimum_nm.toFixed(1) : '0';
+  input.setAttribute('aria-invalid', String(!!error));
+  hint.textContent = limits ? 'Minimum Z Padding for this structure: ' + input.min +
+    ' nm (protrusion beyond lipid surface: ' + limits.protrusion_nm.toFixed(3) +
+    ' nm, required clearance: ' + limits.cutoff_nm.toFixed(3) + ' nm).' : '';
+  if (separateLayers('box')) {
+    for (const side of ['upper','lower']) {
+      const field = document.getElementById('box-padding-' + side);
+      field.min = layerMinimum(side).toFixed(1);
+      field.setAttribute('aria-invalid', String(!field.validity.valid));
+    }
+    hint.textContent = 'Minimum with clearance · upper ' + layerMinimum('upper').toFixed(1) +
+      ' nm · lower ' + layerMinimum('lower').toFixed(1) + ' nm.';
+  }
+  hint.classList.toggle('hidden', !limits);
+  warning.textContent = error;
+  warning.classList.toggle('hidden', !error);
+  document.getElementById('solv-check-btn').disabled = !!error || _stepRunning;
+  return !error;
+}
+
 // Reset solvation check when parameters change
 function resetSolvCheck() {
+  updateSolvationPadding();
+  revokeStepPass('solvation');
   if (!pureMembraneIncludesSolvent()) {
-    _solvChecked = true;
     _checkedSteps.add('solvation');
     return;
   }
-  _solvChecked = false;
-  _checkedSteps.delete('solvation');
-  if (_checkedConfig) delete _checkedConfig.solvation;
   _waterVolume = 0;
   _waterCount = 0;
   var el = document.getElementById("solv-check-status");
@@ -4582,6 +4882,7 @@ async function handleFile(file) {
     return;
   }
 
+  const navigation = beginTaskNavigation(isCoarseGrainedWorkflow() ? state.taskId : null);
   state.uploadRunning = true;
   state.pdbInfo = null;
   invalidateInputCheckpoint();
@@ -4589,6 +4890,15 @@ async function handleFile(file) {
   document.getElementById('validation-info').classList.add('hidden');
   const uploadControls = ['browse-btn', 'pdb-file', 'input-check-btn'].map(id => document.getElementById(id)).filter(Boolean);
   const disabledBeforeUpload = uploadControls.map(el => el.disabled);
+  function finishUpload() {
+    if (_finishUpload !== finishUpload) return;
+    _finishUpload = null;
+    state.uploadRunning = false;
+    uploadControls.forEach((el, idx) => { el.disabled = disabledBeforeUpload[idx]; });
+    document.getElementById('upload-zone').removeAttribute('aria-busy');
+    updateNextButtonState();
+  }
+  _finishUpload = finishUpload;
   uploadControls.forEach(el => { el.disabled = true; });
   document.getElementById('upload-zone').setAttribute('aria-busy', 'true');
   // Show upload progress outside the initially hidden structure summary.
@@ -4626,7 +4936,7 @@ async function handleFile(file) {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/upload-pdb');
       xhr.upload.onprogress = function(e) {
-        if (e.lengthComputable && uploadBar) {
+        if (navigation === _taskNavigation && e.lengthComputable && uploadBar) {
           var pct = Math.round(e.loaded / e.total * 100);
           uploadBar.style.width = pct + '%';
           if (uploadText) uploadText.textContent = 'Uploading... ' + pct + '%';
@@ -4644,8 +4954,9 @@ async function handleFile(file) {
       xhr.onerror = function() { reject(new Error('Upload failed')); };
       xhr.send(formData);
     });
+    if (navigation !== _taskNavigation) return;
     if (initialResponse.status === 202 && uploadText) uploadText.textContent = 'Upload received; processing structure…';
-    const finalResponse = await window.resolveManagedResponse(initialResponse, {requestUrl:'/api/upload-pdb'});
+    const finalResponse = await window.resolveManagedResponse(initialResponse, {requestUrl:'/api/upload-pdb', current:() => navigation === _taskNavigation});
     let data;
     try {
       data = await finalResponse.json();
@@ -4653,6 +4964,7 @@ async function handleFile(file) {
       if (finalResponse.ok) throw new Error('The server returned an invalid upload response. Please retry.');
       data = {error:'Upload failed (HTTP ' + finalResponse.status + '). Please retry.'};
     }
+    if (navigation !== _taskNavigation) return;
     if (!finalResponse.ok || data.error || (data.validation_errors && data.validation_errors.length)) {
       if (uploadBar) uploadBar.style.background = '#dc2626';
       if (uploadText) uploadText.textContent = 'Upload failed';
@@ -4676,15 +4988,16 @@ async function handleFile(file) {
     if (!data.task_id || !Number.isFinite(data.num_atoms) || data.num_atoms <= 0 || !data.pdb_content) throw new Error('The server did not return a complete structure. Resume the Task ID or retry the upload.');
     if (uploadBar) { uploadBar.style.background = '#22c55e'; uploadBar.style.width = '100%'; }
     if (uploadText) uploadText.textContent = 'Upload complete — ' + (file.size/1024/1024).toFixed(1) + ' MB';
-    setTimeout(function() { if (uploadSection) uploadSection.style.display = 'none'; }, 2000);
+    setTimeout(function() { if (navigation === _taskNavigation && uploadSection) uploadSection.style.display = 'none'; }, 2000);
 
     state.pdbInfo = data;
     state.taskId = data.task_id;
+    resetInputIons();
     resetLigandPHState();
     _charmmCompatSmiles = {};
-    _charmmCompatResearch = false;
-    _restoredLigandBackend = null;
-    setTimeout(loadTaskCustomLipids, 0);
+    _charmmCompatResearch = false; _researchLigands.clear(); _gaffInputKey = null;
+    resetCompatibilityChoices();
+    scheduleTaskCustomLipids();
     syncTaskRoute(state.currentStepIdx, true);
     _smallMolState = {};
     window._smallMolState = _smallMolState;
@@ -4697,14 +5010,12 @@ async function handleFile(file) {
     updateNextButtonState();
     showUploadInfo(data);
   } catch (err) {
+    if (navigation !== _taskNavigation) return;
     if (uploadBar) uploadBar.style.background = '#dc2626';
     if (uploadText) uploadText.textContent = 'Upload failed';
     showValidationErrors([err.message], []);
   } finally {
-    state.uploadRunning = false;
-    uploadControls.forEach((el, idx) => { el.disabled = disabledBeforeUpload[idx]; });
-    document.getElementById('upload-zone').removeAttribute('aria-busy');
-    updateNextButtonState();
+    finishUpload();
   }
 }
 
@@ -4809,7 +5120,6 @@ function showUploadInfo(info) {
   // Input step requires explicit Check — do NOT auto-complete
   // Next button stays disabled until user clicks "Check Upload"
   updateNextButtonState();
-  updateOrientSliderRanges();
 }
 
 function renderInputSummaryFields(info) {
@@ -4880,7 +5190,6 @@ function showCheckedInputSummary(summary) {
 let _fragmentState = {};
 let _savedFragmentConfig = {};
 let _inputFragmentEditing = false;
-let _inputRevision = 0;
 
 function resetInputFragmentEditor() {
   if (state.pdbInfo?.selection_info) renderSmallMolecules(state.pdbInfo.selection_info.small_molecules || []);
@@ -4896,7 +5205,6 @@ let _smallMolState = {};  // { resname: { included: true, name: original_name } 
 window._smallMolState = _smallMolState;
 
 function invalidateInputCheckpoint() {
-  _inputRevision++;
   if (state.pdbInfo) delete state.pdbInfo.checked_sequences;
   if (!_inputFragmentEditing && state.pdbInfo && state.pdbInfo.selection_info) {
     Object.assign(state.pdbInfo, state.pdbInfo.selection_info);
@@ -4908,13 +5216,7 @@ function invalidateInputCheckpoint() {
   renderInputReadiness(null);
   document.getElementById('input-check-report').classList.add('hidden');
   clearStepProgress('input');
-  var inputIndex = state.wizardSteps.indexOf('input');
-  if (inputIndex < 0) inputIndex = 0;
-  for (var i = inputIndex; i < state.wizardSteps.length; i++) {
-    state.completedSteps.delete(i);
-    _checkedSteps.delete(state.wizardSteps[i]);
-    if (_checkedConfig) delete _checkedConfig[state.wizardSteps[i]];
-  }
+  revokeStepPass('input');
   window._ffCompatibility = null;
   var status = document.getElementById('input-check-status');
   if (status) {
@@ -5006,6 +5308,121 @@ function beginSmallMoleculeRename(span) {
   });
 }
 
+// Keys follow uploaded atoms through chain normalization and atom reordering.
+let inputIonSites = [];
+const removedIonIds = new Set();
+const restrainedIonIds = new Set();
+
+function resetInputIons() {
+  inputIonSites = [];
+  removedIonIds.clear();
+  restrainedIonIds.clear();
+  renderIonRestraints();
+}
+
+function ionLabel(site) {
+  return site.label + (site.serial != null ? ' · atom ' + site.serial : '');
+}
+
+function renderInputIons(container) {
+  if (!inputIonSites.length) return;
+  const section = document.createElement('section');
+  section.className = 'ion-panel';
+  const heading = document.createElement('strong');
+  heading.textContent = 'Input ions';
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.textContent = 'Check to retain each ion. Up to 12 nearby N, O and S atoms within 4 Å are shown as possible contacts. Distances alone cannot confirm coordination. Labels use the original structure.';
+  section.append(heading, note);
+  for (const site of inputIonSites) {
+    const row = document.createElement('div');
+    row.className = 'ion-row';
+    const label = document.createElement('label');
+    label.className = 'smallmol-check';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.keepIon = site.id;
+    box.checked = !removedIonIds.has(site.id);
+    label.append(box, ionLabel(site));
+    const contacts = document.createElement('span');
+    contacts.className = 'hint';
+    contacts.textContent = site.contacts.map(c => c.atom + ' ' + c.distance_A.toFixed(2) + ' Å')
+      .join('  ·  ') || 'No N, O or S contact within 4 Å';
+    box.addEventListener('change', () => {
+      if (box.checked) removedIonIds.delete(site.id);
+      else {
+        removedIonIds.add(site.id);
+        restrainedIonIds.delete(site.id);
+      }
+      for (const other of document.querySelectorAll('[data-keep-ion]')) {
+        if (other.dataset.keepIon === site.id) other.checked = box.checked;
+      }
+      invalidateInputCheckpoint();
+      renderIonRestraints();
+      if (!_inputFragmentEditing) redrawPDBViewerWithChainFilter();
+    });
+    row.append(label, contacts);
+    section.appendChild(row);
+  }
+  container.appendChild(section);
+}
+
+function renderIonRestraints() {
+  const panel = document.getElementById('ion-restraints');
+  if (!panel) return;
+  const retained = inputIonSites.filter(site => !removedIonIds.has(site.id));
+  panel.classList.toggle('hidden', !retained.length);
+  const choices = document.getElementById('ion-restraint-list');
+  choices.replaceChildren();
+  for (const site of retained) {
+    const label = document.createElement('label');
+    label.className = 'smallmol-check';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.restrainIon = site.id;
+    box.checked = restrainedIonIds.has(site.id);
+    box.addEventListener('change', () => {
+      if (box.checked) restrainedIonIds.add(site.id);
+      else restrainedIonIds.delete(site.id);
+      updateIonSchedule();
+    });
+    label.append(box, ionLabel(site));
+    choices.appendChild(label);
+  }
+  updateIonSchedule();
+}
+
+function updateIonSchedule() {
+  const detail = document.getElementById('ion-schedule');
+  if (!detail || !inputIonSites.length) return;
+  const stages = Array.from(document.querySelectorAll('#simparams-stages [id^="eq-enabled-"]'))
+    .filter(el => el.checked);
+  for (const box of document.querySelectorAll('[data-restrain-ion]')) {
+    box.disabled = stages.length < 2 && !box.checked;
+  }
+  detail.textContent = stages.length < 2
+    ? 'Enable at least two equilibration stages to use ion restraints.'
+    : 'Force constants in enabled stages (kJ mol⁻¹ nm⁻²)  ' +
+      stages.map((el, i) => i === stages.length - 1 ? '0' : String(1000 / 2 ** i)).join(' → ');
+}
+
+function restoreInputIons(selection, saved) {
+  removedIonIds.clear();
+  restrainedIonIds.clear();
+  const excluded = new Set(selection.exclude_ion_ids || []);
+  const selected = new Set(saved || []);
+  for (const site of inputIonSites) {
+    if (excluded.has(site.id) || (selection.exclude_resnames || []).includes(site.resname) ||
+        (Array.isArray(selection.include_chains) && !selection.include_chains.includes(site.chain))) {
+      removedIonIds.add(site.id);
+    } else if (selected.has(site.id)) restrainedIonIds.add(site.id);
+  }
+  for (const box of document.querySelectorAll('[data-keep-ion]')) {
+    box.checked = !removedIonIds.has(box.dataset.keepIon);
+  }
+  renderIonRestraints();
+}
+
 function renderSmallMolecules(molecules, checkedView = false) {
   const container = document.getElementById(checkedView ? 'checked-small-molecules' : 'small-molecules');
   const header = document.getElementById(checkedView ? 'checked-smallmol-header' : 'smallmol-header');
@@ -5019,6 +5436,12 @@ function renderSmallMolecules(molecules, checkedView = false) {
 
   header.style.display = '';
   container.innerHTML = '';
+
+  inputIonSites = molecules.flatMap(m => (m.ion_sites || []).map(site => ({
+    ...site, chain: m.chain, resname: m.resname, resid: m.resid
+  })));
+  molecules = molecules.filter(m => !m.ion_sites?.length);
+  renderIonRestraints();
 
   // Group by resname
   const grouped = {};
@@ -5064,9 +5487,10 @@ function renderSmallMolecules(molecules, checkedView = false) {
   });
 
   cards.forEach(c => container.appendChild(c));
+  renderInputIons(container);
 
   // Wire up small molecule checkbox changes → redraw viewer
-  container.querySelectorAll('.smallmol-check input[type="checkbox"]').forEach(function(cb) {
+  container.querySelectorAll('.smallmol-check input[data-smres]').forEach(function(cb) {
     cb.addEventListener('change', function() {
       var smres = this.dataset.smres;
       if (_smallMolState[smres]) {
@@ -5421,7 +5845,64 @@ function redrawPDBViewerWithChainFilter() {
 // Build
 // ===================================================================
 
+function replicaSolventAvailable() {
+  return isCoarseGrainedWorkflow() ?
+    document.getElementById('cg-include-solvent')?.checked !== false : pureMembraneIncludesSolvent();
+}
+
+function replicasEnabled() {
+  return document.getElementById('enable-replicas')?.checked === true && replicaSolventAvailable();
+}
+
+function hasReplicaEquilibration() {
+  return !isCoarseGrainedWorkflow() || document.getElementById('cg-eq1').checked ||
+    document.getElementById('cg-eq2').checked;
+}
+
+function syncReplicaOptions() {
+  const available = replicaSolventAvailable();
+  document.getElementById('replica-options')?.classList.toggle('hidden', !available);
+  document.getElementById('replica-settings')?.classList.toggle('hidden', !replicasEnabled());
+  const count = document.getElementById('replica-count');
+  const plan = document.getElementById('replica-plan');
+  if (count && plan) {
+    const n = count.valueAsNumber;
+    const shared = document.getElementById('replica-shared').checked;
+    if (!Number.isInteger(n) || n < 2 || n > 100) {
+      plan.textContent = 'Enter 2 to 100 replicas.';
+    } else if (!hasReplicaEquilibration()) {
+      plan.textContent = shared ? 'Enable an equilibration stage for shared equilibration.'
+        : `1 minimization · ${n} production runs`;
+    } else {
+      plan.textContent = `1 minimization · ${shared ? '1 shared equilibration' : n + ' equilibrations'} · ${n} production runs`;
+    }
+  }
+  for (const id of ['cg-gpu-ids', 'sim-hw-gpu-ids', 'sim-hw-gpu-count']) {
+    const field = document.getElementById(id);
+    if (field) field.disabled = available && replicasEnabled();
+  }
+}
+
+function replicaExportSettings(includeSolvent) {
+  if (!includeSolvent || !replicasEnabled()) return {};
+  const count = Number(document.getElementById('replica-count').value);
+  if (!Number.isInteger(count) || count < 2 || count > 100) {
+    throw new Error('Enter a whole number from 2 to 100 for independent replicas.');
+  }
+  if (document.getElementById('replica-shared').checked) {
+    if (!hasReplicaEquilibration()) {
+      throw new Error('Enable an equilibration stage for shared equilibration.');
+    }
+    return {replica_count: count, replica_equilibration: 'shared'};
+  }
+  return {replica_count: count};
+}
+
 function setupRunButton() {
+  for (const id of ['enable-replicas', 'replica-independent', 'replica-shared', 'cg-eq1', 'cg-eq2']) {
+    document.getElementById(id)?.addEventListener('change', syncReplicaOptions);
+  }
+  document.getElementById('replica-count')?.addEventListener('input', syncReplicaOptions);
   const runBtn = document.getElementById('run-btn');
   if (runBtn) runBtn.addEventListener('click', runBuild);
 }
@@ -5461,7 +5942,10 @@ function inputReconstructionConfig() {
 
 function buildModuleConfig(focusStep) {
   const config = {};
-  const taskModules = state.taskType ? state.taskType.visible_modules : [];
+  // A Check sends only its module. Only Build should validate unrelated
+  // drafts such as hardware, simulation stages and replica settings.
+  const modules = state.taskType?.visible_modules || [];
+  const taskModules = focusStep ? modules.filter(name => name === focusStep) : modules;
 
   if (isCoarseGrainedWorkflow()) {
     var environment = coarseGrainedEnvironment();
@@ -5485,15 +5969,7 @@ function buildModuleConfig(focusStep) {
       };
     }
     if (wants('cg_orientation') && environment === 'bilayer') {
-      config.cg_orientation = {
-        method: _cgOrientMode,
-        half_thickness: Number(document.getElementById('cg-orientation-half-thickness')?.value || 1.4),
-      };
-      if (_cgOrientMode === 'manual') {
-        config.cg_orientation.z_offset = _cgOrientZOffset;
-        config.cg_orientation.tilt = _cgOrientTilt;
-        config.cg_orientation.phi = _cgOrientPhi;
-      }
+      config.cg_orientation = GMXOrientation.cg.config();
     }
     if (wants('cg_environment')) {
       config.cg_environment = {
@@ -5511,13 +5987,12 @@ function buildModuleConfig(focusStep) {
     if (wants('cg_solvation')) {
       config.cg_solvation = {
         include_solvent: includeSolvent,
-        padding_nm: Number(document.getElementById('cg-padding')?.value || (environment === 'bilayer' ? 2 : 1.5)),
+        ...(separateLayers('cg') || {padding_nm: Number(document.getElementById('cg-padding')?.value || (environment === 'bilayer' ? 2 : 1.5))}),
       };
     }
     if (wants('cg_system')) {
       config.cg_system = {
         salt_molarity: saltMolarity,
-        confirm_system: document.getElementById('cg-confirm-system')?.checked === true,
       };
     }
     if (wants('topology')) config.topology = {};
@@ -5525,7 +6000,7 @@ function buildModuleConfig(focusStep) {
       config.simparams = collectCoarseGrainedSimulationParams();
       config.execution = collectCoarseGrainedExecutionHardware();
     }
-    if (wants('export')) config.export = {write_mdp: includeSolvent};
+    if (wants('export')) config.export = {write_mdp: includeSolvent, ...replicaExportSettings(includeSolvent)};
     return mergeCheckedModuleConfig(config);
   }
 
@@ -5554,35 +6029,20 @@ function buildModuleConfig(focusStep) {
 
   // Orientation
   if (taskModules.includes('orient')) {
-    if (_orientMode === 'ppm') {
-      // Auto algorithms compute their pose on the backend. Sending the
-      // displayed result back as an override would be a silently ignored input.
-      config.orient = {
-        method: _orientAlgorithm || 'ppm',
-        half_thickness: orientationHydrophobicHalfThickness(),
-      };
-    } else {
-      config.orient = {
-        method: 'manual',
-        z_offset: _orientZOffset,
-        tilt: _orientTilt,
-        phi: _orientPhi,
-        half_thickness: orientationHydrophobicHalfThickness(),
-      };
-    }
+    config.orient = GMXOrientation.aa.config();
   }
 
   // Membrane
   if (taskModules.includes('membrane')) {
     const nLipidsEl = document.getElementById('n-lipids-per-leaflet');
-    const nLipids = nLipidsEl ? parseInt(nLipidsEl.value) : 150;
+    const nLipids = nLipidsEl ? Number(nLipidsEl.value) : 150;
     if (!Number.isInteger(nLipids) || nLipids < 64 || nLipids > 5000) {
       throw new Error('Lipids per leaflet must be a whole number from 64 to 5000.');
     }
     config.membrane = {
       lipid_composition: {
-        upper: _mixUpper.map(m => ({...m})),
-        lower: _asymmetric ? _mixLower.map(m => ({...m})) : null,
+        upper: _mixUpper.map(({name, ratio}) => ({name, ratio})),
+        lower: _asymmetric ? _mixLower.map(({name, ratio}) => ({name, ratio})) : null,
       },
       n_lipids_per_leaflet: nLipids,
     };
@@ -5599,7 +6059,7 @@ function buildModuleConfig(focusStep) {
       };
     } else {
       config.solvation = {
-        box_padding: (function(){var v=parseFloat(document.getElementById('box-padding')?.value);return isNaN(v)?1.5:v;})(),
+        ...(separateLayers('box') || {box_padding: (function(){var v=parseFloat(document.getElementById('box-padding')?.value);return isNaN(v)?1.5:v;})()}),
         overlap_scale: parseFloat(document.getElementById('overlap-scale')?.value) || 0.8,
       };
     }
@@ -5609,25 +6069,32 @@ function buildModuleConfig(focusStep) {
 // ===================================================================
   // Ions
   if (taskModules.includes('ions') && pureMembraneIncludesSolvent()) {
+    if (!window._getIonCations || !window._getIonAnions || !window._getIonConcs) {
+      throw new Error('Ion controls are unavailable. Reload this task before checking ions.');
+    }
     config.ions = {
-      cations: window._getIonCations ? window._getIonCations() : (console.warn('ions.js not loaded - falling back to default cations ["NA"]'), ["NA"]),
-      anions: window._getIonAnions ? window._getIonAnions() : (console.warn('ions.js not loaded - falling back to default anions ["CL"]'), ["CL"]),
-      concentration: window._getIonConcs ? window._getIonConcs() : (console.warn("ions.js not loaded - falling back to default concentration 0.15M NaCl"), {"NA":0.15,"CL":0.15}),
+      cations: window._getIonCations(),
+      anions: window._getIonAnions(),
+      concentration: window._getIonConcs(),
       neutralize: document.getElementById("ion-neutralize")?.checked !== false,
       neutralize_cation: document.getElementById("ion-neutralize-cation")?.value || "NA",
       neutralize_anion: document.getElementById("ion-neutralize-anion")?.value || "CL",
       ion_method: document.getElementById("ion-method")?.value || "random",
-      exclusion_radius: parseFloat(document.getElementById("ion-exclusion")?.value) || 0.35,
+      exclusion_radius: document.getElementById("ion-exclusion")?.valueAsNumber ?? 0.35,
     };
   }
 
   // Force field selection (early step — saves to metadata)
   if (taskModules.includes('forcefield')) {
+    if (unavailableForceFields.size) throw new Error([...unavailableForceFields.values()].join(' '));
     if (!Number.isFinite(_systemPH) || _systemPH < 1 || _systemPH > 13) {
       throw new Error('Enter a solution pH between 1.0 and 13.0 before checking the force field.');
     }
     var isPureMembrane = state.taskType && state.taskType.pipeline === 'pure_membrane';
     var isSolution = state.taskType && state.taskType.pipeline === 'solvator';
+    var researchNames = window._ffCompatibility?.ligand_names || [];
+    var approved = researchNames.filter(name => _researchLigands.has(name));
+    var scoped = !isPureMembrane && document.getElementById('ff-ligand')?.value === 'charmm_compat' && researchNames.length > 1;
     config.forcefield = {
       name: document.getElementById('ff-protein')?.value || 'amber14sb',
       lipid_ff: isSolution ? 'none' : (document.getElementById('ff-lipid')?.value || 'none'),
@@ -5635,10 +6102,13 @@ function buildModuleConfig(focusStep) {
       ligand_charges: isPureMembrane ? {} : collectLigandCharges(),
       ligand_pH: _systemPH,
       cgenff_parameters: isPureMembrane ? {} : collectCGenFFParameters(),
+      ...(!isPureMembrane && document.getElementById('ff-ligand')?.value === 'cgenff'
+        ? {cgenff_confirmations: collectCGenFFConfirmations()} : {}),
       charmm_compat_smiles: isPureMembrane ? {} : collectCharmmCompatSmiles(),
       charmm_compat_mol2: isPureMembrane ? {} : collectCharmmCompatMol2(),
       charmm_compat_allow_research: !isPureMembrane &&
-        document.getElementById('ff-ligand')?.value === 'charmm_compat' && _charmmCompatResearch,
+        document.getElementById('ff-ligand')?.value === 'charmm_compat' && (scoped ? approved.length > 0 : _charmmCompatResearch),
+      ...(scoped ? {charmm_compat_research_ligands: approved} : {}),
       water_model: document.getElementById('ff-water-model')?.value || 'tip3p',
       lipid_names: isSolution ? [] : currentMembraneLipidNames(),
       system_name: document.getElementById('system-name')?.value || 'membrane_system',
@@ -5652,12 +6122,14 @@ function buildModuleConfig(focusStep) {
 
   // Forward sim params to MDP generation
   // Collect per-stage simulation parameters
-  if (taskModules.includes('forcefield') || taskModules.includes('topology')) {
+  if ((!focusStep && (modules.includes('forcefield') || modules.includes('topology'))) || focusStep === 'simparams') {
     config.simparams = collectSimulationParams();
     config.execution = collectExecutionHardware();
 
     config.export = {
       write_mdp: pureMembraneIncludesSolvent(),
+      ...replicaExportSettings(pureMembraneIncludesSolvent()),
+      ...(restrainedIonIds.size ? {ion_restraints: Array.from(restrainedIonIds)} : {}),
       mdp_params: {},
     };
   }
@@ -5668,7 +6140,41 @@ function buildModuleConfig(focusStep) {
   return mergeCheckedModuleConfig(config);
 }
 
+function resetBuildDisplay() {
+  state.buildRunning = false;
+  for (const timer of window._buildPollTimers || []) GMXPoll.stop(timer);
+  window._buildPollTimers = [];
+  if (_buildProgressHandle?.clock) GMXPoll.stop(_buildProgressHandle.clock);
+  _buildProgressHandle = null;
+  document.getElementById('panel-simparams').append(document.getElementById('build-feedback'));
+  document.getElementById('compute-queue-status').classList.add('hidden');
+  document.getElementById('progress-section').classList.add('hidden');
+  document.getElementById('step-progress-run-btn')?.remove();
+  document.getElementById('result-section').classList.add('hidden');
+  document.getElementById('result-details').replaceChildren();
+  document.getElementById('result-heading').textContent = '';
+  document.getElementById('download-link').removeAttribute('href');
+  const button = document.getElementById('run-btn');
+  button.disabled = false;
+  button.textContent = '▶ Build System';
+}
+
+function buildOwner() {
+  const task = state.taskId, navigation = _taskNavigation, handle = _buildProgressHandle;
+  return {
+    task,
+    current: () => task === state.taskId && navigation === _taskNavigation &&
+      handle === _buildProgressHandle && state.buildRunning,
+  };
+}
+
 function _showBuildResult(result) {
+  const download = '/api/task/' + state.taskId + '/download';
+  if (!result || (result.task_id && result.task_id !== state.taskId) ||
+      (result.download_url && result.download_url !== download)) {
+    showBuildFailure('The build result does not match this task. Resume using the correct Task ID.');
+    return;
+  }
   const resultSection = document.getElementById('result-section');
   finishBuildProgress(true);
   resultSection.classList.remove('hidden');
@@ -5721,21 +6227,10 @@ function _showBuildResult(result) {
   table.appendChild(trTotal);
 
   details.appendChild(table);
-  // The complete log has one retained, expandable home; no second result log.
-  var logContent = document.getElementById('build-log-content');
-  var lines = Array.from(logContent.children).map(function(el) { return el.textContent; });
-  logContent.replaceChildren();
-  uniqueFeedbackMessages(lines.concat(result.log || [])).forEach(function(line) {
-    var item = document.createElement('div'); item.textContent = line; logContent.appendChild(item);
-  });
-  var logPanel = document.getElementById('build-log-panel');
-  logPanel.classList.toggle('hidden', !logContent.children.length);
-  logPanel.open = false;
-  document.getElementById('build-log').style.display = 'block';
   document.getElementById('compute-queue-status').classList.add('hidden');
 
   const dlLink = document.getElementById('download-link');
-  dlLink.href = result.download_url || '/api/task/' + (result.task_id || state.taskId) + '/download';
+  dlLink.href = download;
   dlLink.textContent = 'Download ZIP';
   const runBtn = document.getElementById('run-btn');
   if (runBtn) { runBtn.disabled = false; runBtn.textContent = '▶ Build System'; }
@@ -5756,7 +6251,6 @@ function showBuildFailure(message, inputCheckRequired) {
     // A page left open across an upgrade can still hold obsolete Check passes.
     // Keep user settings, but revoke navigation and final-review authorization.
     revokeStepPass('input');
-    if (window.invalidateFinalReview) window.invalidateFinalReview();
     var returnButton = document.createElement('button');
     returnButton.type = 'button';
     returnButton.textContent = 'Return to Check Upload';
@@ -5769,7 +6263,7 @@ function showBuildFailure(message, inputCheckRequired) {
     details.appendChild(returnButton);
   }
   document.getElementById('download-link').classList.add('hidden');
-  document.getElementById('build-log-panel').open = false;
+  document.getElementById('download-link').removeAttribute('href');
   document.getElementById('compute-queue-status').classList.add('hidden');
   var button = document.getElementById('run-btn');
   button.disabled = false;
@@ -5854,7 +6348,7 @@ function updateComputeQueueStatus(queueState) {
   var expiresEl = document.getElementById("compute-queue-expires");
   var resourceEl = document.getElementById("compute-queue-resource");
   if (totalEl) totalEl.textContent = queueState.queue_length == null ? '—' :
-    queueState.queue_length + ' waiting / ' + queueState.ahead + ' ahead';
+    queueState.queue_length + ' waiting' + (queueState.ahead == null ? '' : ' / ' + queueState.ahead + ' ahead');
   if (waitedEl) waitedEl.textContent = queueState.waited_seconds == null ? '—' :
     formatQueueWait(queueState.waited_seconds);
   if (expiresEl) expiresEl.textContent = queueState.expires_at ?
@@ -5885,11 +6379,16 @@ function updateComputeQueueStatus(queueState) {
     if (messageEl) messageEl.textContent =
       "Your operation has been saved and will start when resources are available. " +
       "Queue time counts toward the task's lifetime.";
-    if (positionEl) positionEl.textContent = String(queueState.queue_position || "—");
+    if (positionEl) positionEl.textContent = queueState.wait_reason === 'dependency'
+      ? 'Waiting for an earlier step in this task' : queueState.wait_reason === 'expired'
+      ? 'Task expired' : String(queueState.queue_position || "—");
     if (estimateEl) {
       var stamp = queueState.estimated_start_at ?
         new Date(queueState.estimated_start_at).toLocaleString() : "Pending estimate";
-      estimateEl.textContent = queueState.estimated_wait_seconds == null ?
+      estimateEl.textContent = queueState.wait_reason === 'dispatch' ? 'Eligible for the next dispatch' :
+        queueState.wait_reason === 'dependency' ? 'After the earlier step finishes' :
+        queueState.wait_reason === 'resources' ? 'Waiting for resources' :
+        queueState.wait_reason === 'expired' ? '—' : queueState.estimated_wait_seconds == null ?
         'Not enough comparable history to estimate yet' :
         (queueState.estimated_start_at ? stamp + ' — ' : '') + 'about ' +
         formatQueueWait(queueState.estimated_wait_seconds) + ' remaining (estimate)';
@@ -5941,8 +6440,7 @@ function initComputeQueueStatus() {
   });
 }
 
-// Final export has queue states but no measured percentage. Share the Check
-// widget and clock, with an indeterminate readout until the result arrives.
+// Keep queue waits indeterminate until the exporting worker reports a milestone.
 var _buildProgressHandle = null;
 
 function startBuildProgress(reconnected) {
@@ -5963,6 +6461,22 @@ function startBuildProgress(reconnected) {
 function setBuildProgressPhase(message) {
   if (_buildProgressHandle) {
     _buildProgressHandle.element.querySelector('.step-progress-phase').textContent = message;
+  }
+}
+
+function showBuildProgress(status) {
+  var handle = _buildProgressHandle;
+  if (!handle || handle.element.dataset.state !== 'running') return;
+  if (status.status === 'running' && status.phase && Number.isFinite(status.progress)) {
+    var fraction = Math.min(status.progress, 99) / 100;
+    if (fraction < handle.fraction) return;
+    handle.fraction = fraction;
+    _paintStepProgress(handle, fraction);
+    handle.element.querySelector('.step-progress-bar').removeAttribute('aria-valuetext');
+    setBuildProgressPhase(status.phase);
+  } else if (handle.fraction <= 0.02) {
+    setBuildProgressPhase(status.status === 'running'
+      ? 'Finalizing the checked system…' : 'Waiting for resources');
   }
 }
 
@@ -5987,46 +6501,59 @@ function finishBuildProgress(ok) {
   }
 }
 
-function watchBuildResult(result, intervalMs, logTimer) {
-  var handle = _buildProgressHandle;
-  var poll = GMXPoll.start(async function() {
-    if (handle !== _buildProgressHandle) { GMXPoll.stop(poll); return; }
+function watchBuildResult(owner, intervalMs, immediate = false) {
+  let failures = 0;
+  const poll = GMXPoll.start(async function() {
+    if (!owner.current()) { GMXPoll.stop(poll); return; }
     try {
-      var status = await GMXPoll.read('/api/build/' + result.task_id + '/queue-status');
-      if (handle !== _buildProgressHandle) return;
-      if (['completed', 'failed', 'cancelled'].includes(status.status)) {
+      // This read is scoped to one navigation. An earlier visit to the same
+      // task may still have a status request in flight.
+      const status = await GMXHttp.json('/api/build/' + owner.task + '/queue-status', {}, {
+        current: owner.current, allowErrorPayload: true,
+        validate: data => ['queued', 'running', 'completed', 'failed', 'cancelled'].includes(data.status),
+      });
+      if (!owner.current()) return;
+      failures = 0;
+      if (status.task_id && status.task_id !== owner.task) {
         GMXPoll.stop(poll);
-        if (logTimer) GMXPoll.stop(logTimer);
-        if (status.status === 'completed') _showBuildResult(status.result || result);
+        showBuildFailure('The build status belongs to a different task. Resume using the correct Task ID.');
+      } else if (['completed', 'failed', 'cancelled'].includes(status.status)) {
+        GMXPoll.stop(poll);
+        if (status.status === 'completed') _showBuildResult(status.result);
         else showBuildFailure(status.error || 'The build could not finish', status.input_check_required);
       } else {
-        showComputeQueueStatus(Object.assign({task_id:result.task_id}, status));
-        setBuildProgressPhase(status.status === 'running'
-          ? 'Build started — waiting for completion...'
-          : 'Waiting for resources');
+        showComputeQueueStatus({...status, task_id: owner.task});
+        showBuildProgress(status);
       }
     } catch (error) {
-      setBuildProgressPhase('Connection interrupted — reconnecting to build…');
+      if (!owner.current()) return;
+      if ([404, 410].includes(error.status) && error.payload?.error === 'Task not found or expired') {
+        GMXPoll.stop(poll);
+        showBuildFailure('Task not found or expired. Check the Task ID and retention period, or start a new task.');
+      } else if (++failures >= 3) {
+        GMXPoll.stop(poll);
+        showBuildFailure('Status unavailable. The build may still be running. Resume with this Task ID before submitting another build.');
+        document.getElementById('result-heading').textContent = 'Build status unavailable';
+        setBuildProgressPhase('Status updates paused');
+      } else {
+        setBuildProgressPhase('Connection interrupted — reconnecting to build…');
+      }
     }
-  }, intervalMs);
+  }, intervalMs, immediate);
   (window._buildPollTimers = window._buildPollTimers || []).push(poll);
 }
 
 async function runBuild() {
   if (state.buildRunning || !state.taskType) return;
+  resetBuildDisplay();
   state.buildRunning = true;
 
   const runBtn = document.getElementById('run-btn');
   runBtn.disabled = true;
   runBtn.textContent = 'Building...';
 
-  const resultSection = document.getElementById('result-section');
-
   startBuildProgress();
-  resultSection.classList.add('hidden');
-  document.getElementById('build-log-content').replaceChildren();
-  document.getElementById('build-log-panel').classList.add('hidden');
-  // Build payload FIRST so log timer can reference task_id
+  const owner = buildOwner();
   let modules;
   try {
     modules = buildModuleConfig();
@@ -6044,57 +6571,28 @@ async function runBuild() {
     modules: modules,
   };
 
-  setBuildProgressPhase('Assembling pipeline configuration...');
-  // Show log box and start polling AFTER payload is ready
-  var logBox = document.getElementById("build-log");
-  var logContent = document.getElementById("build-log-content");
-  if (logBox) logBox.style.display = "block";
-  document.getElementById('build-log-panel').classList.remove('hidden');
-  document.getElementById('build-log-panel').open = true;
-  if (logContent) logContent.innerHTML = "";
-  // Track all polling intervals for cleanup on page unload
-  var _timers = (window._buildPollTimers = window._buildPollTimers || []);
-  var logSince = 0, logTimer = null;
-  logTimer = GMXPoll.start(async function() {
-    try {
-      var ld = await GMXPoll.read("/api/build/" + payload.task_id + "/log?since=" + logSince);
-      if (ld.lines && ld.lines.length > 0) {
-        ld.lines.forEach(function(line) {
-          if (logContent) {
-            var div = document.createElement('div');
-            div.textContent = line;
-            logContent.appendChild(div);
-          }
-        });
-        if (logBox) logBox.scrollTop = logBox.scrollHeight;
-        logSince = ld.total;
-      }
-      if (ld.done) { GMXPoll.stop(logTimer); logTimer = null; }
-    } catch(e) { /* network errors are transient — keep polling */ }
-  }, 500);
-  _timers.push(logTimer);
-
   setBuildProgressPhase(`Finalizing checked system: ${state.taskType.title}...`);
 
   try {
-    var taskId = state.taskId || '';
     const res = await fetch('/api/build', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
 
-    if (!res.ok) {
-      const err = await res.json();
-      var buildError = new Error(err.error || 'Build failed');
-      buildError.inputCheckRequired = err.input_check_required === true;
+    if (!owner.current()) return;
+    const result = await res.json();
+    if (!owner.current()) return;
+    if (result.task_id && result.task_id !== owner.task) {
+      throw new Error('Build receipt belongs to a different task. Resume using the correct Task ID.');
+    }
+    if (!res.ok || ['failed', 'cancelled'].includes(result.status)) {
+      const buildError = new Error(result.error || 'Build failed');
+      buildError.inputCheckRequired = result.input_check_required === true;
       throw buildError;
     }
 
-    const result = await res.json();
-
     if (result.status === 'completed') {
-      if (logTimer) GMXPoll.stop(logTimer);
       _showBuildResult(result.result || result);
     } else {
       if (result.status === 'queued') {
@@ -6102,12 +6600,11 @@ async function runBuild() {
         setBuildProgressPhase('Waiting for resources');
       }
       // Restored, queued and immediately started builds share terminal handling.
-      watchBuildResult(result, result.status === 'queued' ? 3000 : 2000, logTimer);
+      watchBuildResult(owner, result.status === 'queued' ? 3000 : 2000);
     }
 
   } catch (err) {
-    if (logTimer) { GMXPoll.stop(logTimer); logTimer = null; }
-    showBuildFailure(err.message, err.inputCheckRequired);
+    if (owner.current()) showBuildFailure(err.message, err.inputCheckRequired);
   }
 }
 
@@ -6116,24 +6613,29 @@ window.__gmxbuilderLoaded = window.__gmxbuilderLoaded || [];
 window.__gmxbuilderLoaded.push("app.js");
 
 function renderMembraneCompositionWarnings(items) {
-  ['panel-membrane', 'panel-cg_environment', 'panel-final_review', 'panel-cg_system'].forEach(function(id) {
+  const messages = new Set(items.map(item => typeof item === 'string' ? item : item?.message).filter(Boolean));
+  const panels = ['panel-membrane', 'panel-cg_environment', 'panel-final_review', 'panel-cg_system',
+    'panel-solvation', 'panel-ions', 'panel-simparams'];
+  panels.forEach(function(id) {
     var panel = document.getElementById(id);
     if (!panel) return;
     var box = panel.querySelector('.membrane-composition-advice');
     if (!box) {
+      if (!messages.size) return;
       box = document.createElement('div');
       box.className = 'membrane-composition-advice validation-warnings';
       box.setAttribute('role', 'status');
       box.style.gridColumn = '1 / -1';
       // Keep advice in the reading flow before navigation; it never changes
       // Check/Next availability or asks for another confirmation.
-      panel.insertBefore(box, panel.querySelector(':scope > .panel-actions'));
+      const anchor = id === 'panel-final_review' ? '.step-action' : '.panel-actions';
+      panel.insertBefore(box, panel.querySelector(':scope > ' + anchor));
     }
     box.replaceChildren();
-    box.hidden = !items.length;
-    items.forEach(function(item) {
+    box.hidden = !messages.size;
+    messages.forEach(function(message) {
       var line = document.createElement('p');
-      line.textContent = '⚠ ' + item.message;
+      line.textContent = '⚠ ' + message;
       box.appendChild(line);
     });
   });

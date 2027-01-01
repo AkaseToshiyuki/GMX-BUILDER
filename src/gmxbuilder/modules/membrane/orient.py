@@ -16,6 +16,7 @@ import numpy as np
 from gmxbuilder.core.hydrophobicity import WW_INTERFACE
 from gmxbuilder.core.structure import Structure
 from gmxbuilder.geometry.align import compute_principal_axes, orient_protein_to_membrane
+from gmxbuilder.geometry.membrane_pose import depth_grid
 from gmxbuilder.geometry.transforms import (
     rotation_matrix_from_axis_angle,
     rotation_matrix_from_vectors,
@@ -202,6 +203,66 @@ def _membrane_transfer_score(
     return score
 
 
+def _confident_bundle(tm_analysis: dict) -> bool:
+    return (
+        tm_analysis["axis"] is not None
+        and tm_analysis["confidence"] >= 0.72
+        and tm_analysis["window_count"] >= 3
+    )
+
+
+def _axial_tm_segments(structure: Structure, aligned: np.ndarray) -> np.ndarray:
+    """Merge overlapping, axial hydrophobic windows into independent spans.
+
+    Called only for a confident helix bundle. Use the TMD detector's sequence
+    threshold and the helix detector's geometry cutoffs. A hydrophobic patch
+    running across the plane must not determine the membrane depth.
+    """
+    from gmxbuilder.geometry.membrane_pose import backbone_runs
+
+    rows = _residue_records(structure)
+    kd = np.array([_KD.get(r[0].strip().upper(), 0.0) for r in rows])
+    spans = []
+    width = _TMD_WINDOW
+    for run in backbone_runs(aligned, [r[2] for r in rows], cg=False):
+        if len(run) < width:
+            continue
+        profile = np.convolve(kd[run], np.ones(width) / width, mode="valid")
+        direction = 0
+        for start in np.flatnonzero(profile >= _TMD_KD_THRESHOLD):
+            ids = run[start : start + width]
+            xyz = aligned[ids]
+            if np.any(np.linalg.norm(np.diff(xyz, axis=0), axis=1) < 0.25):
+                continue
+            variance = xyz.var(axis=0)
+            dz = xyz[-1, 2] - xyz[0, 2]
+            if variance[2] < 0.70 * variance.sum() or abs(dz) < 0.09 * (width - 1):
+                continue
+            if direction == np.sign(dz) and ids[0] <= spans[-1][1]:
+                spans[-1][1] = ids[-1]
+            else:
+                spans.append([ids[0], ids[-1]])
+            direction = np.sign(dz)
+    return np.asarray(spans, dtype=int).reshape(-1, 2)
+
+
+def _tm_depth_bounds(z: np.ndarray, spans: np.ndarray, half: float) -> np.ndarray:
+    """Maximize overlap between each projected hydrophobic span and the core.
+
+    For long spans the two endpoints straddle both interfaces. For a span
+    shorter than the core, both ends fit inside it. No endpoint is stretched.
+    """
+    ends = np.sort(z[spans], axis=1)
+    return np.sort(-ends + np.array([-half, half]), axis=1)
+
+
+def _depth_support(bounds: np.ndarray, offsets: np.ndarray) -> np.ndarray:
+    # Count independent spans, not overlapping windows. Avoid a grid x spans array.
+    starts = np.searchsorted(np.sort(bounds[:, 0]), offsets + 1e-9, side="right")
+    stops = np.searchsorted(np.sort(bounds[:, 1]), offsets - 1e-9)
+    return starts - stops
+
+
 def _scan_ppm_z_and_tilt(
     coords: np.ndarray,
     energies: np.ndarray,
@@ -210,6 +271,7 @@ def _scan_ppm_z_and_tilt(
     n_scans: int,
     tilt_improvement_threshold: float,
     rotation_center: np.ndarray | None = None,
+    tm_spans: np.ndarray | None = None,
 ) -> tuple[float, np.ndarray, float, float]:
     """Run Z-offset + tilt scan on residue coords (already axis-aligned).
 
@@ -222,6 +284,9 @@ def _scan_ppm_z_and_tilt(
     n_scans : int — grid points for scans.
     tilt_improvement_threshold : float — score improvement fraction for tilt.
 
+    tm_spans : paired indices of hydrophobic segments along the bundle axis.
+        Maximize the number accommodated before comparing transfer scores.
+
     Returns
     -------
     z_offset : float          nm (translation applied directly to coordinates)
@@ -230,12 +295,18 @@ def _scan_ppm_z_and_tilt(
     best_score : float
     """
     # ---- 1. Z-offset scan ----
-    # Scan must cover the full protein Z-extent after axis alignment,
-    # otherwise the membrane mid-plane cannot reach the TM region when
-    # the protein COM is far from z=0 (common for asymmetric GPCRs).
     z_all = coords[:, 2]
-    z_span = max(abs(z_all.min()), abs(z_all.max()), half_thickness * 1.5)
-    z_values = np.linspace(-z_span, z_span, n_scans)
+    z_values = depth_grid(z_all, half_thickness, n_scans)
+    required_spans = 0
+    if tm_spans is not None and len(tm_spans):
+        bounds = _tm_depth_bounds(z_all, tm_spans, half_thickness)
+        # Include boundaries and centres so a narrow consensus cannot fall
+        # between grid points, even for large asymmetric soluble domains.
+        candidates = np.concatenate((z_values, bounds.ravel(), bounds.mean(axis=1)))
+        z_values = np.unique(np.clip(candidates, -z_all.max(), -z_all.min()))
+        support = _depth_support(bounds, z_values)
+        required_spans = support.max()
+        z_values = z_values[support == required_spans]
     best_z = 0.0
     best_score = float("inf")
     for z in z_values:
@@ -256,11 +327,19 @@ def _scan_ppm_z_and_tilt(
     if rotation_center is None:
         rotation_center = coords.mean(axis=0)
 
+    if max_tilt <= 0:
+        return z_offset, tilt_vec, 0.0, best_score
     for axis in [np.array([1.0, 0.0, 0.0], dtype=float), np.array([0.0, 1.0, 0.0], dtype=float)]:
         for deg in np.linspace(0, max_tilt, n_scans // 2):
             angle = np.radians(deg)
             R = rotation_matrix_from_axis_angle(axis, angle)
             tilted = (coords - rotation_center) @ R.T + rotation_center
+            if np.min(np.abs(tilted[:, 2] + best_z)) > half_thickness:
+                continue
+            if required_spans:
+                bounds = _tm_depth_bounds(tilted[:, 2], tm_spans, half_thickness)
+                if _depth_support(bounds, np.array([best_z]))[0] < required_spans:
+                    continue
             s = _membrane_transfer_score(tilted, energies, best_z, half_thickness)
             required_improvement = max(
                 abs(best_tilt_score) * (1.0 - tilt_improvement_threshold),
@@ -311,7 +390,7 @@ def _find_best_ppm_orientation(
     if half_thickness is None:
         half_thickness = _DEFAULT_MEMBRANE_HALF_THICKNESS
 
-    # Standard PPM 2.0: per-residue CA coords with Wimley-White energies
+    # Local PPM-like estimate using CA coordinates and Wimley-White energies.
     residue_coords, energies = _get_residue_coords_and_energies(structure)
     if residue_coords is None or len(residue_coords) < 3:
         com_z = structure.center_of_geometry()[2]
@@ -327,11 +406,8 @@ def _find_best_ppm_orientation(
     # A confident hydrophobic alpha-helical bundle defines the membrane normal
     # more directly than whole-protein PCA, which is biased by soluble domains.
     tm_analysis = _analyze_tm_helix_bundle(structure)
-    if (
-        tm_analysis["axis"] is not None
-        and tm_analysis["confidence"] >= 0.72
-        and tm_analysis["window_count"] >= 3
-    ):
+    confident_bundle = _confident_bundle(tm_analysis)
+    if confident_bundle:
         axes = np.asarray([tm_analysis["axis"]])
     else:
         axes = compute_principal_axes(structure.coordinates)
@@ -359,6 +435,7 @@ def _find_best_ppm_orientation(
             n_scans,
             tilt_improvement_threshold,
             rotation_center=rotation_center,
+            tm_spans=_axial_tm_segments(structure, rotated_res) if confident_bundle else None,
         )
 
         if score < best_overall_score:
@@ -424,10 +501,16 @@ def apply_auto_orientation(
     method: str = "ppm",
     target_axis: np.ndarray = np.array([0, 0, 1]),
     half_thickness: float | None = None,
+    *,
+    protein_indices=None,
+    notices=None,
 ) -> dict[str, float]:
     """Apply one canonical automatic orientation and return its parameters."""
-    coords = structure.coordinates
-    if len(coords) < 2:
+    # Score and pivot on protein atoms only. Apply the same transform to every component.
+    protein = structure if protein_indices is None else structure.take(protein_indices)
+    coords = protein.coordinates
+    pivot = protein.center_of_geometry() if len(coords) else np.zeros(3)
+    if not len(coords):
         return {
             "z_offset": 0.0,
             "tilt_radians": 0.0,
@@ -443,33 +526,38 @@ def apply_auto_orientation(
 
     if method == "ppm":
         best_axis, z_off, tilt_vec, tilt_angle, _phi_z, score = _find_best_ppm_orientation(
-            structure, half_thickness=half_thickness
+            protein, half_thickness=half_thickness
         )
-        structure.rotate(rotation_matrix_from_vectors(best_axis, target_axis))
+        structure.rotate(rotation_matrix_from_vectors(best_axis, target_axis), center=pivot)
     elif method == "hmoment":
         z_off, direction, _ = compute_hydrophobic_moment_orientation(
-            structure,
+            protein,
             half_thickness=half_thickness,
         )
-        structure.rotate(rotation_matrix_from_vectors(direction, target_axis))
+        structure.rotate(rotation_matrix_from_vectors(direction, target_axis), center=pivot)
     elif method == "tmd":
         z_off, best_axis, _ = compute_tmd_orientation(
-            structure,
+            protein,
+            notices=notices,
             half_thickness=half_thickness,
         )
-        structure.rotate(rotation_matrix_from_vectors(best_axis, target_axis))
-    elif method == "pca":
-        structure.rotate(orient_protein_to_membrane(coords, method="pca", target_axis=target_axis))
-        z_off = float(-structure.center_of_geometry()[2])
-    elif method == "com":
-        z_off = float(-structure.center_of_geometry()[2])
+        structure.rotate(rotation_matrix_from_vectors(best_axis, target_axis), center=pivot)
+    elif method == "pca" and len(coords) >= 3:
+        structure.rotate(
+            orient_protein_to_membrane(coords, method="pca", target_axis=target_axis), center=pivot
+        )
+        z_off = float(-pivot[2])
+    elif method in ("com", "pca"):
+        z_off = float(-pivot[2])
     else:
         raise ValueError(f"Unknown automatic orientation method: {method}")
 
-    if abs(z_off) > 0.001:
-        structure.translate(np.array([0.0, 0.0, z_off]))
+    if z_off != 0.0:
+        shift = np.array([0.0, 0.0, z_off])
+        structure.translate(shift)
+        pivot = pivot + shift
     if tilt_angle > 0.01:
-        structure.rotate(rotation_matrix_from_axis_angle(tilt_vec, tilt_angle))
+        structure.rotate(rotation_matrix_from_axis_angle(tilt_vec, tilt_angle), center=pivot)
 
     tilt_phi = (
         float(np.mod(np.arctan2(-tilt_vec[0], tilt_vec[1]), 2 * np.pi))
@@ -490,13 +578,13 @@ def orient_protein(
     method: str = "ppm",
     target_axis: np.ndarray = np.array([0, 0, 1]),
     half_thickness: float | None = None,
+    *,
+    protein_indices=None,
 ) -> Structure:
     """Orient protein so its membrane-spanning region aligns with Z=0.
 
-    For the "ppm" and "tmd" methods this now tests **all three principal
-    axes** as candidates for the membrane normal — PCA alone can pick
-    the wrong axis for GPCRs where the largest-variance direction may
-    lie in the membrane plane.
+    The "ppm" and "tmd" methods use a confident helix consensus when
+    available. Otherwise they evaluate all three principal axes.
 
     Parameters
     ----------
@@ -509,7 +597,7 @@ def orient_protein(
         "tmd"     — Kyte-Doolittle TM-helix detection with multi-axis
                     scan.
         "pca"     — PCA-based alignment (longest axis → Z, fallback).
-        "com"     — simple COM alignment.
+        "com"     — simple geometric centering.
     target_axis : (3,) ndarray
         Desired direction for the membrane normal (default Z).
 
@@ -522,6 +610,7 @@ def orient_protein(
         method=method,
         target_axis=target_axis,
         half_thickness=half_thickness,
+        protein_indices=protein_indices,
     )
     return structure
 
@@ -531,6 +620,8 @@ def compute_embedding_depth(
     bilayer_thickness: float,
     method: str = "ppm",
     half_thickness: float | None = None,
+    *,
+    protein: Structure | None = None,
 ) -> float:
     """Compute Z-translation needed to embed the protein in the membrane.
 
@@ -549,16 +640,23 @@ def compute_embedding_depth(
     z_offset : float
     """
     if method in ("ppm", "hydrophobic"):
-        # Create a temporary structure for PPM
-        from gmxbuilder.core.structure import Structure as S
+        # This is a translation-only operation. Never use a shift computed
+        # in a rotated frame without also applying that rotation.
+        if protein is None:
+            import warnings
 
-        # NOTE: Dummy 10 nm box — fine for non-PBC scoring, but
-        # coordinate wrapping may shift atoms if used in PBC context.
-        tmp = S(coordinates=protein_coords, box_vectors=np.eye(3) * 10.0)
-        if half_thickness is None:
-            half_thickness = bilayer_thickness * 0.4  # approximate hydrophobic half
-        z_off, _, _ = compute_ppm_orientation(tmp, half_thickness=half_thickness)
-        return z_off
+            warnings.warn(
+                "Residue identities are unavailable for hydrophobic embedding. "
+                "Using the geometric centre.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return float(-protein_coords[:, 2].mean())
+        half = half_thickness if half_thickness is not None else bilayer_thickness * 0.4
+        coords, energies = _get_residue_coords_and_energies(protein)
+        return _scan_ppm_z_and_tilt(
+            coords, energies, half, 0.0, 50, 0.95, tm_spans=_axial_tm_segments(protein, coords)
+        )[0]
     if method == "com":
         return -protein_coords[:, 2].mean()
     raise ValueError(f"Unknown embedding method: {method}")
@@ -776,12 +874,12 @@ def compute_hydrophobic_moment_orientation(
 
     coords_all = structure.coordinates
     if len(coords_all) < 3:
-        return 0.0, np.array([1.0, 0.0, 0.0]), 0.0
+        return compute_com_orientation(structure, half_thickness)
 
     # Per-residue CA coords + Eisenberg hydrophobicity
     seq = _residue_sequence(structure)
     if len(seq) < 3:
-        return 0.0, np.array([1.0, 0.0, 0.0]), 0.0
+        return compute_com_orientation(structure, half_thickness)
 
     center = np.mean([c for _, _, c in seq], axis=0)
     moment = np.zeros(3, dtype=float)
@@ -800,12 +898,7 @@ def compute_hydrophobic_moment_orientation(
     # Align hydrophobic moment to Z axis
     z_axis = np.array([0.0, 0.0, 1.0])
     moment_dir = moment / moment_norm
-    if np.abs(np.dot(moment_dir, z_axis)) > 0.999:
-        R = np.eye(3)
-    else:
-        from gmxbuilder.geometry.transforms import rotation_matrix_from_vectors
-
-        R = rotation_matrix_from_vectors(moment_dir, z_axis)
+    R = rotation_matrix_from_vectors(moment_dir, z_axis)
 
     # Apply rotation to a copy for Z-scan
     rotation_center = structure.center_of_geometry()
@@ -820,21 +913,18 @@ def compute_hydrophobic_moment_orientation(
     )
 
     # Scan Z-offset using Wimley-White score — full protein Z-extent
-    z_all = tmp.coordinates[:, 2]
-    z_range = max(abs(z_all.min()), abs(z_all.max()), half_thickness * 1.5)
-    n_scans = 50
-    z_values = np.linspace(-z_range, z_range, n_scans)
-    best_z = 0.0
-    best_score = float("inf")
     res_coords, energies = _get_residue_coords_and_energies(tmp)
-    if energies is not None and res_coords is not None:
-        for z in z_values:
-            s = _membrane_transfer_score(res_coords, energies, z, half_thickness)
-            if s < best_score:
-                best_score = s
-                best_z = z
-
-    z_offset = best_z
+    # Preserve the moment normal. Identify axial segments in the bundle's
+    # frame, then optimize their projected depth in the chosen moment frame.
+    analysis = _analyze_tm_helix_bundle(structure)
+    spans = None
+    if _confident_bundle(analysis):
+        alignment = rotation_matrix_from_vectors(analysis["axis"], z_axis)
+        aligned = (res_coords - rotation_center) @ R @ alignment.T
+        spans = _axial_tm_segments(structure, aligned)
+    z_offset, _, _, _ = _scan_ppm_z_and_tilt(
+        res_coords, energies, half_thickness, 0.0, 50, 0.95, tm_spans=spans
+    )
     return z_offset, moment_dir, 0.0
 
 
@@ -847,25 +937,22 @@ def _score_tmd_for_axis(
     structure: Structure,
     axis: np.ndarray,
     half_thickness: float,
+    *,
+    confident_bundle: bool = False,
 ) -> tuple[float, float]:
     """Score how well a candidate principal axis serves as the membrane normal.
 
     Rotates the structure so *axis* aligns to Z, runs the Kyte-Doolittle
     sliding window, and returns (z_offset, quality_score) where a **lower**
-    quality_score means TM residues are more tightly clustered in Z.
+    quality_score favors a larger protein extent along Z.
 
     Returns
     -------
     z_offset : float       nm — membrane-midplane placement
-    quality  : float       lower = tighter TM-residue Z-clustering
+    quality  : float       negative protein Z extent, or infinity if no window matched
     """
-    from gmxbuilder.geometry.transforms import rotation_matrix_from_vectors
-
     target_z = np.array([0.0, 0.0, 1.0], dtype=float)
-    if np.abs(np.dot(axis, target_z)) > 0.999:
-        rot = np.eye(3)
-    else:
-        rot = rotation_matrix_from_vectors(axis, target_z)
+    rot = rotation_matrix_from_vectors(axis, target_z)
 
     rotation_center = structure.center_of_geometry()
     coords_all = (structure.coordinates - rotation_center) @ rot.T + rotation_center
@@ -878,36 +965,49 @@ def _score_tmd_for_axis(
         chain_ids=(structure.chain_ids.copy() if len(structure.chain_ids) else None),
     )
 
-    seq = _residue_sequence(tmp)
-    n = len(seq)
-    if n < _TMD_WINDOW:
-        return compute_com_orientation(tmp, half_thickness)[0], float("inf")
+    from gmxbuilder.geometry.membrane_pose import backbone_runs
 
-    kd_values = np.array([_KD.get(rname, 0.0) for rname, _, _ in seq])
+    seq = _residue_records(tmp)
+    positions = np.asarray([r[3] for r in seq])
+    kd_values = np.array([_KD.get(r[0].strip().upper(), 0.0) for r in seq])
     window = np.ones(_TMD_WINDOW) / _TMD_WINDOW
-    if n >= _TMD_WINDOW:
-        profile = np.convolve(kd_values, window, mode="valid")
-    else:
-        profile = np.array([kd_values.mean()])
-
-    tm_mask = profile >= _TMD_KD_THRESHOLD
-    tm_indices = np.where(tm_mask)[0]
-
-    if len(tm_indices) == 0:
-        return compute_com_orientation(tmp, half_thickness)[0], float("inf")
-
     tm_residue_indices: set[int] = set()
-    for wi in tm_indices:
-        for ri in range(wi, wi + _TMD_WINDOW):
-            if ri < n:
-                tm_residue_indices.add(ri)
+    for run in backbone_runs(positions, [r[2] for r in seq], cg=False):
+        if len(run) < _TMD_WINDOW:
+            continue
+        profile = np.convolve(kd_values[run], window, mode="valid")
+        for start in np.flatnonzero(profile >= _TMD_KD_THRESHOLD):
+            tm_residue_indices.update(run[start : start + _TMD_WINDOW])
 
     if not tm_residue_indices:
         return compute_com_orientation(tmp, half_thickness)[0], float("inf")
 
+    # With an established normal, avoid pulling the mean away from the
+    # bilayer with a remote hydrophobic segment running across the plane.
+    if confident_bundle:
+        spans = _axial_tm_segments(tmp, positions)
+        if len(spans):
+            tm_residue_indices = {i for left, right in spans for i in range(left, right + 1)}
+
     # Membrane midplane at TM-residue Z-centre
-    tm_z = np.array([seq[i][2][2] for i in tm_residue_indices])
+    tm_z = positions[sorted(tm_residue_indices), 2]
     z_offset = -tm_z.mean()
+    if np.min(np.abs(tm_z + z_offset)) > half_thickness:
+        # A mean between disjoint domains can land in water. Prefer the
+        # centre of a supported interval over the nearest single residue.
+        spans = _axial_tm_segments(tmp, positions)
+        if len(spans):
+            bounds = _tm_depth_bounds(positions[:, 2], spans, half_thickness)
+            candidates = np.concatenate((bounds.mean(axis=1), bounds.ravel()))
+            support = _depth_support(bounds, candidates)
+            z_offset = candidates[np.argmax(support)]
+        else:
+            # No axial segment. Retain the densest real KD window.
+            sorted_z = np.sort(tm_z)
+            counts = np.searchsorted(sorted_z, sorted_z + half_thickness, side="right")
+            counts -= np.searchsorted(sorted_z, sorted_z - half_thickness)
+            candidates = sorted_z[counts == counts.max()]
+            z_offset = -candidates[np.argmin(np.abs(candidates + z_offset))]
 
     # Quality: negative total Z-extent (lower = more vertical = correct).
     #  std(TM_Z) alone fails when the protein is horizontal — ALL
@@ -923,15 +1023,16 @@ def _score_tmd_for_axis(
 def compute_tmd_orientation(
     structure: Structure,
     half_thickness: float | None = None,
+    *,
+    notices: list[str] | None = None,
 ) -> tuple[float, np.ndarray, float]:
     """Detect trans-membrane helices with a Kyte-Doolittle sliding window.
 
-    Tries **all three principal axes** as candidates for the membrane
-    normal.  For each axis the protein is rotated, a 19-residue KD
-    sliding window identifies TM helices, and the Z-clustering of TM
-    residues is scored.  The axis that gives the tightest TM-residue
-    Z-clustering is selected — this guards against the case where PCA
-    picks a non-membrane-normal axis (common for compact GPCRs).
+    Use a confident helix consensus or try the three principal axes as
+    candidate normals. For each axis the protein is rotated, a 19-residue KD
+    sliding window finds hydrophobic segments within continuous chains.
+    Select the greatest protein Z extent among axes with a matching window.
+    If none match, center the protein without rotating it.
 
     Returns (z_offset_nm, tilt_vec, tilt_angle_rad).
     """
@@ -939,14 +1040,11 @@ def compute_tmd_orientation(
         half_thickness = _DEFAULT_MEMBRANE_HALF_THICKNESS
 
     if structure.num_atoms < 3:
-        return 0.0, np.array([1.0, 0.0, 0.0]), 0.0
+        return compute_com_orientation(structure, half_thickness)
 
     tm_analysis = _analyze_tm_helix_bundle(structure)
-    if (
-        tm_analysis["axis"] is not None
-        and tm_analysis["confidence"] >= 0.72
-        and tm_analysis["window_count"] >= 3
-    ):
+    confident_bundle = _confident_bundle(tm_analysis)
+    if confident_bundle:
         axes = np.asarray([tm_analysis["axis"]])
     else:
         axes = compute_principal_axes(structure.coordinates)
@@ -958,17 +1056,30 @@ def compute_tmd_orientation(
         axis = axes[i].copy()
         if axis[2] < 0:
             axis = -axis
-        z_off, quality = _score_tmd_for_axis(structure, axis, half_thickness)
+        z_off, quality = _score_tmd_for_axis(
+            structure, axis, half_thickness, confident_bundle=confident_bundle
+        )
         if quality < best_quality:
             best_quality = quality
             best_z_off = z_off
             best_axis = axis
 
-    return best_z_off, best_axis, 0.0  # tilt_angle = 0 (TMD doesn't refine tilt)
+    if not np.isfinite(best_quality):
+        import warnings
+
+        message = (
+            "No continuous hydrophobic TMD window found. Centering the protein without rotation."
+        )
+        if notices is None:
+            warnings.warn(message, UserWarning, stacklevel=2)
+        else:
+            notices.append(message)
+        return compute_com_orientation(structure, half_thickness)[0], np.array([0.0, 0.0, 1.0]), 0.0
+    return best_z_off, best_axis, 0.0
 
 
 # ---------------------------------------------------------------------------
-# COM (Centre-of-Mass)
+# Geometric centre (legacy method key: com)
 # ---------------------------------------------------------------------------
 
 
@@ -976,14 +1087,13 @@ def compute_com_orientation(
     structure: Structure,
     half_thickness: float | None = None,
 ) -> tuple[float, np.ndarray, float]:
-    """Place the protein centre of mass at the membrane midplane (z=0).
+    """Place the protein geometric centre at the membrane midplane (z=0).
 
     Returns (z_offset_nm, tilt_vec, tilt_angle_rad).
     """
-    if len(structure.coordinates) == 0:
-        return 0.0, np.array([1.0, 0.0, 0.0]), 0.0
-    com_z = structure.coordinates[:, 2].mean()
-    return -com_z, np.array([1.0, 0.0, 0.0]), 0.0
+    # Direction-based callers use this fallback too. Preserve input axes.
+    com_z = structure.coordinates[:, 2].mean() if structure.num_atoms else 0.0
+    return -com_z, np.array([0.0, 0.0, 1.0]), 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1001,7 +1111,7 @@ _ALGORITHM_LABELS = {
     "ppm": "PPM-like — Wimley-White transfer free-energy/PCA scan",
     "hmoment": "Hydrophobic Moment — Eisenberg consensus scale",
     "tmd": "TMD Detection — Kyte-Doolittle sliding-window scan",
-    "com": "Centre of Mass — simple geometric centre",
+    "com": "Geometric centre",
 }
 
 

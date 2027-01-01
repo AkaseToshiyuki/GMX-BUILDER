@@ -44,7 +44,7 @@ worker ingress. Wrong media types return 415; excessive bodies return 413.
 
 The default receive idle deadline is 30 seconds and total receive deadline is
 300 seconds (`GMXBUILDER_BODY_IDLE_TIMEOUT`, `GMXBUILDER_BODY_TOTAL_TIMEOUT`).
-These bound receipt of a request, not a scientific operation's runtime.
+The deadlines apply during request receipt and end when the body arrives.
 Managed ingress waits at most 10 seconds (`GMXBUILDER_INGRESS_WAIT_TIMEOUT`),
 with two concurrent pending/active uploads per client
 (`GMXBUILDER_CLIENT_UPLOADS`). Control requests use separate admission slots.
@@ -52,9 +52,9 @@ Timeout or cancellation releases its reservations.
 
 `GMXBUILDER_HTTP_BODY_MEMORY_MIB` defaults to 2048. Reservations cover four
 endpoint budgets for multipart and 32 for JSON, allowing for copies and parsed
-objects. Uploads can reserve at most three quarters of the pool. This is an
-admission estimate, not a measured peak-memory guarantee; the process cgroup
-remains the hard memory boundary. Excess admission returns 503 with Retry-After.
+objects. Uploads can reserve at most three quarters of the pool. The service
+uses this estimate for admission. The process cgroup enforces the hard memory
+limit. Excess admission returns 503 with Retry-After.
 Tune body limits and this pool together: one request's reservation must fit.
 
 ## Readiness and recovery
@@ -62,9 +62,9 @@ Tune body limits and this pool together: one request's reservation must fit.
 `/health/live` reports process liveness; `/health/ready` reports quota mount,
 policy, write-fault, free-space and coordinator readiness. Both support GET and
 HEAD. Readiness is bounded to one outstanding storage probe even if FUSE hangs.
-Use readiness for service monitoring; a 200 on the home page alone does not
-establish storage health. Application logs use inherited stderr/journald, outside
-the FUSE volume, with capability redaction including formatted tracebacks.
+Monitor storage health with the status of `/health/ready`. HTTP 200 indicates
+readiness. Application logs use inherited stderr/journald, outside the FUSE
+volume, with capability redaction including formatted tracebacks.
 
 Install recovery **after storage installation, task migration and Web service
 configuration are complete**:
@@ -82,7 +82,7 @@ after its dependency recovers. The recovery service does not start a manually
 stopped storage service or reset systemd failure limits.
 Storage is checked even when the Web process is active. A `storage-write-fault`
 event is recorded on a state transition, without restarting storage or clearing
-the fault. Liveness or an active systemd unit does not imply writable storage.
+the fault. Check readiness to confirm writable storage.
 
 For deliberate maintenance, stop `gmxbuilder-online.target`; after maintenance,
 start the target. Stopping only Web while the online target remains active asks

@@ -264,14 +264,18 @@ def test_chemistry_fingerprint_ignores_only_runtime_injection():
 def test_frontend_edit_invalidates_checks_and_serializes_identity():
     script = r"""
 const fs = require('fs'), vm = require('vm');
-const c = {console, window: {}, document: {getElementById:()=>null, querySelector:()=>null},
-  state:{wizardSteps:['input','structure','solvation','ions'],completedSteps:new Set([0,1,2,3])},
-  _checkedSteps:new Set(['input','structure','solvation','ions']),
-  _checkedConfig:{structure:{modifications:[]},ions:{}},
-  updateNextButtonState:()=>{},updateStepNavHighlight:()=>{}};
+const c = {console, window: {}, document: {getElementById:()=>null, querySelector:()=>null,
+  addEventListener:()=>{}}, updateNextButtonState:()=>{}};
 vm.createContext(c);
+// Load the real shared checkpoint invalidator, as the wizard does.
+vm.runInContext(fs.readFileSync('src/gmxbuilder/web/static/app.js','utf8'),c);
 vm.runInContext(fs.readFileSync('src/gmxbuilder/web/static/app_parts/structure_processing.js','utf8'),c);
 const result = vm.runInContext(`
+  updateStepNavHighlight = ()=>{};
+  state.wizardSteps = ['input','structure','solvation','ions'];
+  state.completedSteps = new Set([0,1,2,3]);
+  _checkedSteps = new Set(state.wizardSteps);
+  _checkedConfig = {structure:{modifications:[]},ions:{}};
   _procResidues = [{chain:'A',resid:2,resname:'ASN',index:0},
     {chain:'A',resid:3,resname:'ASN',index:1}];
   applyModification(1,'DEA_ASN','ASP',-1);

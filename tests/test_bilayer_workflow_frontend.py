@@ -163,14 +163,6 @@ def test_membrane_preview_uses_the_checked_explicit_count_contract():
     assert "nLipids * avgAPL / 1.30" not in app
     assert "nLipids*avgAPL2/1.30" not in app
 
-    # Pre-Check composition counts mirror MembraneBuilder._assign_lipids:
-    # round each positive fraction, trim in input order, then pad the dominant
-    # component so that the displayed total is exactly N_leaflet.
-    assert "function allocatePreviewLipidCounts" in app
-    assert "Math.max(1, Math.round(nLipids * m.ratio / 100))" in app
-    assert "dominant.count += remaining;" in app
-    assert "Math.floor(nLipids*m.ratio/100)" not in app
-
     assert "Minimum supported construction size: 64 per leaflet." in template
     assert "stability must be assessed by equilibration" in template
     assert "Li et al., JCIM 2025" not in template

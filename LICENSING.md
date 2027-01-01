@@ -41,5 +41,3 @@ license controls the affected third-party material.
 
 Use of the GMXBUILDER name or logo to imply endorsement requires separate
 permission. The software and generated systems are provided without warranty.
-Passing construction checks does not establish biological correctness,
-equilibrium, or fitness for a particular simulation.

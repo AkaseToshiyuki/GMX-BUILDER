@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="{{ lang }}">
+{% set zh = lang == 'zh-CN' %}
+{% set title = '用户手册' if zh else 'User manual' %}
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GMXBUILDER {{ version }} · {{ title }}</title>
+  <link rel="stylesheet" href="/static/manual.css?v={{ version }}">
+  <link rel="icon" type="image/webp" sizes="64x64" href="/static/assets/gmxbuilder-icon-64.webp?v={{ version }}">
+</head>
+<body>
+  <header>
+    <div class="identity">
+      <a href="/" class="brand">
+        <img src="/static/assets/gmxbuilder-logo-200.webp?v={{ version }}"
+             srcset="/static/assets/gmxbuilder-logo-400.webp?v={{ version }} 2x, /static/assets/gmxbuilder-logo-600.webp?v={{ version }} 3x"
+             width="200" height="60" alt="GMXBUILDER">
+      </a>
+      <span>v{{ version }}</span>
+    </div>
+    <div class="manual-links">
+      <a href="#api">HTTP API</a>
+      <a href="/openapi.json">OpenAPI JSON</a>
+      <a lang="{{ 'en' if zh else 'zh-CN' }}" hreflang="{{ 'en' if zh else 'zh-CN' }}" href="{{ '/docs' if zh else '/docs?lang=zh-CN' }}">{{ 'English' if zh else '简体中文' }}</a>
+    </div>
+  </header>
+  <main>
+    <nav aria-label="{{ '目录' if zh else 'Contents' }}">
+      <strong>{{ '目录' if zh else 'Contents' }}</strong>
+      {% for anchor, heading in contents %}
+      <a href="#{{ anchor }}">{{ heading }}</a>
+      {% endfor %}
+    </nav>
+    <article>
+      <h1>{{ title }}</h1>
+      {{ body|safe }}
+    </article>
+  </main>
+</body>
+</html>

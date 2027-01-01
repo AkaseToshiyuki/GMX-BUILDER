@@ -22,6 +22,13 @@ from typing import NamedTuple
 
 import numpy as np
 
+from gmxbuilder.modules.forcefield.gaff_state import (
+    MolecularState,
+    output_hashes,
+    prepare_state,
+    toolchain,
+)
+
 DEFAULT_GAFF_ENV = Path.home() / ".local" / "share" / "gmxbuilder" / "gaff-env"
 MAX_GAFF_LIGAND_ATOMS = 2_048
 _COORDINATE_SIGNATURE_SCHEMA = "gaff-coordinate-v4-ph-first-relative-0.0001nm"
@@ -140,6 +147,7 @@ class GAFFChargeSuggestion:
     formula: str
     atom_count: int
     method: str = "Open Babel pH model with coordinate-based bond perception"
+    mapped_smiles: str = ""
 
 
 def _bounded_atom_indices(name: str, atom_indices: list[int] | tuple[int, ...]) -> list[int]:
@@ -348,108 +356,24 @@ def estimate_gaff_net_charge(
     structure,
     atom_indices: list[int] | tuple[int, ...],
     pH: float,
+    *,
+    smiles: str = "",
+    mol2_path: Path | None = None,
 ) -> GAFFChargeSuggestion:
-    """Suggest an integer formal charge after pH-dependent protonation.
-
-    This is deliberately a suggestion: PDB coordinates do not encode bond
-    orders, so the web UI preserves an explicit user override.  Open Babel's
-    protonation model adds the pH-appropriate hydrogens; its MOL2 partial
-    charges are accepted only when they sum closely to one integer.
-    """
-    target_pH = float(pH)
-    if not 1.0 <= target_pH <= 13.0:
-        raise ValueError("Ligand charge estimation pH must be between 1.0 and 13.0")
-    indices = _bounded_atom_indices(name, atom_indices)
-    if not gaff_available():
-        raise RuntimeError(f"GAFF2 environment is unavailable at {gaff_environment_path()}")
-
-    from collections import Counter
-
-    from gmxbuilder.core.structure import Structure
-    from gmxbuilder.io.pdb import PDBWriter
-
-    molecule_name = _safe_name(name)
-    ligand_structure = Structure(
-        coordinates=structure.coordinates[indices].copy(),
-        box_vectors=structure.box_vectors.copy(),
-        atom_names=[structure.atom_names[index] for index in indices],
-        resnames=[molecule_name] * len(indices),
-        resids=[1] * len(indices),
-        chain_ids=["L"] * len(indices),
-        elements=[structure.elements[index] for index in indices],
+    """Use the same chemically validated state as the eventual charge fit."""
+    state = prepare_state(
+        name, structure, atom_indices, float(pH), smiles=smiles, mol2_path=mol2_path
     )
-    with tempfile.TemporaryDirectory(prefix="gmxbuilder-charge-") as temporary:
-        work = Path(temporary)
-        pdb_path = work / "molecule.pdb"
-        mol2_path = work / "protonated.mol2"
-        PDBWriter.write(ligand_structure, pdb_path, title=f"Charge estimate {molecule_name}")
-        result = _run_external(
-            [
-                str(gaff_environment_path() / "bin" / "obabel"),
-                "-ipdb",
-                str(pdb_path),
-                "-omol2",
-                "-O",
-                str(mol2_path),
-                "-p",
-                f"{target_pH:.3f}",
-            ],
-            cwd=work,
-            env=_gaff_tool_environment(),
-            timeout=300,
-        )
-        if result.returncode != 0 or not mol2_path.is_file():
-            detail = (result.stdout + "\n" + result.stderr)[-4000:]
-            raise RuntimeError(f"Charge estimation failed for {name}: {detail}")
-
-        lines = mol2_path.read_text(errors="replace").splitlines()
-        try:
-            start = (
-                next(
-                    index
-                    for index, line in enumerate(lines)
-                    if line.strip().upper() == "@<TRIPOS>ATOM"
-                )
-                + 1
-            )
-        except StopIteration as exc:
-            raise RuntimeError(f"Charge estimation produced an invalid MOL2 for {name}") from exc
-        charges = []
-        elements = []
-        for line in lines[start:]:
-            if line.strip().startswith("@<TRIPOS>"):
-                break
-            fields = line.split()
-            if not fields:
-                continue
-            if len(fields) < 9:
-                raise RuntimeError(f"Charge estimation produced a malformed MOL2 for {name}")
-            raw_element = fields[5].split(".", 1)[0]
-            element = raw_element[:1].upper() + raw_element[1:].lower()
-            elements.append(element)
-            charges.append(float(fields[8]))
-        if not charges or not np.isfinite(charges).all():
-            raise RuntimeError(f"Charge estimation produced no finite charges for {name}")
-        net_charge = _mol2_integer_charge(mol2_path, name)
-        counts = Counter(elements)
-        ordered_elements = ["C"] if counts.get("C") else []
-        if counts.get("H"):
-            ordered_elements.append("H")
-        ordered_elements.extend(sorted(set(counts) - set(ordered_elements)))
-        formula = "".join(
-            element + (str(counts[element]) if counts[element] != 1 else "")
-            for element in ordered_elements
-        )
-        if net_charge > 0:
-            formula += "+" if net_charge == 1 else f"{net_charge}+"
-        elif net_charge < 0:
-            formula += "-" if net_charge == -1 else f"{abs(net_charge)}-"
-        return GAFFChargeSuggestion(
-            net_charge=net_charge,
-            pH=target_pH,
-            formula=formula,
-            atom_count=len(charges),
-        )
+    return GAFFChargeSuggestion(
+        net_charge=state.net_charge,
+        pH=float(pH),
+        formula=state.formula,
+        atom_count=len(state.elements),
+        mapped_smiles=state.mapped_smiles,
+        method="Open Babel pH model with coordinate-based bond perception"
+        if state.source == "coordinate_pH"
+        else state.source,
+    )
 
 
 def _safe_name(name: str) -> str:
@@ -885,6 +809,7 @@ def _molecule_cache_target(
     *,
     charge_method: str | None,
     target_pH: float,
+    state: MolecularState,
 ) -> _MoleculeCacheTarget:
     """Resolve where a coordinate-defined molecule's parameters live.
 
@@ -911,6 +836,19 @@ def _molecule_cache_target(
         input_coordinates,
         target_pH,
     )
+    signature = json.dumps(
+        {
+            "coordinates": json.loads(signature),
+            "mapped_smiles": state.mapped_smiles,
+            "source": state.source,
+            "tools": toolchain(gaff_environment_path()),
+            "schema": 3,
+            "net_charge": int(net_charge),
+            "method": charge_method,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     key = _cache_key(molecule_name, signature, int(net_charge), charge_method)
     directory = _cache_root(molecule_name) / f"MOL_{molecule_name}-{key}"
     return _MoleculeCacheTarget(
@@ -925,6 +863,24 @@ def _molecule_cache_target(
     )
 
 
+def _bound_signature(directory: Path, signature: str) -> str:
+    # Preserve the shared lipid reader exactly. The ligand-only identity v3
+    # binds inputs and tools as well as all three files in the v2 container.
+    return json.dumps(
+        {"input": json.loads(signature), "outputs": output_hashes(directory)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _load_molecule(directory: Path, signature: str) -> GAFFTemplate | None:
+    try:
+        bound = _bound_signature(directory, signature)
+        return _load_cached(directory, expected_identity_signature=bound)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
 def gaff_molecule_is_cached(
     name: str,
     structure,
@@ -933,6 +889,7 @@ def gaff_molecule_is_cached(
     *,
     charge_method: str | None = None,
     target_pH: float = 7.0,
+    state: MolecularState | None = None,
 ) -> bool:
     """Return whether parameterizing this molecule would be a cache hit.
 
@@ -949,12 +906,13 @@ def gaff_molecule_is_cached(
             structure,
             indices,
             net_charge,
+            state=state or prepare_state(name, structure, indices, target_pH),
             charge_method=charge_method,
             target_pH=target_pH,
         )
     except Exception:  # noqa: BLE001 - a question, not an operation
         return False
-    cached = _load_cached(target.directory, expected_identity_signature=target.signature)
+    cached = _load_molecule(target.directory, target.signature)
     return cached is not None
 
 
@@ -965,6 +923,7 @@ class MoleculeJob(NamedTuple):
     structure: object
     atom_indices: tuple[int, ...] | list[int]
     net_charge: int
+    state: MolecularState | None = None
 
 
 def parameterize_molecules(
@@ -1000,6 +959,7 @@ def parameterize_molecules(
             job.structure,
             job.atom_indices,
             job.net_charge,
+            **({"state": job.state} if job.state is not None else {}),
             charge_method=charge_method,
             target_pH=target_pH,
         )
@@ -1049,6 +1009,7 @@ def prepare_gaff_molecule(
     charge_method: str | None = None,
     target_pH: float = 7.0,
     timeout: int = 10800,
+    state: MolecularState | None = None,
 ) -> GAFFTemplate:
     """Parameterize one coordinate-defined molecule with GAFF2.
 
@@ -1058,11 +1019,24 @@ def prepare_gaff_molecule(
     without changing the user-supplied heavy-atom coordinates.
     """
     indices = _bounded_atom_indices(name, atom_indices)
+    state = state or prepare_state(name, structure, indices, target_pH)
+    if state.net_charge != int(net_charge):
+        origin = (
+            f"pH {target_pH:.1f} protonation model"
+            if state.source == "coordinate_pH"
+            else "explicit molecular state"
+        )
+        raise ValueError(
+            f"Requested net charge {int(net_charge):+d} for {name} does not match "
+            f"the {origin} ({state.net_charge:+d}). "
+            "A net-charge override alone cannot specify a different microstate."
+        )
     target = _molecule_cache_target(
         name,
         structure,
         indices,
         net_charge,
+        state=state,
         charge_method=charge_method,
         target_pH=target_pH,
     )
@@ -1072,16 +1046,14 @@ def prepare_gaff_molecule(
     key = target.key
     directory = target.directory
     input_names = target.input_names
-    input_elements = target.input_elements
-    input_coordinates = target.input_coordinates
-    cached = _load_cached(directory, expected_identity_signature=signature)
+    cached = _load_molecule(directory, signature)
     if cached is not None:
         if cached.atom_names[: len(input_names)] != input_names:
             raise RuntimeError(f"Cached GAFF2 atom order mismatch for {name}")
         return cached
 
     with _exclusive_fit(key, directory):
-        cached = _load_cached(directory, expected_identity_signature=signature)
+        cached = _load_molecule(directory, signature)
         if cached is not None:
             return cached
         directory.parent.mkdir(parents=True, exist_ok=True)
@@ -1089,52 +1061,9 @@ def prepare_gaff_molecule(
             work = Path(temporary)
             staging = work / "cache"
             staging.mkdir()
-            from gmxbuilder.core.structure import Structure
-            from gmxbuilder.io.pdb import PDBWriter
-
-            ligand_structure = Structure(
-                coordinates=input_coordinates.copy(),
-                box_vectors=structure.box_vectors.copy(),
-                atom_names=[structure.atom_names[index] for index in indices],
-                resnames=[molecule_name] * len(indices),
-                resids=[1] * len(indices),
-                chain_ids=["L"] * len(indices),
-                elements=[structure.elements[index] for index in indices],
-            )
-            pdb_path = work / "molecule.pdb"
             mol2_path = work / "molecule_h.mol2"
-            PDBWriter.write(ligand_structure, pdb_path, title=f"GAFF2 input {molecule_name}")
+            mol2_path.write_text(state.mol2)
             env = _gaff_tool_environment()
-            # Net charge alone cannot identify a microstate: NH2/COOH and
-            # NH3+/COO- can both sum to zero. Apply the selected pH model
-            # before validating the requested charge, even when it is zero.
-            protonated = _run_external(
-                [
-                    str(gaff_environment_path() / "bin" / "obabel"),
-                    "-ipdb",
-                    str(pdb_path),
-                    "-omol2",
-                    "-O",
-                    str(mol2_path),
-                    "-p",
-                    f"{target_pH:.3f}",
-                ],
-                cwd=work,
-                env=env,
-                timeout=300,
-            )
-            if protonated.returncode != 0 or not mol2_path.is_file():
-                detail = (protonated.stdout + "\n" + protonated.stderr)[-4000:]
-                raise RuntimeError(f"pH-dependent protonation failed for {name}: {detail}")
-            inferred_charge = _mol2_integer_charge(mol2_path, name)
-            if inferred_charge != int(net_charge):
-                raise ValueError(
-                    f"Requested net charge {int(net_charge):+d} for {name} does not match "
-                    f"the pH {target_pH:.1f} protonation model ({inferred_charge:+d}). "
-                    "Review the molecular identity and target pH/net charge. "
-                    "A net-charge override alone cannot specify a different microstate."
-                )
-            _restore_mol2_heavy_atom_names(mol2_path, input_names, input_elements)
             result = _run_external(
                 [
                     str(gaff_environment_path() / "bin" / "acpype"),
@@ -1178,12 +1107,13 @@ def prepare_gaff_molecule(
                     f"GAFF2 changed heavy-atom order for {name}: "
                     f"expected {input_names}, got {atom_names[: len(input_names)]}"
                 )
+            state.check_topology(name, staging / "lipid.itp", atom_names)
             (staging / "metadata.json").write_text(
                 json.dumps(
                     {
                         "schema_version": 2,
                         "name": molecule_name,
-                        "identity_signature": signature,
+                        "identity_signature": _bound_signature(staging, signature),
                         "net_charge": int(net_charge),
                         "charge_method": charge_method,
                         "atom_names": list(atom_names),
@@ -1195,7 +1125,7 @@ def prepare_gaff_molecule(
             if directory.exists():
                 shutil.rmtree(directory)
             staging.rename(directory)
-        cached = _load_cached(directory, expected_identity_signature=signature)
+        cached = _load_molecule(directory, signature)
         if cached is None:
             raise RuntimeError(f"Invalid GAFF2 cache generated for {name}")
         return cached

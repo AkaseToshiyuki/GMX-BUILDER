@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from gmxbuilder.pipeline.progress import module_progress_scope, report_progress
+from tests.checks import assert_all
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ROOT / "src" / "gmxbuilder" / "modules"
@@ -176,29 +177,10 @@ def _reports_by_method(path: Path) -> dict[str, list[ast.Call]]:
                 if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "report_progress"
             ]
             if calls:
-                found[f"{cls.name}.{fn.name}"] = calls
+                # ast.walk is breadth-first: a conditional phase can be visited
+                # after unconditional milestones that follow it in the method.
+                found[f"{cls.name}.{fn.name}"] = sorted(calls, key=lambda call: call.lineno)
     return found
-
-
-@pytest.mark.parametrize("relative", sorted(INSTRUMENTED))
-def test_every_instrumented_module_reports_from_its_own_run(relative):
-    """A report placed in the wrong method reports the wrong thing, silently."""
-    cls, method = INSTRUMENTED[relative]
-    found = _reports_by_method(MODULES / relative)
-    assert list(found) == [f"{cls}.{method}"], f"{relative}: reports in {list(found)}"
-
-
-@pytest.mark.parametrize("relative", sorted(INSTRUMENTED))
-def test_reported_fractions_only_ever_increase(relative):
-    """A bar that jumps backwards reads as a restart."""
-    cls, method = INSTRUMENTED[relative]
-    calls = _reports_by_method(MODULES / relative)[f"{cls}.{method}"]
-    literals = [
-        call.args[0].value
-        for call in calls
-        if isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, float)
-    ]
-    assert literals == sorted(literals), f"{relative}: {literals}"
 
 
 def _phase_variants(node: ast.expr) -> list[str]:
@@ -237,24 +219,36 @@ def _assert_reads_as_prose(text: str, where: str) -> None:
 
 
 @pytest.mark.parametrize("relative", sorted(INSTRUMENTED))
-def test_every_phase_is_a_sentence_about_the_system_not_the_code(relative):
-    """The phase is shown to the user, so it names chemistry, not functions.
-
-    A phase built by a helper is checked by calling that helper instead; see
-    the ligand tests below, which assert the same property on real output.
-    """
+def test_module_progress_contract(relative):
     cls, method = INSTRUMENTED[relative]
-    calls = _reports_by_method(MODULES / relative)[f"{cls}.{method}"]
-    for call in calls:
-        variants = _phase_variants(call.args[1])
-        if not variants:
-            # A computed phase. Not exempt -- covered behaviourally below.
-            assert isinstance(call.args[1], ast.Call), (
-                f"{relative}: phase is neither a string expression nor a call"
-            )
-            continue
-        for text in variants:
-            _assert_reads_as_prose(text, relative)
+    expected = f"{cls}.{method}"
+    found = _reports_by_method(MODULES / relative)
+    calls = found.get(expected, [])
+
+    def reporting_method():
+        assert list(found) == [expected], f"{relative}: reports in {list(found)}"
+
+    def monotonic_progress():
+        literals = [
+            call.args[0].value
+            for call in calls
+            if isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, float)
+        ]
+        assert literals == sorted(literals), f"{relative}: {literals}"
+
+    def readable_phases():
+        for call in calls:
+            variants = _phase_variants(call.args[1])
+            if not variants:
+                # A computed phase. Not exempt -- covered behaviourally below.
+                assert isinstance(call.args[1], ast.Call), (
+                    f"{relative}: phase is neither a string expression nor a call"
+                )
+                continue
+            for text in variants:
+                _assert_reads_as_prose(text, relative)
+
+    assert_all(reporting_method, monotonic_progress, readable_phases)
 
 
 def test_the_charge_method_description_is_true_of_that_method():

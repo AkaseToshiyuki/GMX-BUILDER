@@ -13,7 +13,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 POLAR_ELEMENTS = frozenset({"N", "O", "P", "S"})
 # Exclude carbons near polar atoms when identifying a hydrophobic tail region.
@@ -193,6 +192,8 @@ def orient_lipid_to_outward_normal(
     upper: bool,
 ) -> np.ndarray:
     """Rigidly align the chemical head-to-tail axis with a leaflet normal."""
+    from scipy.spatial.transform import Rotation
+
     coords = np.asarray(coordinates, dtype=float)
     profile = infer_lipid_orientation(coords, atom_names)
     target = np.asarray([0.0, 0.0, 1.0 if upper else -1.0])

@@ -2,10 +2,7 @@
 
 from pathlib import Path
 
-from gmxbuilder.core.system import System
 from gmxbuilder.modules.export.exporter import ExportModule
-from gmxbuilder.modules.export.naming import confined_archive_path, validated_system_name
-from gmxbuilder.pipeline.base import ModuleResult
 
 
 class PureMembraneExportModule(ExportModule):
@@ -13,19 +10,18 @@ class PureMembraneExportModule(ExportModule):
 
     description = "Export a pure bilayer GROMACS package"
 
-    def run(self, system: System, config: dict) -> ModuleResult:
-        result = super().run(system, config)
-        if config.get("write_mdp", True):
-            return result
+    pipeline_type = "pure-membrane"
 
-        output_dir = Path(config.get("output_dir", "./output"))
-        # Must match ExportModule.run: a different default would leave the
-        # parent's solvated archive beside this dry one, with nothing but the
-        # timestamp to tell consumers which is current.
-        system_name = validated_system_name(config.get("system_name"), default="system")
-        run_script = output_dir / "run_md.sh"
-        run_script.unlink(missing_ok=True)
-        (output_dir / "README.txt").write_text(
+    @staticmethod
+    def _write_readme(
+        path: Path, system_name, seed, force_field, water_model, mdp_paths, *args, **kwargs
+    ):
+        if mdp_paths:
+            return ExportModule._write_readme(
+                path, system_name, seed, force_field, water_model, mdp_paths, *args, **kwargs
+            )
+        (path.parent / "run_md.sh").unlink(missing_ok=True)
+        path.write_text(
             "GMXBUILDER Pure Bilayer — dry structure export\n"
             "================================================\n\n"
             "Solvation was disabled by the user. This package contains the relaxed "
@@ -38,8 +34,3 @@ class PureMembraneExportModule(ExportModule):
             "built and rebuilds it with `gmxbuilder build -c manifest.json`.\n",
             encoding="utf-8",
         )
-        zip_path = confined_archive_path(output_dir, system_name)
-        self._write_archive(output_dir, zip_path, [], include_run_script=False)
-        result.log = [line for line in result.log if "run_md.sh" not in line and "mdp/" not in line]
-        result.log.append("Dry bilayer export: omitted solvent, ions, MDP files, and run_md.sh")
-        return result

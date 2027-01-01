@@ -9,7 +9,8 @@ def test_gaff2_frontend_requires_explicit_integer_ligand_charge():
     assert "GAFF2 then assigns AM1-BCC partial charges" in source
     assert "'/api/ligand-charge-suggestions/'" in source
     assert "ligand_pH: _systemPH" in source
-    assert "User override:" in source
+    assert "The integer charge must match this state." in source
+    assert "Edit the integer field to override" not in source
     assert "Recalculate charge suggestions at target pH" in source
 
 

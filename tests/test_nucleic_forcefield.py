@@ -415,20 +415,29 @@ def test_no_parameter_a_supported_residue_can_reach_differs_from_the_base():
 @requires_merged_forcefield
 def test_the_only_residue_that_changes_is_the_radium_ion():
     """``RA`` becomes adenosine. Nothing else in the base databases moves."""
-    from gmxbuilder.modules.forcefield.nucleic_merge import residue_atom_types
-
     if not forcefield_parameters_available("amber14sb"):
         pytest.skip("the base amber14sb parameters are installed separately")
     base, merged = _forcefield_dir("amber14sb"), _forcefield_dir(_FF)
 
-    for name in ("aminoacids.rtp", "phosaa14sb.rtp"):
-        theirs = residue_atom_types((base / name).read_text())
-        ours = residue_atom_types((merged / name).read_text())
-        removed = set(theirs) - set(ours)
-        assert removed <= {"RA"}, f"{name} lost {sorted(removed - {'RA'})}"
-        assert not set(ours) - set(theirs), f"{name} gained residues"
-        for residue in sorted(set(theirs) & set(ours)):
-            assert theirs[residue] == ours[residue], f"{residue} changed"
+    def records(path):
+        return [
+            line.partition(";")[0].split()
+            for line in path.read_text().splitlines()
+            if line.partition(";")[0].strip()
+        ]
+
+    expected = records(base / "aminoacids.rtp")
+    start = expected.index(["[", "RA", "]"])
+    radium = [
+        ["[", "RA", "]"],
+        ["[", "atoms", "]"],
+        ["RA", "Ra2+_tip3p", "2.000000", "1"],
+        ["[", "bonds", "]"],
+    ]
+    assert expected[start : start + len(radium)] == radium
+    del expected[start : start + len(radium)]
+    assert records(merged / "aminoacids.rtp") == expected
+    assert records(merged / "phosaa14sb.rtp") == records(base / "phosaa14sb.rtp")
 
 
 @requires_merged_forcefield

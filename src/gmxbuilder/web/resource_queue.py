@@ -2,12 +2,73 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+# Only the oldest queued ticket of a project may start, and only after
+# the project's running operation has finished. Use the same order in the UI.
+_READY = """
+    FROM operations q
+    WHERE q.status='queued'
+      AND NOT EXISTS (SELECT 1 FROM operations r
+        WHERE r.task_id=q.task_id AND r.status='running')
+      AND NOT EXISTS (SELECT 1 FROM operations p
+        WHERE p.task_id=q.task_id AND p.status='queued'
+          AND (p.enqueued,p.id)<(q.enqueued,q.id))
+"""
+_BEFORE = " AND (q.enqueued,q.id)<(?,?)"
+_ORDER = " ORDER BY q.enqueued,q.id"
+
+
+def _estimate(db, active, slots, ahead, key, now):
+    if ahead < slots - len(active):
+        return 0
+    # Bound optional prediction work even on a large anonymous queue.
+    if ahead > 128:
+        return None
+    # Dependencies ahead can become runnable on a future release. Until
+    # then, their execution order and the resulting numeric ETA are unknown.
+    earlier = db.execute(
+        "SELECT COUNT(*) FROM operations q WHERE q.status='queued'" + _BEFORE, key
+    ).fetchone()[0]
+    if earlier != ahead:
+        return None
+    durations = {}
+
+    def duration(kind):
+        if kind not in durations:
+            samples = sorted(
+                r[0]
+                for r in db.execute(
+                    "SELECT finished-started FROM operations WHERE kind=? AND status='completed' "
+                    "AND finished>started ORDER BY finished DESC,enqueued,rowid LIMIT 30",
+                    (kind,),
+                )
+            )
+            durations[kind] = samples[len(samples) // 2] if len(samples) >= 3 else None
+        return durations[kind]
+
+    lanes = [0.0] * max(0, slots - len(active))
+    for op in active:
+        typical = duration(op["kind"])
+        if typical is None or op["started"] is None:
+            return None
+        remaining = typical - max(0, now - op["started"])
+        if remaining <= 0:
+            return None
+        lanes.append(remaining)
+    heapq.heapify(lanes)
+    for (kind,) in db.execute("SELECT q.kind " + _READY + _BEFORE + _ORDER, key):
+        typical = duration(kind)
+        if typical is None:
+            return None
+        heapq.heapreplace(lanes, lanes[0] + typical)
+    return round(lanes[0])
 
 
 class ResourceQueue:
@@ -26,7 +87,12 @@ class ResourceQueue:
                 );
                 CREATE INDEX IF NOT EXISTS fifo ON operations(status, enqueued);
                 CREATE INDEX IF NOT EXISTS task_status ON operations(task_id, status);
+                CREATE INDEX IF NOT EXISTS queued_by_task
+                    ON operations(task_id, enqueued, id) WHERE status='queued';
                 CREATE INDEX IF NOT EXISTS expiry ON operations(expires, status);
+                CREATE INDEX IF NOT EXISTS completed_duration
+                    ON operations(kind, finished DESC, enqueued)
+                    WHERE status='completed' AND finished>started;
                 CREATE UNIQUE INDEX IF NOT EXISTS pending_input
                     ON operations(task_id, digest) WHERE status IN ('queued','running');
             """)
@@ -63,17 +129,59 @@ class ResourceQueue:
             row = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
             return dict(row) if row else None
 
-    def update(self, operation_id, **values):
-        allowed = {"status", "started", "finished", "unit", "error", "threads", "progress"}
+    def latest_build(self, task_id):
+        """Find an attempt that failed before it could publish its own task state."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM operations WHERE task_id=? AND kind IN ('build','upload-pdb') "
+                "AND started IS NOT NULL ORDER BY started DESC, rowid DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            return dict(row) if row and row["kind"] == "build" else None
+
+    def update(self, operation_id, *, expected=None, **values):
+        allowed = {
+            "status",
+            "started",
+            "finished",
+            "unit",
+            "error",
+            "threads",
+            "progress",
+            "expires",
+        }
         if not values or set(values) - allowed:
             raise ValueError("Invalid queue update")
         if isinstance(values.get("progress"), dict):
             values["progress"] = json.dumps(values["progress"])
         with self.connect() as db:
             fields = ",".join(f"{key}=?" for key in values)
-            db.execute(
-                f"UPDATE operations SET {fields} WHERE id=?", (*values.values(), operation_id)
-            )
+            predicate = "id=?" if expected is None else "id=? AND status=?"
+            params = [*values.values(), operation_id]
+            if expected is not None:
+                params.append(expected)
+            return db.execute(f"UPDATE operations SET {fields} WHERE {predicate}", params).rowcount
+
+    def reconcile_deadlines(self, deadlines, now):
+        """Refresh stored policy and expire *only* tickets still waiting at update time."""
+        with self.connect() as db:
+            changed = []
+            due = []
+            for task_id, expires in db.execute("SELECT DISTINCT task_id, expires FROM operations"):
+                deadline = deadlines.get(task_id, (None, 0))[1]
+                if not deadline:
+                    continue
+                if deadline != expires:
+                    changed.append((deadline, task_id))
+                if deadline <= now:
+                    due.append((now, task_id))
+            db.executemany("UPDATE operations SET expires=? WHERE task_id=?", changed)
+            return db.executemany(
+                "UPDATE operations SET status='cancelled',finished=?,"
+                "error='Task expired before this operation started.' "
+                "WHERE task_id=? AND status='queued'",
+                due,
+            ).rowcount
 
     def active(self):
         with self.connect() as db:
@@ -94,15 +202,16 @@ class ResourceQueue:
                 )
             }
 
-    def next(self):
+    def ready(self, limit):
         with self.connect() as db:
-            row = db.execute(
-                "SELECT * FROM operations q WHERE status='queued' "
-                "AND NOT EXISTS (SELECT 1 FROM operations r WHERE "
-                "r.task_id=q.task_id AND r.status='running') "
-                "ORDER BY enqueued,id LIMIT 1"
-            ).fetchone()
-            return dict(row) if row else None
+            return [
+                dict(row)
+                for row in db.execute("SELECT q.* " + _READY + _ORDER + " LIMIT ?", (limit,))
+            ]
+
+    def next(self):
+        rows = self.ready(1)
+        return rows[0] if rows else None
 
     def task_active(self, task_id):
         with self.connect() as db:
@@ -114,52 +223,58 @@ class ResourceQueue:
                 is not None
             )
 
-    def cancel_task(self, task_id, reason):
+    def pending_task_ids(self):
         with self.connect() as db:
-            db.execute(
-                "UPDATE operations SET status='cancelled',error=?,finished=? "
-                "WHERE task_id=? AND status='queued'",
-                (reason, time.time(), task_id),
-            )
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT task_id FROM operations WHERE status IN ('queued','running')"
+                )
+            }
 
-    def snapshot(self, operation_id, *, now=None, pause_reason=None):
+    def snapshot(self, operation_id, *, now=None, pause_reason=None, slots=1):
         now = time.time() if now is None else now
         with self.connect() as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
             if row is None:
                 return None
             waiting = db.execute("SELECT COUNT(*) FROM operations WHERE status='queued'")
             total = waiting.fetchone()[0]
+            active = db.execute(
+                "SELECT kind,started FROM operations WHERE status='running'"
+            ).fetchall()
+            running_count = len(active)
             ahead = 0
-            if row["status"] == "queued":
-                ahead = db.execute(
-                    "SELECT COUNT(*) FROM operations WHERE status='queued' "
-                    "AND (enqueued < ? OR (enqueued=? AND id<?))",
-                    (row["enqueued"], row["enqueued"], row["id"]),
-                ).fetchone()[0]
-            # Estimates only from completed operations of the same kind. An
-            # unknown workload must not be represented by the old 45 s guess.
-            samples = [
-                r[0]
-                for r in db.execute(
-                    "SELECT finished-started FROM operations WHERE kind=? AND status='completed' "
-                    "AND finished>started ORDER BY finished DESC LIMIT 30",
-                    (row["kind"],),
-                )
-            ]
-            running = db.execute("SELECT COUNT(*) FROM operations WHERE status='running'")
-            running_count = running.fetchone()[0]
             estimate = None
-            if row["status"] == "queued" and len(samples) >= 3 and not pause_reason:
-                samples.sort()
-                estimate = round(samples[len(samples) // 2] * (ahead + 1) / max(1, running_count))
+            reason = None
+            if row["status"] == "queued":
+                key = (row["enqueued"], row["id"])
+                if row["expires"] <= now:
+                    reason = "expired"
+                elif db.execute(
+                    "SELECT 1 FROM operations WHERE task_id=? AND (status='running' OR "
+                    "(status='queued' AND (enqueued,id)<(?,?))) LIMIT 1",
+                    (row["task_id"], *key),
+                ).fetchone():
+                    reason = "dependency"
+                else:
+                    ahead = db.execute("SELECT COUNT(*) " + _READY + _BEFORE, key).fetchone()[0]
+                    if pause_reason:
+                        reason = "resources"
+                    else:
+                        reason = "dispatch" if ahead < slots - running_count else "capacity"
+                        estimate = _estimate(db, active, slots, ahead, key, now)
             return {
                 "operation_id": row["id"],
                 "task_id": row["task_id"],
                 "status": row["status"],
-                "queue_position": ahead + 1 if row["status"] == "queued" else 0,
+                "queue_position": (ahead + 1 if reason not in {"dependency", "expired"} else None)
+                if reason
+                else 0,
+                "wait_reason": reason,
                 "queue_length": total,
-                "ahead": ahead,
+                "ahead": None if reason in {"dependency", "expired"} else ahead,
                 "running": running_count,
                 "waited_seconds": max(0, round((row["started"] or now) - row["enqueued"])),
                 "estimated_wait_seconds": estimate,

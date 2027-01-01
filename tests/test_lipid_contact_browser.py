@@ -101,3 +101,78 @@ def test_legacy_failure_explains_offline_policy_and_contact_dialog_can_close(pag
     assert page.execute_script("return state.customLipidBusy") is True
     requests = page.execute_script("return window.contactTestRequests")
     assert all(item["method"] == "GET" for item in requests)
+
+
+def test_switch_replaces_task_lipids_and_ignores_delayed_response(page):
+    result = page.execute_async_script("""
+        const done=arguments[0], original=window.fetch;
+        const record=(formula)=>({state:'ready',name:'PRIVATE1',formula,common_name:formula,
+          category:'PC',tail1:[16,0],tail2:[18,1],smiles:'example',area_per_lipid:0.65});
+        const response=lipids=>new Response(JSON.stringify({lipids}));
+        (async()=>{
+          await ensureOptionsLoaded();
+          const builtin={...record('builtin'),name:'BASE'};
+          buildLipidPicker([builtin],{Library:{lipids:['BASE']}},{status:'ready',entries:[]});
+          const names=()=>Array.from(document.querySelectorAll('[data-lipid-name]'),
+            node=>node.dataset.lipidName);
+          const privateName=()=>document.querySelector(
+            '[data-lipid-name="PRIVATE1"] .lipid-card-desc')?.textContent;
+          const draw=()=>renderLipidList('');
+
+          state.taskId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+          window.fetch=async()=>response([record('old')]);
+          await loadTaskCustomLipids();
+          draw();
+          const before=privateName();
+          let release;
+          window.fetch=()=>new Promise(r=>{release=r});
+          const old=loadTaskCustomLipids();
+          goToTaskSelect();
+          draw();
+          const cleared=!names().includes('PRIVATE1');
+          state.taskId='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+          window.fetch=async()=>response([record('new')]);
+          await loadTaskCustomLipids();
+          release(response([record('stale')]));
+          await old;
+          draw();
+          done({before,cleared,names:names(),after:privateName()});
+        })().catch(e=>done({error:String(e)})).finally(()=>{window.fetch=original});
+    """)
+    assert result == {
+        "cleared": True,
+        "before": "old",
+        "after": "new",
+        "names": ["BASE", "PRIVATE1"],
+    }
+
+
+def test_late_resume_cannot_replace_the_last_selected_task(page):
+    result = page.execute_async_script("""
+        const done=arguments[0], original=window.fetch;
+        (async()=>{
+          await ensureOptionsLoaded();
+          async function create() {
+            const r=await original('/api/tasks',{method:'POST',
+              headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({task_type:'pure-membrane'})});
+            return (await r.json()).task_id;
+          }
+          const a=await create(), b=await create();
+          let release, started;
+          const entered=new Promise(resolve=>{started=resolve});
+          window.fetch=(url,opts)=>{
+            if (url!=='/api/task/'+a+'/resume') return original(url,opts);
+            started();
+            return new Promise(resolve=>{release=async()=>resolve(await original(url,opts))});
+          };
+          const older=resumeTask(a);
+          await entered;
+          const newer=await resumeTask(b);
+          await release();
+          const superseded=await older;
+          done({newer,superseded,active:state.taskId===b,
+            shown:document.getElementById('task-id-display').textContent===b});
+        })().catch(e=>done({error:String(e)})).finally(()=>{window.fetch=original});
+    """)
+    assert result == {"newer": True, "superseded": False, "active": True, "shown": True}

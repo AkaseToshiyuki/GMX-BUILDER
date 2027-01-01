@@ -97,3 +97,20 @@ def test_old_viewer_schema_is_regenerated_without_changing_checkpoint(tmp_path):
     assert cached_viewer(tmp_path) is None
     data = json.loads(gzip.decompress(build_viewer(tmp_path).read_bytes()))
     assert data["schema"] == 3 and data["revision"] == revision
+
+
+def test_hidden_atoms_excluded_but_unassigned_and_explicit_solvent_bonds_remain(tmp_path):
+    structure = Structure(
+        np.array([[0, 0, 0], [0.12, 0, 0], [0, 0, 0], [0.12, 0, 0], [0, 1, 0], [0, 2, 0]]),
+        np.eye(3) * 4,
+        elements=["c", "O", "C", "O", "h", "d"],
+        resids=[1] * 6,
+    )
+    system = System(structure)
+    system.add_component(Component("Water", ComponentKind.SOLVENT, np.array([3, 2, 4])))
+    system.topology = Topology(bonds=[Bond(2, 3), Bond(3, 4)])
+    system.save_checkpoint(tmp_path)
+    data = json.loads(gzip.decompress(build_viewer(tmp_path).read_bytes()))
+    assert data["bonds"] == [[0, 1], [2, 3]]
+    assert data["bond_sources"] == {"topology": 1, "residue_geometry": 1}
+    assert [(c["atoms"], c["display_atoms"]) for c in data["components"]] == [(3, 2), (3, 2)]

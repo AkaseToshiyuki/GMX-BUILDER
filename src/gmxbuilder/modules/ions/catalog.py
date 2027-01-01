@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+from gmxbuilder.core.exceptions import ModuleConfigError
 
 ION_PROPERTIES: dict[str, dict[str, float]] = {
     "NA": {"charge": 1.0, "mass": 22.99, "vdw": 0.116},
@@ -42,20 +45,90 @@ def force_field_ion_file(force_field: str, water_model: str) -> Path | None:
 
 
 def molecule_types_in_itp(path: Path) -> set[str]:
-    """Read exact ``[ moleculetype ]`` names from a GROMACS ITP."""
-    names: set[str] = set()
-    section = ""
-    for raw_line in path.read_text(errors="replace").splitlines():
-        line = raw_line.split(";", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("[") and "]" in line:
+    """Check monatomic ion records in the actual default ITP macro state."""
+    from gmxbuilder.modules.forcefield.protein_templates import _parameter_lines
+
+    atoms: dict[str, list[list[str]]] = {}
+    section = name = ""
+    for line in _parameter_lines(path, set()):
+        if line.startswith("["):
             section = line.strip("[] ").lower()
+        elif section == "moleculetype":
+            name = line.split()[0].upper()
+            atoms.setdefault(name, [])
+        elif section == "atoms" and name in KNOWN_IONS:
+            atoms[name].append(line.split())
+
+    for name in atoms.keys() & KNOWN_IONS:
+        rows = atoms[name]
+        # Some CHARMM ports spell the Ca and Cs atom/residue names Cal and Ces.
+        aliases = {name, {"CA": "CAL", "CS": "CES"}.get(name, name)}
+        if (
+            len(rows) != 1
+            or len(rows[0]) < 7
+            or rows[0][3].upper() not in aliases
+            or rows[0][4].upper() not in aliases
+            or float(rows[0][6]) != ion_charge(name)
+        ):
+            raise ModuleConfigError(
+                f"{path.name} does not define one {name} atom with charge {ion_charge(name):+d} e"
+            )
+    return set(atoms)
+
+
+def validate_ion_identities(structure, indices) -> None:
+    """Check retained monatomic sites against PDB/mmCIF deposition evidence."""
+    from gmxbuilder.io.residue_identity import clean_identifier
+
+    info = structure.source_info
+    documents = info.get("documents", [info])
+    residues = set()
+    for index in indices:
+        name = structure.resnames[index].strip().upper()
+        if name not in KNOWN_IONS:
+            continue  # Checked separately against the chosen force field.
+        uid = structure.source_ids[index]
+        record = next(
+            (doc["atoms"][uid] for doc in documents if uid and uid in doc.get("atoms", {})),
+            {},
+        )
+        chain = record.get(
+            "author_chain", record.get("_atom_site.auth_asym_id", structure.chain_ids[index])
+        )
+        resid = record.get("resid", record.get("_atom_site.auth_seq_id", structure.resids[index]))
+        insertion = clean_identifier(
+            record.get("icode", record.get("_atom_site.pdbx_PDB_ins_code"))
+        )
+        source = record.get("source_line", record.get("_atom_site.id", index + 1))
+        location = (
+            f"Retained ion {name} at {chain or '?'}:{resid}{insertion} (source record {source})"
+        )
+        instruction = "Correct the source record or exclude this ion."
+        if uid:
+            key = (uid.partition(":")[0], structure.chain_ids[index], structure.resids[index])
+            if key in residues:
+                raise ModuleConfigError(f"{location} is not a single-atom residue. {instruction}")
+            residues.add(key)
+
+        deposited = record.get("element", record.get("_atom_site.type_symbol"))
+        for value in (deposited, structure.elements[index]):
+            element = clean_identifier(value).upper()
+            if element and element != name:
+                raise ModuleConfigError(
+                    f"{location} has conflicting element {element}. {instruction}"
+                )
+        raw = clean_identifier(
+            record.get("formal_charge", record.get("_atom_site.pdbx_formal_charge"))
+        )
+        if not raw:
             continue
-        if section == "moleculetype":
-            names.add(line.split()[0].upper())
-            section = ""
-    return names
+        # PDB uses a trailing sign (2+), mmCIF normally uses a signed integer.
+        charge = re.sub(r"^([0-9]+)([+-])$", r"\2\1", raw)
+        if not re.fullmatch(r"[+-]?[0-9]+", charge) or int(charge) != ion_charge(name):
+            raise ModuleConfigError(
+                f"{location} has formal charge {raw!r}, expected {ion_charge(name):+d} e. "
+                f"{instruction}"
+            )
 
 
 def supported_ions(force_field: str, water_model: str) -> set[str]:

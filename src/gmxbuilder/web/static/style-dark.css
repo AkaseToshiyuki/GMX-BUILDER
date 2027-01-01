@@ -113,6 +113,8 @@ select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
 /* Available and planned workflow cards all keep their original ordering. */
 #panel-task-type { max-width: 1260px; margin: 0 auto; }
 .task-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#task-grid > .task-card[data-task-id^="martini3"] :is(.card-category, .card-icon svg) { color: var(--success); }
+#task-grid > .task-card[data-task-id="solvator"] :is(.card-category, .card-icon svg) { color: #80d4e7; }
 .task-card { padding: 20px; border-radius: 3px; gap: 9px; }
 .task-card:hover { background: #202b39; box-shadow: none; transform: none; }
 .task-card.selected { background: var(--blue-surface); box-shadow: none; }

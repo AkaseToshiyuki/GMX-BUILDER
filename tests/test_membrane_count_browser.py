@@ -12,6 +12,18 @@ def test_actual_leaflet_counts_are_visible_and_invalidated_on_edits(page):
         lambda driver: driver.execute_script("return typeof updateLipidCounts === 'function'")
     )
     page.execute_async_script("selectTaskType('pure-membrane').then(arguments[0])")
+    # Exercise the actual JS, including half-integers and minimum-one overflow.
+    counts = page.execute_script("""
+      function counts(n, ratios) {
+        const mix = Object.entries(ratios).map(([name,ratio]) => ({name,ratio}));
+        return Object.fromEntries(allocatePreviewLipidCounts(n,mix).map(x => [x.name,x.count]));
+      }
+      return [counts(64,{POPC:62,POPE:37,CHOL:1}), counts(64,{CHOL:1,POPE:37,POPC:62}),
+        counts(150,{CHOL:3,POPC:97}), counts(64,{POPC:97,POPE:1,CHOL:1,PSM:1})];
+    """)
+    assert counts[0] == counts[1] == {"POPC": 40, "POPE": 23, "CHOL": 1}
+    assert counts[2] == {"CHOL": 5, "POPC": 145}
+    assert counts[3] == {"POPC": 61, "POPE": 1, "CHOL": 1, "PSM": 1}
     page.execute_async_script("""
       const done=arguments[0], originalFetch=window.fetch;
       document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('active',p.id==='panel-membrane'));

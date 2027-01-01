@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "asset_version": 7,
+  "asset_version": 8,
   "library_schema_version": 4,
-  "software_version": "0.9.143",
-  "archive": "gmxbuilder-lipid-assets-v7.tar.xz",
-  "download_url": "https://media.githubusercontent.com/media/AkaseToshiyuki/GMX-BUILDER/main/src/gmxbuilder/data/prebuilt_assets/gmxbuilder-lipid-assets-v7.tar.xz",
+  "software_version": "1.0.50",
+  "archive": "gmxbuilder-lipid-assets-v8.tar.xz",
+  "download_url": "https://media.githubusercontent.com/media/AkaseToshiyuki/GMX-BUILDER/v1.0.50/src/gmxbuilder/data/prebuilt_assets/gmxbuilder-lipid-assets-v8.tar.xz",
   "contents": {
     "catalog_force_field_jobs": 336,
-    "validated_force_field_jobs": 37,
-    "pending_force_field_jobs": 299,
-    "strict_library_entries": 37,
-    "strict_library_files": 134037,
-    "conformations": 134000,
+    "validated_force_field_jobs": 31,
+    "pending_force_field_jobs": 305,
+    "strict_library_entries": 31,
+    "strict_library_files": 123751,
+    "conformations": 123720,
     "force_fields": [
       "amber14sb",
       "charmm36",
@@ -63,6 +63,6 @@
     "sampling": "equal-replica-then-uniform-conformer",
     "equilibrium_weights_certified": false
   },
-  "archive_bytes": 471239272,
-  "archive_sha256": "07a271ffc42daf4cd1fc31c27e2d4566760edb97ac7dcf297d4c2ae88c69ee0e"
+  "archive_bytes": 425988404,
+  "archive_sha256": "3b298f19791688ccaac48570cb4b13b9364d131c8403afedbc184cad2c422202"
 }

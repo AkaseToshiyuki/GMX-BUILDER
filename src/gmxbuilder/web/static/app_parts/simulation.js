@@ -87,7 +87,7 @@ function initSimParams() {
     comm_grps: solution ? "SOLU SOLV" : "SOLU_MEMB SOLV"
   })];
   _simHardware = {
-    mode: "thread-mpi", cpu_threads: 1, mpi_ranks: 1,
+    mode: "thread-mpi", cpu_threads: Number(document.getElementById("replica-options")?.dataset?.defaultThreads) || 16, mpi_ranks: 1,
     use_gpu: false, gpu_count: 1, gpu_ids: "0", gmx_command: "gmx",
     mpi_launcher: "mpirun", pin: "auto"
   };
@@ -112,7 +112,8 @@ function restoreSimulationParams(saved, execution) {
     if (Array.isArray(_simHardware.gpu_ids)) {
       _simHardware.gpu_ids = _simHardware.gpu_ids.join(",");
     }
-    if (!_simHardware.use_gpu && Number(_simHardware.gpu_count) === 0) {
+    if (Number(_simHardware.gpu_count) === 0) {
+      _simHardware.gpu_ids = "0";
       _simHardware.gpu_count = 1;
     }
   }
@@ -162,12 +163,26 @@ function renderNonbondFields(prefix, values, includeNstlist) {
   }
   html += paramNumber(prefix + "-rlist", "rlist (nm)", values.rlist, 0.1, 5, 0.01, "narrow");
   html += paramSelect(prefix + "-vdw-modifier", "LJ modifier", [["Potential-shift","Potential shift"],["Force-switch","Force switch"],["Potential-switch","Potential switch"],["none","None"]], values.vdw_modifier);
-  html += paramNumber(prefix + "-rvdw-switch", "LJ switch (nm)", values.rvdw_switch, 0, 5, 0.01, "narrow");
+  html += paramNumber(prefix + "-rvdw-switch", "LJ switch (nm)", values.rvdw_switch ?? "", 0, 5, 0.01, "narrow");
   html += paramNumber(prefix + "-rvdw", "LJ cutoff (nm)", values.rvdw, 0.1, 5, 0.01, "narrow");
   html += paramNumber(prefix + "-rcoulomb", "PME real cutoff (nm)", values.rcoulomb, 0.1, 5, 0.01, "narrow");
   html += paramNumber(prefix + "-fourierspacing", "PME spacing (nm)", values.fourierspacing, 0.01, 1, 0.01, "narrow");
   html += paramSelect(prefix + "-dispcorr", "Dispersion correction", [["EnerPres","Energy + pressure"],["Ener","Energy"],["no","None"]], values.dispcorr);
   return html + '</div>';
+}
+
+function xtcSummary(stage, repeats) {
+  if (stage.enabled === false) return 'XTC disabled';
+  let steps = stage.nsteps, interval = stage.nstxout_compressed;
+  try {
+    for (const [key,value] of Object.entries(parseMdpOverrides(stage.mdp_overrides_text || '', 'Production'))) {
+      const k = key.toLowerCase().replace(/_/g, '-');
+      if (k === 'nstxout-compressed') interval = Number(value.split(';')[0]);
+      if (k === 'nsteps') steps = Number(value.split(';')[0]);
+    }
+  } catch (_) { return 'Check overrides'; }
+  if (!Number.isInteger(interval) || interval < 0 || !Number.isInteger(steps) || steps < 1) return 'Check XTC settings';
+  return interval === 0 ? 'XTC disabled' : (Math.floor(steps/interval)*repeats).toLocaleString() + ' frames (XTC intervals)';
 }
 
 function renderSimStages() {
@@ -193,13 +208,13 @@ function renderSimStages() {
   html += '<span class="param-item"><label for="sim-hw-omp">OpenMP threads/rank</label><output id="sim-hw-omp">' + ompThreads + '</output></span>';
   html += paramSelect("sim-hw-pin", "Thread pinning", [["auto","Automatic"],["on","On"],["off","Off"]], _simHardware.pin);
   html += '</div><div class="param-row">';
-  html += '<span class="param-item"><span class="param-label">GPU execution</span><label class="hint" for="sim-hw-use-gpu"><input type="checkbox" id="sim-hw-use-gpu"' + (_simHardware.use_gpu ? ' checked' : '') + '> Enable GPU IDs</label></span>';
+  html += '<span class="param-item"><span class="param-label">GPU execution</span><label class="hint" for="sim-hw-use-gpu"><input type="checkbox" id="sim-hw-use-gpu"' + (_simHardware.use_gpu ? ' checked' : '') + '> Use GPU</label></span>';
   html += paramNumber("sim-hw-gpu-count", "GPU count", _simHardware.gpu_count, 1, 256, 1, "narrow");
   html += paramText("sim-hw-gpu-ids", "Logical GPU IDs", _simHardware.gpu_ids, "narrow");
   html += paramText("sim-hw-gmx", "GROMACS command", _simHardware.gmx_command, "wide");
   html += paramSelect("sim-hw-launcher", "External MPI launcher", [["mpirun","mpirun"],["mpiexec","mpiexec"],["srun","Slurm srun"]], _simHardware.mpi_launcher);
   html += '</div>';
-  html += '<p class="hint">Total CPU threads must be exactly divisible by MPI ranks. For external MPI use an MPI-enabled GROMACS executable, usually gmx_mpi. GPU count must equal the number of unique logical GPU IDs and cannot exceed MPI ranks. GROMACS retains automatic task placement across the selected devices.</p>';
+  html += '<p class="hint">Total CPU threads must be exactly divisible by MPI ranks. For external MPI use an MPI-enabled GROMACS executable, usually gmx_mpi. Single simulations use the selected GPU count and IDs. Independent replicas detect available GPUs on the compute node.</p>';
   html += '</div></div>';
 
   // ---- Energy Minimization ----
@@ -213,17 +228,17 @@ function renderSimStages() {
   html += '<div class="sim-stage-body" data-stage="em" id="sim-stage-em-body">';
   html += '<div class="param-row">';
   html += paramSelect("em-integrator", "Method", [["steep","Steepest Descent"],["cg","Conjugate Gradient"]], _DEFAULT_EM.integrator || "steep");
-  html += paramNumber("em-nsteps", "Max Steps", _DEFAULT_EM.nsteps, 100, 100000, 1000, "wide");
-  html += paramNumber("em-emtol", "Force Tolerance (kJ/mol/nm)", _DEFAULT_EM.emtol, 10, 10000, 100, "wide");
-  html += paramNumber("em-emstep", "Step size (nm)", _DEFAULT_EM.emstep, 0.0001, 1, 0.001, "narrow");
+  html += paramNumber("em-nsteps", "Max Steps", _DEFAULT_EM.nsteps, 100, 100000, 1, "wide");
+  html += paramNumber("em-emtol", "Force Tolerance (kJ/mol/nm)", _DEFAULT_EM.emtol, 10, 10000, "any", "wide");
+  html += paramNumber("em-emstep", "Step size (nm)", _DEFAULT_EM.emstep, 0.0001, 1, "any", "narrow");
   html += paramNumber("em-nstlist", "nstlist", _DEFAULT_EM.nstlist, 1, 100, 1, "narrow");
   html += paramSelect("em-constraints", "Constraints", [["none","None"],["h-bonds","H-bonds"],["all-bonds","All bonds"],["h-angles","H + angles"],["all-angles","All angles"]], _DEFAULT_EM.constraints);
   html += '</div>';
   html += '<div class="param-row">';
-  html += paramNumber("em-bb", "BB restraint", _DEFAULT_EM.bb, 0, 10000, 50, "narrow");
-  html += paramNumber("em-sc", "SC restraint", _DEFAULT_EM.sc, 0, 10000, 50, "narrow");
-  html += paramNumber("em-lipid", "Lipid restraint", _DEFAULT_EM.lipid, 0, 10000, 50, "narrow");
-  html += paramNumber("em-dih", "DIH restraint", _DEFAULT_EM.dih, 0, 10000, 50, "narrow");
+  html += paramNumber("em-bb", "BB restraint", _DEFAULT_EM.bb, 0, 10000, "any", "narrow");
+  html += paramNumber("em-sc", "SC restraint", _DEFAULT_EM.sc, 0, 10000, "any", "narrow");
+  html += paramNumber("em-lipid", "Lipid restraint", _DEFAULT_EM.lipid, 0, 10000, "any", "narrow");
+  html += paramNumber("em-dih", "DIH restraint", _DEFAULT_EM.dih, 0, 10000, "any", "narrow");
   html += '</div>';
   html += renderNonbondFields("em", _DEFAULT_EM, false);
   html += paramTextarea("em-mdp-overrides", "Minimization overrides", _DEFAULT_EM.mdp_overrides_text,
@@ -255,18 +270,18 @@ function renderSimStages() {
 
     // Row 1: Basic
     html += '<div class="param-row">';
-    html += paramNumber("eq-dt-" + i, "Timestep (fs)", st.dt, 0.5, st.constraints === "none" ? 1.0 : 2.0, 0.5, "narrow");
-    html += paramNumber("eq-nsteps-" + i, "Steps", st.nsteps, 1000, 10000000, 1000, "wide");
+    html += paramNumber("eq-dt-" + i, "Timestep (fs)", st.dt, 0.5, st.constraints === "none" ? 1.0 : 2.0, "any", "narrow");
+    html += paramNumber("eq-nsteps-" + i, "Steps", st.nsteps, 1000, 10000000, 1, "wide");
     html += paramNumber("eq-gen-seed-" + i, "Velocity seed (if first)", st.gen_seed, -1, 2147483647, 1, "wide");
     html += '<span class="hint" style="align-self:flex-end;margin-bottom:2px;" id="eq-time-' + i + '">' + timeNs.toFixed(1) + ' ns</span>';
     html += '</div>';
 
     // Row 2: Restraints
     html += '<div class="param-row">';
-    html += paramNumber("eq-bb-" + i, "BB (kJ/mol/nm²)", st.bb, 0, 10000, 50, "narrow");
-    html += paramNumber("eq-sc-" + i, "SC", st.sc, 0, 10000, 50, "narrow");
-    html += paramNumber("eq-lipid-" + i, "Lipid", st.lipid, 0, 10000, 50, "narrow");
-    html += paramNumber("eq-dih-" + i, "DIH", st.dih, 0, 10000, 50, "narrow");
+    html += paramNumber("eq-bb-" + i, "BB (kJ/mol/nm²)", st.bb, 0, 10000, "any", "narrow");
+    html += paramNumber("eq-sc-" + i, "SC", st.sc, 0, 10000, "any", "narrow");
+    html += paramNumber("eq-lipid-" + i, "Lipid", st.lipid, 0, 10000, "any", "narrow");
+    html += paramNumber("eq-dih-" + i, "DIH", st.dih, 0, 10000, "any", "narrow");
     html += '</div>';
 
     // Row 3: Thermostat + COM removal
@@ -274,7 +289,7 @@ function renderSimStages() {
     html += paramSelect("eq-ensemble-" + i, "Ensemble", [["nvt","NVT"],["npt","NPT"]], st.ensemble);
     html += paramSelect("eq-tcoupl-" + i, "T-coupl", [["v-rescale","V-rescale"],["nose-hoover","Nose-Hoover"],["berendsen","Berendsen"]], st.tcoupl);
     html += paramText("eq-tau-t-" + i, "τ_t", st.tau_t, "narrow");
-    html += paramNumber("eq-temperature-" + i, "Ref T (K)", st.temperature, 1, 1000, 1, "narrow");
+    html += paramNumber("eq-temperature-" + i, "Ref T (K)", st.temperature, 1, 1000, "any", "narrow");
     html += paramSelect("eq-comm-mode-" + i, "COM removal", [["linear","Linear translation"],["angular","Angular"],["none","Disabled"]], st.comm_mode);
     html += paramSelect("eq-comm-grps-" + i, "COM group(s)", commGroupOptions(), st.comm_grps);
     html += paramNumber("eq-nstcomm-" + i, "COM interval", st.nstcomm, 0, 1000000, 1, "wide");
@@ -293,13 +308,13 @@ function renderSimStages() {
     }
 
     html += '<div class="param-row">';
-    html += paramNumber("eq-nstxout-compressed-" + i, "XTC interval", st.nstxout_compressed, 0, 100000000, 100, "wide");
-    html += paramNumber("eq-nstxout-" + i, "Full coord interval", st.nstxout, 0, 100000000, 100, "wide");
-    html += paramNumber("eq-nstvout-" + i, "Velocity interval", st.nstvout, 0, 100000000, 100, "wide");
-    html += paramNumber("eq-nstfout-" + i, "Force interval", st.nstfout, 0, 100000000, 100, "wide");
+    html += paramNumber("eq-nstxout-compressed-" + i, "XTC interval", st.nstxout_compressed, 0, 100000000, 1, "wide");
+    html += paramNumber("eq-nstxout-" + i, "Full coord interval", st.nstxout, 0, 100000000, 1, "wide");
+    html += paramNumber("eq-nstvout-" + i, "Velocity interval", st.nstvout, 0, 100000000, 1, "wide");
+    html += paramNumber("eq-nstfout-" + i, "Force interval", st.nstfout, 0, 100000000, 1, "wide");
     html += paramNumber("eq-nstcalcenergy-" + i, "Energy calc", st.nstcalcenergy, 1, 100000000, 1, "wide");
-    html += paramNumber("eq-nstenergy-" + i, "Energy output", st.nstenergy, 0, 100000000, 100, "wide");
-    html += paramNumber("eq-nstlog-" + i, "Log interval", st.nstlog, 0, 100000000, 100, "wide");
+    html += paramNumber("eq-nstenergy-" + i, "Energy output", st.nstenergy, 0, 100000000, 1, "wide");
+    html += paramNumber("eq-nstlog-" + i, "Log interval", st.nstlog, 0, 100000000, 1, "wide");
     html += '</div>';
     html += renderNonbondFields("eq-" + i, st, true);
     html += paramTextarea("eq-mdp-overrides-" + i, "Stage-specific advanced overrides", st.mdp_overrides_text || "",
@@ -314,29 +329,29 @@ function renderSimStages() {
     var repeats = Math.max(1, pr.repeat || 1);
     var segmentNs = pr.nsteps * pr.dt / 1000000;
     var timeNs = segmentNs * repeats;
-    var frames = Math.floor(pr.nsteps / Math.max(pr.nstxout_compressed || 1, 1)) * repeats;
+    var frames = xtcSummary(pr, repeats);
     html += '<div class="sim-stage-card" data-run-card="prod' + pi + '" style="border-color:#6366f1;opacity:' + (productionEnabled ? '1' : '0.55') + ';">';
     html += '<div class="sim-stage-header open" data-stage="prod' + pi + '"><button type="button" class="sim-stage-toggle" aria-expanded="true" aria-controls="sim-stage-prod-' + pi + '-body">';
     html += '<span class="sim-stage-icon" style="color:#6366f1;">&#9679;</span>';
     html += '<span class="sim-stage-title" style="color:#6366f1;">Production' + (_prodIters.length > 1 ? ' #' + (pi+1) : '') + '</span>';
-    html += '<span class="sim-stage-summary">' + repeats + ' segment' + (repeats === 1 ? '' : 's') + ' × ' + segmentNs.toFixed(1) + ' ns = ' + timeNs.toFixed(1) + ' ns &nbsp;|&nbsp; ' + frames.toLocaleString() + ' frames</span></button>';
+    html += '<span class="sim-stage-summary">' + repeats + ' segment' + (repeats === 1 ? '' : 's') + ' × ' + segmentNs.toFixed(1) + ' ns = ' + timeNs.toFixed(1) + ' ns &nbsp;|&nbsp; ' + frames + '</span></button>';
     html += stageEnabledControl("prod-enabled-" + pi, productionEnabled);
     html += '</div>';
     html += '<div class="sim-stage-body open" data-stage="prod' + pi + '" id="sim-stage-prod-' + pi + '-body">';
 
     html += '<div class="param-row">';
-    html += paramNumber("prod-dt-" + pi, "Timestep (fs)", pr.dt, 0.5, pr.constraints === "none" ? 1.0 : 2.0, 0.5, "narrow");
-    html += paramNumber("prod-nsteps-" + pi, "Steps per segment", pr.nsteps, 10000, 500000000, 10000, "wide");
+    html += paramNumber("prod-dt-" + pi, "Timestep (fs)", pr.dt, 0.5, pr.constraints === "none" ? 1.0 : 2.0, "any", "narrow");
+    html += paramNumber("prod-nsteps-" + pi, "Steps per segment", pr.nsteps, 10000, 500000000, 1, "wide");
     html += paramNumber("prod-repeat-" + pi, "Segments", repeats, 1, 100, 1, "narrow");
     html += '<span class="hint" style="align-self:flex-end;margin-bottom:2px;" id="prod-time-' + pi + '">' + timeNs.toFixed(1) + ' ns total</span>';
     html += '</div>';
 
     html += '<div class="param-row">';
-    html += paramNumber("prod-nstxout-compressed-" + pi, "XTC interval", pr.nstxout_compressed, 0, 100000000, 100, "wide");
-    html += '<span class="hint" style="align-self:flex-end;margin-bottom:2px;" id="prod-frames-' + pi + '">' + frames.toLocaleString() + ' frames</span>';
+    html += paramNumber("prod-nstxout-compressed-" + pi, "XTC interval", pr.nstxout_compressed, 0, 100000000, 1, "wide");
+    html += '<span class="hint" style="align-self:flex-end;margin-bottom:2px;" id="prod-frames-' + pi + '">' + frames + '</span>';
     html += paramSelect("prod-tcoupl-" + pi, "T-coupl", [["v-rescale","V-rescale"],["nose-hoover","Nose-Hoover"]], pr.tcoupl);
     html += paramText("prod-tau-t-" + pi, "τ_t", pr.tau_t, "narrow");
-    html += paramNumber("prod-temperature-" + pi, "Ref T (K)", pr.temperature, 1, 1000, 1, "narrow");
+    html += paramNumber("prod-temperature-" + pi, "Ref T (K)", pr.temperature, 1, 1000, "any", "narrow");
     html += paramSelect("prod-constraints-" + pi, "Constraints", [["none","None"],["h-bonds","H-bonds"],["all-bonds","All bonds"],["h-angles","H + angles"],["all-angles","All angles"]], pr.constraints);
     html += '</div>';
 
@@ -352,12 +367,12 @@ function renderSimStages() {
     html += '</div>';
 
     html += '<div class="param-row">';
-    html += paramNumber("prod-nstxout-" + pi, "Full coord interval", pr.nstxout, 0, 100000000, 100, "wide");
-    html += paramNumber("prod-nstvout-" + pi, "Velocity interval", pr.nstvout, 0, 100000000, 100, "wide");
-    html += paramNumber("prod-nstfout-" + pi, "Force interval", pr.nstfout, 0, 100000000, 100, "wide");
+    html += paramNumber("prod-nstxout-" + pi, "Full coord interval", pr.nstxout, 0, 100000000, 1, "wide");
+    html += paramNumber("prod-nstvout-" + pi, "Velocity interval", pr.nstvout, 0, 100000000, 1, "wide");
+    html += paramNumber("prod-nstfout-" + pi, "Force interval", pr.nstfout, 0, 100000000, 1, "wide");
     html += paramNumber("prod-nstcalcenergy-" + pi, "Energy calc", pr.nstcalcenergy, 1, 100000000, 1, "wide");
-    html += paramNumber("prod-nstenergy-" + pi, "Energy output", pr.nstenergy, 0, 100000000, 100, "wide");
-    html += paramNumber("prod-nstlog-" + pi, "Log interval", pr.nstlog, 0, 100000000, 100, "wide");
+    html += paramNumber("prod-nstenergy-" + pi, "Energy output", pr.nstenergy, 0, 100000000, 1, "wide");
+    html += paramNumber("prod-nstlog-" + pi, "Log interval", pr.nstlog, 0, 100000000, 1, "wide");
     html += '</div>';
     html += renderNonbondFields("prod-" + pi, pr, true);
     html += paramTextarea("prod-mdp-overrides-" + pi, "Iteration-specific advanced overrides", pr.mdp_overrides_text || "",
@@ -371,6 +386,12 @@ function renderSimStages() {
   html += '<p class="hint">Segments run strictly in sequence. Each segment receives the previous segment checkpoint and writes a separate MDP/output prefix for safe restart.</p>';
 
   container.innerHTML = html;
+  if (typeof updateIonSchedule === 'function') {
+    updateIonSchedule();
+    container.querySelectorAll('[id^="eq-enabled-"]').forEach(el =>
+      el.addEventListener('change', updateIonSchedule));
+  }
+  syncReplicaOptions();
 
   // Wire iteration button
   var addBtn = document.getElementById("add-prod-iter-btn");
@@ -381,7 +402,7 @@ function renderSimStages() {
       added.enabled = true;
       added.repeat = 1;
       _prodIters.push(added);
-      renderSimStages();
+      rerenderStageLayout();
     });
   }
 
@@ -392,9 +413,10 @@ function renderSimStages() {
 
 function paramNumber(id, label, value, min, max, step, cls) {
   var limitsId = id + '-limits';
+  const stride = step === 'any' ? '' : '; step ' + step;
   return '<span class="param-item"><label for="' + id + '">' + escapeHtml(label) + '</label>' +
     '<input type="number" id="' + id + '" value="' + escapeHtml(value) + '" min="' + min + '" max="' + max + '" step="' + step + '" class="' + (cls||'') + '" aria-describedby="' + limitsId + '">' +
-    '<span class="sr-only" id="' + limitsId + '">Allowed range ' + min + ' to ' + max + '; step ' + step + '.</span></span>';
+    '<span class="sr-only" id="' + limitsId + '">Allowed range ' + min + ' to ' + max + stride + '.</span></span>';
 }
 
 function paramText(id, label, value, cls) {
@@ -447,6 +469,17 @@ document.addEventListener('click', function(event) {
   if (toggle) toggleStageCard(toggle);
 });
 
+function rerenderStageLayout() {
+  const drafts = [...document.querySelectorAll('#simparams-stages input:not([type="checkbox"])')]
+    .map(field => [field.id, field.value]);
+  renderSimStages();
+  for (const [id, value] of drafts) {
+    const field = document.getElementById(id);
+    if (field) field.value = value;
+  }
+  syncAtomisticTimestepBounds();
+}
+
 function wireStageInputs() {
   // Collect all number/text inputs in the simparams panel
   var container = document.getElementById("simparams-stages");
@@ -456,7 +489,7 @@ function wireStageInputs() {
     el.addEventListener("change", function() {
       readStageParams();
       updateAllTimeDisplays();
-      if (el.id.indexOf("eq-ensemble-") === 0) renderSimStages();
+      if (el.id.indexOf("eq-ensemble-") === 0) rerenderStageLayout();
       if (el.id.indexOf("eq-constraints-") === 0 ||
           el.id.indexOf("prod-constraints-") === 0) syncAtomisticTimestepBounds();
     });
@@ -478,7 +511,7 @@ function syncAtomisticTimestepBounds() {
         : "The selected constraints support at most " + maximum.toFixed(1) + " fs."
     );
     var limits = document.getElementById(timestep.id + "-limits");
-    if (limits) limits.textContent = "Allowed range 0.5 to " + maximum + "; step 0.5.";
+    if (limits) limits.textContent = "Allowed range 0.5 to " + maximum + ".";
   }
   _simStages.forEach(function(_stage, index) { apply("eq", index); });
   _prodIters.forEach(function(_stage, index) { apply("prod", index); });
@@ -499,7 +532,7 @@ function readStageParams() {
     }
     target.rlist = numberValue(prefix + "-rlist", target.rlist);
     target.vdw_modifier = getVal(prefix + "-vdw-modifier") || target.vdw_modifier;
-    target.rvdw_switch = numberValue(prefix + "-rvdw-switch", target.rvdw_switch);
+    target.rvdw_switch = numberValue(prefix + "-rvdw-switch", null);
     target.rvdw = numberValue(prefix + "-rvdw", target.rvdw);
     target.rcoulomb = numberValue(prefix + "-rcoulomb", target.rcoulomb);
     target.fourierspacing = numberValue(prefix + "-fourierspacing", target.fourierspacing);
@@ -609,7 +642,8 @@ function parseMdpOverrides(text, label) {
     if (!line || line.charAt(0) === ";" || line.charAt(0) === "#") return;
     var match = line.match(/^([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(\S(?:.*\S)?)$/);
     if (!match) throw new Error(label + ", line " + (index + 1) + ": expected key = value");
-    if (Object.prototype.hasOwnProperty.call(result, match[1])) {
+    const normalized = match[1].toLowerCase().replace(/_/g, '-');
+    if (Object.keys(result).some(k => k.toLowerCase().replace(/_/g,'-') === normalized)) {
       throw new Error(label + ": duplicate key " + match[1]);
     }
     result[match[1]] = match[2];
@@ -617,7 +651,59 @@ function parseMdpOverrides(text, label) {
   return result;
 }
 
+function simulationStageDisabled(field) {
+  const toggle = field.closest('.sim-stage-card')?.querySelector('.stage-enabled input');
+  return toggle?.checked === false;
+}
+
+function invalidSimulationField(field, reason) {
+  const card = field.closest('.sim-stage-card');
+  const body = card.querySelector('.sim-stage-body');
+  if (!body.classList.contains('open')) toggleStageCard(card.querySelector('.sim-stage-toggle'));
+  field.focus();
+  const stage = card.querySelector('.sim-stage-title').textContent;
+  const label = field.labels?.[0]?.textContent || field.id;
+  throw new Error(stage + ' — ' + label + ': ' + reason);
+}
+
+function simulationNumber(field) {
+  const number = field.valueAsNumber;
+  if (!Number.isFinite(number)) invalidSimulationField(field, 'Enter a finite number.');
+  if (field.step === '1' && !Number.isInteger(number)) {
+    invalidSimulationField(field, 'Enter a whole number.');
+  }
+  if (!field.validity.valid) invalidSimulationField(field, field.validationMessage);
+  return number;
+}
+
+// Live summaries can temporarily use the last parsed number while typing.
+// Submission always validates the actual controls, including collapsed cards.
+function validateAtomisticFields(hardware) {
+  for (const field of document.querySelectorAll('#simparams-stages input')) {
+    if (field.id.startsWith('sim-hw-') !== hardware || field.disabled ||
+        field.type === 'checkbox' || simulationStageDisabled(field)) continue;
+    if (hardware && field.id.startsWith('sim-hw-gpu-') &&
+        (!document.getElementById('sim-hw-use-gpu').checked || replicasEnabled())) continue;
+    if (field.type === 'number') {
+      if (field.id.endsWith('-rvdw-switch') && !field.value && !field.validity.badInput) {
+        const modifier = getVal(field.id.replace(/rvdw-switch$/, 'vdw-modifier'));
+        if (!['Force-switch', 'Potential-switch'].includes(modifier)) continue;
+      }
+      simulationNumber(field);
+    } else if (!field.value.trim()) {
+      invalidSimulationField(field, 'Enter a value.');
+    } else if (!hardware) {
+      const number = Number(field.value);
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(field.value.trim()) ||
+          !Number.isFinite(number)) invalidSimulationField(field, 'Enter a finite number.');
+      if (!field.id.includes('-ref-p-') && number <= 0) invalidSimulationField(field, 'Enter a positive number.');
+    }
+  }
+}
+
 function collectSimulationParams() {
+  syncAtomisticTimestepBounds();
+  validateAtomisticFields(false);
   readStageParams();
   var eq = _simStages.map(function(stage, index) {
     var copy = Object.assign({}, stage);
@@ -681,6 +767,7 @@ function collectSimulationParams() {
 }
 
 function collectExecutionHardware() {
+  validateAtomisticFields(true);
   readStageParams();
   if (!Number.isInteger(_simHardware.cpu_threads) || _simHardware.cpu_threads < 1) {
     throw new Error("Total CPU threads must be a positive integer.");
@@ -689,11 +776,12 @@ function collectExecutionHardware() {
       _simHardware.cpu_threads % _simHardware.mpi_ranks !== 0) {
     throw new Error("MPI ranks must be a positive exact divisor of total CPU threads.");
   }
-  if (_simHardware.use_gpu &&
+  var manualGpu = _simHardware.use_gpu && !replicasEnabled();
+  if (manualGpu &&
       !/^[0-9]+(,[0-9]+)*$/.test(String(_simHardware.gpu_ids).trim())) {
     throw new Error("GPU IDs must be comma-separated logical integers, for example 0 or 0,1.");
   }
-  if (_simHardware.use_gpu) {
+  if (manualGpu) {
     var gpuIds = String(_simHardware.gpu_ids).trim().split(",");
     if (!Number.isInteger(_simHardware.gpu_count) || _simHardware.gpu_count < 1 ||
         _simHardware.gpu_count !== gpuIds.length) {
@@ -702,7 +790,7 @@ function collectExecutionHardware() {
     if (new Set(gpuIds).size !== gpuIds.length) {
       throw new Error("GPU IDs must be unique.");
     }
-    if (_simHardware.gpu_count > _simHardware.mpi_ranks) {
+    if (!replicasEnabled() && _simHardware.gpu_count > _simHardware.mpi_ranks) {
       throw new Error("MPI ranks must be at least the selected GPU count.");
     }
   }
@@ -714,8 +802,8 @@ function collectExecutionHardware() {
     cpu_threads: _simHardware.cpu_threads,
     mpi_ranks: _simHardware.mpi_ranks,
     use_gpu: _simHardware.use_gpu,
-    gpu_count: _simHardware.use_gpu ? _simHardware.gpu_count : 0,
-    gpu_ids: _simHardware.use_gpu ? String(_simHardware.gpu_ids).trim() : "",
+    gpu_count: manualGpu ? _simHardware.gpu_count : 0,
+    gpu_ids: manualGpu ? String(_simHardware.gpu_ids).trim() : "",
     gmx_command: String(_simHardware.gmx_command).trim(),
     mpi_launcher: _simHardware.mpi_launcher,
     pin: _simHardware.pin
@@ -749,18 +837,18 @@ function updateAllTimeDisplays() {
     var repeats = Math.max(1, pr.repeat || 1);
     var segmentNs = pr.nsteps * pr.dt / 1000000;
     var ns = segmentNs * repeats;
-    var frames = Math.floor(pr.nsteps / Math.max(pr.nstxout_compressed || 1, 1)) * repeats;
+    var frames = xtcSummary(pr, repeats);
     var timeEl = document.getElementById("prod-time-" + p);
     var frameEl = document.getElementById("prod-frames-" + p);
     if (timeEl) timeEl.textContent = ns.toFixed(1) + " ns total";
-    if (frameEl) frameEl.textContent = frames.toLocaleString() + " frames";
+    if (frameEl) frameEl.textContent = frames;
     // Update header
     var card = document.querySelector('[data-stage="prod' + p + '"]');
     if (card && card.classList.contains("sim-stage-header")) {
       var productionCard = card.closest(".sim-stage-card");
       if (productionCard) productionCard.style.opacity = pr.enabled === false ? "0.55" : "1";
       var summary = card.querySelector(".sim-stage-summary");
-      if (summary) summary.textContent = (pr.enabled === false ? "SKIPPED | " : "") + repeats + " segment" + (repeats === 1 ? "" : "s") + " × " + segmentNs.toFixed(1) + " ns = " + ns.toFixed(1) + " ns  |  " + frames.toLocaleString() + " frames";
+      if (summary) summary.textContent = (pr.enabled === false ? "SKIPPED | " : "") + repeats + " segment" + (repeats === 1 ? "" : "s") + " × " + segmentNs.toFixed(1) + " ns = " + ns.toFixed(1) + " ns  |  " + frames;
     }
   }
 }

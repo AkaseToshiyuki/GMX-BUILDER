@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 GIB = 1024**3
+# Seven 32-hex task IDs and separators fit the Linux 255-byte xattr name limit.
+USAGE_XATTR = "user.gmxbuilder.usage."
+USAGE_BATCH = 7
 
 
 def positive_number(name: str, default: float) -> float:

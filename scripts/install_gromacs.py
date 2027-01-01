@@ -9,6 +9,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,36 @@ def _fetch_verified(url: str, path: Path, expected: str) -> None:
     _download.download_verified(url, path, expected, opener=urllib.request.urlopen)
 
 
+def gpu_build_options(force_cpu: bool) -> tuple[str, list[str]]:
+    """Choose the native backend and retain an explicit HIP target in the install identity."""
+    choice = os.environ.get("GMXBUILDER_GROMACS_GPU_BACKEND", "auto").upper()
+    if choice not in {"AUTO", "OFF", "CUDA", "HIP"}:
+        raise ValueError("GMXBUILDER_GROMACS_GPU_BACKEND must be auto, OFF, CUDA or HIP")
+    if force_cpu or choice == "OFF":
+        return "OFF", []
+    if choice == "CUDA" or (choice == "AUTO" and shutil.which("nvcc")):
+        return "CUDA", []
+    rocm = Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
+    compiler = rocm / "bin/amdclang++"
+    if not os.access(compiler, os.X_OK):
+        found = shutil.which("amdclang++")
+        if not found:
+            if choice == "HIP":
+                raise RuntimeError(
+                    "HIP builds need the ROCm toolkit with amdclang++ (set ROCM_PATH)"
+                )
+            return "OFF", []
+        compiler = Path(found)
+        rocm = compiler.parent.parent
+    flags = [f"-DCMAKE_HIP_COMPILER={compiler}", f"-DCMAKE_PREFIX_PATH={rocm}"]
+    arch = os.environ.get("GMXBUILDER_HIP_TARGET_ARCH", "")
+    if arch:
+        if not re.fullmatch(r"gfx[0-9a-f]+(?:,gfx[0-9a-f]+)*", arch):
+            raise ValueError("Expected comma-separated AMD gfx architectures")
+        flags.append(f"-DGMX_HIP_TARGET_ARCH={arch}")
+    return "HIP", flags
+
+
 def install(target_root: Path, cache_root: Path, jobs: int, force_cpu: bool) -> Path:
     import fcntl
 
@@ -84,15 +115,20 @@ def install(target_root: Path, cache_root: Path, jobs: int, force_cpu: bool) -> 
 def _install_locked(target_root: Path, cache_root: Path, jobs: int, force_cpu: bool) -> Path:
     alias = target_root / f"gromacs-{VERSION}"
     executable = alias / "bin/gmx"
-    cuda = not force_cpu and shutil.which("nvcc") is not None
+    backend, gpu_flags = gpu_build_options(force_cpu)
     expected = {
         "version": VERSION,
         "source_sha256": SOURCE_SHA256,
         "fftw_sha256": FFTW_SHA256,
-        "cuda": cuda,
+        "cuda": backend == "CUDA",
+        "gpu_backend": backend,
+        "gpu_flags": gpu_flags,
     }
     try:
         manifest = json.loads((alias / "gmxbuilder-install.json").read_text())
+        # Previous installers recorded CUDA vs CPU as a boolean.
+        manifest.setdefault("gpu_backend", "CUDA" if manifest.get("cuda") else "OFF")
+        manifest.setdefault("gpu_flags", [])
         if all(manifest.get(k) == v for k, v in expected.items()) and (
             executable.is_file()
             and os.access(executable, os.X_OK)
@@ -131,7 +167,8 @@ def _install_locked(target_root: Path, cache_root: Path, jobs: int, force_cpu: b
             "-DGMX_MPI=OFF",
             "-DGMX_THREAD_MPI=ON",
             "-DGMX_OPENMP=ON",
-            f"-DGMX_GPU={'CUDA' if cuda else 'OFF'}",
+            f"-DGMX_GPU={backend}",
+            *gpu_flags,
             "-DGMX_BUILD_TESTS=OFF",
         ]
         _run(configure)
@@ -141,12 +178,13 @@ def _install_locked(target_root: Path, cache_root: Path, jobs: int, force_cpu: b
     probe = subprocess.run([str(built), "--version"], capture_output=True, text=True, timeout=30)
     if probe.returncode or f"GROMACS version:    {VERSION}" not in probe.stdout:
         # Whitespace varies across builds; still require the exact version line.
-        import re
 
         if probe.returncode or not re.search(
             rf"GROMACS version:\s+{re.escape(VERSION)}(?:\s|$)", probe.stdout
         ):
             raise RuntimeError("New GROMACS executable failed its version check")
+    if backend == "HIP" and not re.search(r"^GPU support:\s*HIP\s*$", probe.stdout, re.MULTILINE):
+        raise RuntimeError("New GROMACS executable does not report the requested HIP backend")
     (prefix / "gmxbuilder-install.json").write_text(
         json.dumps(
             {
@@ -203,7 +241,7 @@ def main() -> int:
             args.jobs,
             args.force_cpu,
         )
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     print(executable)

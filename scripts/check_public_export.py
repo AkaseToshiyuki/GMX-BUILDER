@@ -115,11 +115,40 @@ PRIVATE_DOCUMENTS = {
 }
 
 
+_LOCAL_GUIDANCE = {
+    "agent.md",
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    "gemini.md",
+    "copilot-instructions.md",
+    ".cursorrules",
+}
+_LOCAL_DIRECTORIES = {".agents", ".claude", ".codex", ".cursor", ".ssh", ".vscode", ".idea"}
+
+
 def classify(path: str) -> str | None:
     """Return why *path* is private, or None when it may be published."""
-    if Path(path).name in {"AGENTS.md", "CLAUDE.md"} or path in PRIVATE_DOCUMENTS:
+    path = path.replace("\\", "/")
+    parts = Path(path.casefold()).parts
+    if not parts:
+        return "empty path"
+    name = parts[-1]
+    if (
+        name in _LOCAL_GUIDANCE
+        or _LOCAL_DIRECTORIES.intersection(parts)
+        or path in PRIVATE_DOCUMENTS
+    ):
         return "internal agent guidance, implementation plans or historical engineering records"
+    if (
+        name in {".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519"}
+        or (name.startswith(".env.") and name != ".env.example")
+        or name.endswith((".env", ".pem", ".key", ".p12", ".pfx"))
+    ):
+        return "local environment or credential file"
+    path = path.casefold()
     for prefix, reason in PRIVATE_PREFIXES:
+        prefix = prefix.casefold()
         if path == prefix.rstrip("/") or path.startswith(prefix):
             return reason
         base = prefix.rstrip("/")

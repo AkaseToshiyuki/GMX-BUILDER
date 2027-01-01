@@ -186,6 +186,37 @@ def test_lipid_without_force_field_parameters_fails_explicitly(tmp_path):
         TopologyWriter("charmm36m")._write_lipid_itp("20AHC", structure, tmp_path / "20AHC.itp")
 
 
+@pytest.mark.parametrize("lipid", ["POPC", "POPE"])
+@pytest.mark.parametrize(
+    "force_field",
+    [pytest.param(ff, marks=requires_forcefield(ff)) for ff in ("charmm36", "charmm36m")],
+)
+def test_glycerol_restraint_uses_exported_atom_order(tmp_path, force_field, lipid):
+    from gmxbuilder.modules.forcefield.lipid_policy import lipid_rtp_template
+
+    _, residue = lipid_rtp_template(lipid, force_field)
+    names = [atom[0] for atom in reversed(residue["atoms"])]
+    structure = Structure(
+        coordinates=np.zeros((len(names), 3)),
+        box_vectors=np.eye(3),
+        atom_names=names,
+        resnames=[lipid] * len(names),
+    )
+    path = tmp_path / f"{lipid}.itp"
+    writer = TopologyWriter(force_field, simulation_restraints=True)
+    writer._write_lipid_itp(lipid, structure, path)
+    block = path.read_text().split("#ifdef DIHRES\n[ dihedral_restraints ]\n")[1]
+    rows = [
+        line.split() for line in block.split("#endif")[0].splitlines() if not line.startswith(";")
+    ]
+    assert [([names[int(i) - 1] for i in row[:4]], row[4:]) for row in rows] == [
+        (["C1", "C3", "C2", "O21"], ["1", "-120.0", "2.5", "DIHRES_FC"]),
+        (["C28", "C29", "C210", "C211"], ["1", "0.0", "0.0", "DIHRES_FC"]),
+    ]
+    writer._write_lipid_itp(lipid, structure, path, apply_lipid_restraints=False)
+    assert "[ dihedral_restraints ]" not in path.read_text()
+
+
 def test_cross_chain_disulfide_merges_molecule_and_persists_explicit_bond(tmp_path):
     system = (
         StructureProcessor()

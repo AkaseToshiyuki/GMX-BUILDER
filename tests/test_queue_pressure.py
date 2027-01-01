@@ -7,6 +7,7 @@ import json
 import time
 
 import numpy as np
+import pytest
 from starlette.requests import Request
 
 from gmxbuilder.core.structure import Structure
@@ -64,8 +65,10 @@ def test_build_request_is_private_and_restart_loadable(tmp_path):
     assert path.stat().st_mode & 0o077 == 0
 
 
-def test_queue_status_has_task_id_and_start_estimate(monkeypatch):
-    task_id = "a" * 32
+def test_queue_status_has_task_id_and_start_estimate(tmp_path, monkeypatch):
+    manager = TaskManager(tmp_path / "tasks")
+    monkeypatch.setattr(server, "task_manager", manager)
+    task_id = manager.create_task()["task_id"]
     monkeypatch.setattr(server, "_MAX_CONCURRENT_BUILDS", 1)
     monkeypatch.setattr(server, "_build_queue", [(task_id, {})])
     monkeypatch.setattr(server, "_queue_enqueued_at", {task_id: time.time()})
@@ -120,7 +123,10 @@ def test_resume_selects_first_incomplete_visible_step(tmp_path, monkeypatch):
     assert task_id not in resumed["resume_url"]
 
 
-def test_queue_admission_persists_request_and_returns_restorable_task_id(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replicas", [False, True])
+def test_queue_admission_persists_request_and_returns_restorable_task_id(
+    tmp_path, monkeypatch, replicas
+):
     manager = TaskManager(tmp_path / "tasks")
     task = manager.create_task("pure")
     task_id = task["task_id"]
@@ -132,7 +138,8 @@ def test_queue_admission_persists_request_and_returns_restorable_task_id(tmp_pat
             "task_type_id": "pure-membrane",
         },
     )
-    _empty_system().save_checkpoint(manager.get_task_dir(task_id) / "steps" / "membrane")
+    step = "ions" if replicas else "membrane"
+    _empty_system().save_checkpoint(manager.get_task_dir(task_id) / "steps" / step)
     monkeypatch.setattr(server, "task_manager", manager)
     monkeypatch.setattr(server, "_build_semaphore", _NoSlotSemaphore())
     monkeypatch.setattr(server, "_build_queue", [])
@@ -146,16 +153,20 @@ def test_queue_admission_persists_request_and_returns_restorable_task_id(tmp_pat
         "task_type": "pure-membrane",
         "system_name": "queued",
         "modules": {
-            "solvation": {"enabled": False},
+            "solvation": {"enabled": replicas},
             "simparams": {},
-            "export": {"write_mdp": False},
+            "export": {"write_mdp": replicas},
         },
     }
 
+    if replicas:
+        payload["modules"]["export"]["replica_count"] = 101
+        assert asyncio.run(server.api_build(_json_request(payload))).status_code == 400
+        payload["modules"]["export"]["replica_count"] = 2
     unconfirmed = asyncio.run(server.api_build(_json_request(payload)))
     assert unconfirmed.status_code == 409
     assert manager.load_build_request(task_id) is None
-    _confirm_membrane(manager, task_id)
+    _confirm_membrane(manager, task_id, step)
     response = asyncio.run(server.api_build(_json_request(payload)))
     result = json.loads(response.body)
 
@@ -168,7 +179,7 @@ def test_queue_admission_persists_request_and_returns_restorable_task_id(tmp_pat
     assert saved_request["task_id"] == task_id
     assert saved_request["task_type"] == "pure-membrane"
     assert saved_request["system_name"] == "queued"
-    assert saved_request["source_step"] == "membrane"
+    assert saved_request["source_step"] == step
     assert saved_request["modules"]["simparams"]["schema_version"] == 2
     assert set(saved_request["modules"]["simparams"]) == {
         "schema_version",
@@ -177,6 +188,12 @@ def test_queue_admission_persists_request_and_returns_restorable_task_id(tmp_pat
         "prod_iters",
     }
     assert saved_request["modules"]["execution"]["cpu_threads"] >= 1
+    if replicas:
+        assert saved_request["modules"]["export"]["replica_count"] == 2
+        payload["modules"]["export"]["replica_count"] = 3
+        asyncio.run(server.api_build(_json_request(payload)))
+        assert manager.get_state(task_id)["replica_count"] == 2
+        assert manager.load_build_request(task_id)["modules"]["export"]["replica_count"] == 2
     assert manager.get_state(task_id)["build_status"]["status"] == "queued"
 
 
@@ -217,14 +234,98 @@ def test_full_queue_does_not_persist_an_unaccepted_build(tmp_path, monkeypatch):
     assert manager.load_build_request(task_id) is None
 
 
-def _confirm_membrane(manager, task_id):
+def _confirm_membrane(manager, task_id, step="membrane"):
     from gmxbuilder.web.server_parts.viewer_data import checkpoint_revision
 
-    directory = manager.get_task_dir(task_id) / "steps" / "membrane"
+    directory = manager.get_task_dir(task_id) / "steps" / step
     response = asyncio.run(
         server.api_confirm_final_review(
             task_id,
-            _json_request({"source_step": "membrane", "revision": checkpoint_revision(directory)}),
+            _json_request({"source_step": step, "revision": checkpoint_revision(directory)}),
         )
     )
     assert response["confirmed"] is True
+
+
+def test_expired_task_stops_serving_in_memory_results_before_cleanup(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+
+    from gmxbuilder.web import task_manager
+
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    deadline = created + timedelta(hours=24)
+
+    class Clock(datetime):
+        now_utc = deadline - timedelta(microseconds=1)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.now_utc.astimezone(tz)
+
+    monkeypatch.setenv("GMXBUILDER_TASK_TTL_HOURS", "24")
+    monkeypatch.setattr(task_manager, "datetime", Clock)
+    manager = TaskManager(tmp_path / "tasks")
+    task = manager.create_task()
+    task_id = task["task_id"]
+    task["created_at"] = created.isoformat()
+    manager._write_state(manager.get_task_dir(task_id), task)
+    monkeypatch.setattr(server, "task_manager", manager)
+    monkeypatch.setattr(
+        server, "_tasks", {task_id: {"status": "completed", "progress": 100, "result": {}}}
+    )
+    monkeypatch.setattr(server, "_build_logs", {task_id: ["test result"]})
+    client = TestClient(server.app)
+    paths = (
+        f"/api/status/{task_id}",
+        f"/api/build/{task_id}/log",
+        f"/api/build/{task_id}/queue-status",
+    )
+    for path in paths:
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+    Clock.now_utc = deadline
+    for path in paths:
+        response = client.get(path)
+        assert response.status_code == 404
+        assert response.headers["cache-control"] == "no-store"
+    assert manager.get_task_dir(task_id).is_dir()
+
+
+def test_managed_build_uses_admitted_thread_budget(monkeypatch):
+    from gmxbuilder.runtime.hardware import task_thread_scope
+
+    monkeypatch.setenv("GMXBUILDER_CPU_CORES", "48")
+    monkeypatch.setenv("GMXBUILDER_TASK_THREADS", "4")
+    monkeypatch.setenv("GMXBUILDER_RESOURCE_WORKER", "1")
+    assert server._build_thread_grant(1) == 4
+    with task_thread_scope(3):
+        assert server._build_thread_grant(1) == 3
+    monkeypatch.delenv("GMXBUILDER_RESOURCE_WORKER")
+    assert server._build_thread_grant(1) == 48
+
+
+def test_build_progress_crosses_worker_boundary_without_reusing_a_previous_run(
+    tmp_path, monkeypatch
+):
+    manager = TaskManager(tmp_path / "tasks")
+    monkeypatch.setattr(server, "task_manager", manager)
+    task_id = manager.create_task()["task_id"]
+    monkeypatch.setattr(server, "_tasks", {task_id: {"status": "running"}})
+    server._persist_build_status(task_id, "running", started_at="first", waited_seconds=4)
+    phase = "GROMACS preflight — 3/9 passed"
+    server._build_progress_sink(task_id, "first")(0.5, phase)
+    for local in (True, False):
+        if not local:
+            server._tasks.clear()
+        status = asyncio.run(server.api_build_queue_status(task_id))
+        assert status["phase"] == phase and status["progress"] == 57
+    assert status["waited_seconds"] == 4
+    server._persist_build_status(task_id, "running", started_at="next")
+    assert "phase" not in asyncio.run(server.api_build_queue_status(task_id))
+    (manager.get_task_dir(task_id) / ".build-progress.json").write_text("{")
+    assert asyncio.run(server.api_build_queue_status(task_id))["status"] == "running"
+    server._persist_build_status(task_id, "completed")
+    assert asyncio.run(server.api_build_queue_status(task_id))["status"] == "completed"

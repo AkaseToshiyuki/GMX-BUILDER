@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hydrate the release lipid archive without requiring Git LFS.
+"""Hydrate the lipid archive and Martini core parameters without requiring Git LFS.
 
 Public source archives and Git checkouts can contain a small Git LFS pointer.
 This bootstrap reads the release manifest, downloads the immutable-by-digest
@@ -124,6 +124,26 @@ def fetch(manifest_path: Path = DEFAULT_MANIFEST) -> str:
     expected_digest = str(manifest.get("archive_sha256", "")).strip().lower()
     expected_size = int(manifest.get("archive_bytes", -1))
     url = str(manifest.get("download_url", "")).strip()
+    return _hydrate(manifest_path.parent, archive_name, expected_digest, expected_size, url)
+
+
+def fetch_martini(directory: Path = ROOT / "src/gmxbuilder/data/martini3") -> str:
+    """Use the same digest that the runtime checks before a Martini build."""
+    name = "martini_v3.0.0.itp"
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    return _hydrate(
+        directory / "v3.0.0",
+        name,
+        manifest["files"][name],
+        16_030_960,
+        "https://media.githubusercontent.com/media/AkaseToshiyuki/GMX-BUILDER/main/"
+        f"src/gmxbuilder/data/martini3/v3.0.0/{name}",
+    )
+
+
+def _hydrate(
+    directory: Path, archive_name: str, expected_digest: str, expected_size: int, url: str
+) -> str:
     if not archive_name or Path(archive_name).name != archive_name:
         raise RuntimeError("invalid prebuilt-asset archive name")
     if expected_size <= 0:
@@ -134,7 +154,7 @@ def fetch(manifest_path: Path = DEFAULT_MANIFEST) -> str:
     if parsed.scheme != "https" or not parsed.netloc:
         raise RuntimeError("prebuilt-asset download URL must use HTTPS")
 
-    archive = manifest_path.parent / archive_name
+    archive = directory / archive_name
     if _is_payload(archive, expected_size=expected_size, expected_digest=expected_digest):
         return f"present: {archive_name}"
     if archive.is_file() and archive.stat().st_size > 1024:
@@ -185,6 +205,8 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     args = parser.parse_args()
     print(fetch(args.manifest.resolve()), flush=True)
+    if args.manifest.resolve() == DEFAULT_MANIFEST.resolve():
+        print(fetch_martini(), flush=True)
     return 0
 
 

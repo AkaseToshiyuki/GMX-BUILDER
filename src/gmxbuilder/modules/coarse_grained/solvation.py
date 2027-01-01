@@ -9,6 +9,8 @@ from gmxbuilder.modules.coarse_grained.assets import load_manifest
 from gmxbuilder.modules.coarse_grained.backend import build_with_coby, normalize_solvation
 from gmxbuilder.modules.coarse_grained.common import system_from_gro
 from gmxbuilder.modules.coarse_grained.workflow import CGWorkflowAdmission
+from gmxbuilder.modules.solvation.layer_padding import LAYER_KEYS
+from gmxbuilder.modules.solvation.membrane_exclusion import membrane_slab
 from gmxbuilder.pipeline.base import BaseModule, ModuleResult
 
 
@@ -23,6 +25,7 @@ class CGSolvationModule(CGWorkflowAdmission, BaseModule):
                 "include_solvent",
                 "salt_molarity",
                 "padding_nm",
+                *LAYER_KEYS,
                 "seed",
                 "_task_dir",
                 "_step_dir",
@@ -39,7 +42,8 @@ class CGSolvationModule(CGWorkflowAdmission, BaseModule):
             output.metadata["cg_dry_export"] = True
             return ModuleResult(True, output, ["Dry bilayer selected; water and ions are disabled"])
         environment = dict(output.metadata.get("cg_environment_config") or {})
-        padding = float(normalized["padding_nm"])
+        padding = float(normalized.get("padding_nm", 0))
+        split = "padding_lower_nm" in normalized
         protein_extent = environment.get("protein_extent_nm") or [0.0, 0.0, 0.0]
         if environment.get("environment") == "bilayer":
             interface_thickness = self._bilayer_interface_thickness(output)
@@ -51,6 +55,13 @@ class CGSolvationModule(CGWorkflowAdmission, BaseModule):
                 # its own periodic image along z.
                 float(protein_extent[2]) + 2.0 * abs(float(environment.get("z_offset", 0.0))) + 3.0,
             )
+            if split:
+                # COBY places the dry bilayer origin at half the dry box height.
+                lower, upper, height = membrane_slab(output)
+                bottom, upper_pad = (normalized[k] for k in LAYER_KEYS)
+                target = upper - lower + bottom + upper_pad
+                environment["box_z"] = target
+                environment["bilayer_shift_nm"] = bottom - lower + (height - target) / 2
             environment["headgroup_interface_thickness_nm"] = interface_thickness
         else:
             environment["box_xy"] = max(
@@ -74,7 +85,9 @@ class CGSolvationModule(CGWorkflowAdmission, BaseModule):
             [
                 "Added regular Martini water (W)",
                 (
-                    f"Applied {padding:.2f} nm padding from each bilayer interface"
+                    f"Applied lower {bottom:g} nm and upper {upper_pad:g} nm water layers"
+                    if split
+                    else f"Applied {padding:.2f} nm padding from each bilayer interface"
                     if environment.get("environment") == "bilayer"
                     else f"Applied {padding:.2f} nm padding on all protein sides"
                 ),

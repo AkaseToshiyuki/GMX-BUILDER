@@ -8,6 +8,16 @@
 // ---- Capture viewer metrics for comparison ----
 let _previewConfig = null;  // stored for inclusion in build payload
 
+// Hydration padding begins at the lipid surfaces. A tall protein already
+// consumes part of that water layer. A dry preview lacks measured surfaces.
+function _hydratedMembraneHeight(dh, padding, proteinHeight) {
+  const layers = separateLayers('box');
+  if (layers) padding = (layers.padding_upper_nm + layers.padding_lower_nm) / 2;
+  const span = Number(_membraneActualCounts?.lipid_z_span_nm);
+  if (Number.isFinite(span) && span > 0) return span + 2 * padding;
+  return Math.max(proteinHeight, dh * 1.8 + 2 * padding);
+}
+
 function _captureViewerMetrics() {
   var pdbContent = _orientedPdbContent || (state.pdbInfo && state.pdbInfo.pdb_content);
   if (!pdbContent) return null;
@@ -18,6 +28,7 @@ function _captureViewerMetrics() {
   var zMin = Infinity, zMax = -Infinity;
   var xMinCA = Infinity, xMaxCA = -Infinity, yMinCA = Infinity, yMaxCA = -Infinity;
   var zMinCA = Infinity, zMaxCA = -Infinity;
+  var caCount = 0, caX = 0, caY = 0, caZ = 0;
   var lines = pdbContent.split('\n');
   for (var li = 0; li < lines.length; li++) {
     var l = lines[li];
@@ -32,7 +43,8 @@ function _captureViewerMetrics() {
         if (py < yMin) yMin = py; if (py > yMax) yMax = py;
         if (pz < zMin) zMin = pz; if (pz > zMax) zMax = pz;
         // CA-only extent (for protein metrics comparison)
-        if (atomName === 'CA') {
+        if (atomName === 'CA' && l.substring(17,20).trim() !== 'CA') {
+          caCount++; caX += px; caY += py; caZ += pz;
           if (px < xMinCA) xMinCA = px; if (px > xMaxCA) xMaxCA = px;
           if (py < yMinCA) yMinCA = py; if (py > yMaxCA) yMaxCA = py;
           if (pz < zMinCA) zMinCA = pz; if (pz > zMaxCA) zMaxCA = pz;
@@ -49,9 +61,9 @@ function _captureViewerMetrics() {
   // Protein metrics use CA-only (robust against protonation/H changes)
   // Fall back to all-atom if no CA atoms found
   var useCA = isFinite(xMinCA);
-  var protComX = useCA ? (xMinCA + xMaxCA) / 2.0 : (xMin + xMax) / 2.0;
-  var protComY = useCA ? (yMinCA + yMaxCA) / 2.0 : (yMin + yMax) / 2.0;
-  var protComZ = useCA ? (zMinCA + zMaxCA) / 2.0 : (zMin + zMax) / 2.0;
+  var protComX = useCA ? caX / caCount : (xMin + xMax) / 2.0;
+  var protComY = useCA ? caY / caCount : (yMin + yMax) / 2.0;
+  var protComZ = useCA ? caZ / caCount : (zMin + zMax) / 2.0;
   var protExtX = useCA ? (xMaxCA - xMinCA) : (xMax - xMin);
   var protExtY = useCA ? (yMaxCA - yMinCA) : (yMax - yMin);
   var protExtZ = useCA ? (zMaxCA - zMinCA) : (zMax - zMin);
@@ -74,7 +86,8 @@ function _captureViewerMetrics() {
     boxXY = Math.max(protXY + 2 * zPad, 4.0);
     boxZ = Math.max(protZ, 6.0) + 2 * zPad;
   } else {
-    boxZ = Math.max(protZ, dhZ * 1.8) + 2 * zPad;
+    var centeredZ = isFinite(zMin) ? _membraneBoxHeight(zMin,zMax) : protZ;
+    boxZ = _hydratedMembraneHeight(dhZ, zPad, centeredZ);
   }
 
   // Membrane metrics
@@ -82,7 +95,7 @@ function _captureViewerMetrics() {
   if (!isSolvator) {
     var halfThick = dhZ * 0.5;
     membrane = {
-      midplane_z_nm: roundTo(_orientZOffset || 0, 3),
+      midplane_z_nm: 0,
       half_thickness_nm: roundTo(halfThick, 3),
     };
   }
@@ -218,16 +231,20 @@ async function renderSystemViewer() {
   var mPad = 2.0; if (mPadEl) { var mpv=parseFloat(mPadEl.value); if (!isNaN(mpv)) mPad=mpv; }
   var boxXY = Math.max(protXY + 2*mPad, 4.0);
   var zPad; { var zv=parseFloat(document.getElementById('box-padding')?.value); zPad=isNaN(zv)?2.0:zv; }
-  var protExtZ = _proteinExtent(pdbForVerify).z; var dhZ = (_dominantLipidDHH || 3.8); var boxZ = Math.max(protExtZ, dhZ * 1.8) + 2 * zPad;
+  var ext = _proteinExtent(pdbForVerify);
+  var dhZ = _dominantLipidDHH || 3.8;
+  var boxZ = _hydratedMembraneHeight(dhZ, zPad, ext.membraneZ);
   if (isSolvator) {
     boxXY = Math.max(protXY + 2*zPad, 4.0);
-    boxZ = Math.max(protExtZ, 6.0) + 2*zPad;
+    boxZ = Math.max(ext.z, 6.0) + 2*zPad;
   }
   var halfXY_A = (boxXY / 2.0) * 10.0;
   var halfZ_A = (boxZ / 2.0) * 10.0;
 
-  // Apply PPM tilt + z_offset to box corners
-  _drawTiltedBox(v, halfXY_A, halfZ_A, _orientZOffset * 10, _orientTilt, _orientPhi);
+  // The model is already in the checked laboratory frame.
+  const layers = separateLayers('box');
+  const shiftA = layers ? 5 * (layers.padding_upper_nm - layers.padding_lower_nm) : 0;
+  _drawTiltedBox(v, halfXY_A, halfZ_A, shiftA, 0, 0);
 
   // ---- 4. Ions (in water regions only — exclude membrane interior) ----
   if (!isSolvator) {
@@ -240,9 +257,9 @@ async function renderSystemViewer() {
     function _randomIonZ() {
       // Pick upper or lower water region
       if (Math.random() < 0.5) {
-        return -(halfThickA + Math.random() * (halfZ_A - halfThickA));  // below membrane
+        return -(halfThickA + Math.random() * (halfZ_A - shiftA - halfThickA));  // below membrane
       } else {
-        return halfThickA + Math.random() * (halfZ_A - halfThickA);     // above membrane
+        return halfThickA + Math.random() * (halfZ_A + shiftA - halfThickA);     // above membrane
       }
     }
     for (var ci = 0; ci < nIon; ci++) {
@@ -272,7 +289,7 @@ let _asymmetric = false;
 let _compositionChecked = false;
 let _compositionErrors = [];
 function _invalidateMembraneBuild() {
-  if (window.invalidateFinalReview) window.invalidateFinalReview();
+  revokeStepPass('membrane');
   _compositionChecked = false;
   _membraneCheckpointPdb = null;
   _membraneActualBox = null;
@@ -372,24 +389,40 @@ function previewBilayerAPL(lipids) {
   return Math.max(upperAPL, weightedLeafletAPL(_mixLower, lipids));
 }
 
-// Mirror MembraneBuilder._assign_lipids for the pre-Check count preview.
+// Mirror builder._lipid_counts for the starting count. Check supplies the
+// actual area-balanced total and per-species counts for each leaflet.
 function allocatePreviewLipidCounts(nLipids, mix) {
-  var requested = mix.filter(function(m) { return m.ratio > 0; }).map(function(m) {
-    return {name: m.name, ratio: m.ratio, count: Math.max(1, Math.round(nLipids * m.ratio / 100))};
-  });
-  var remaining = nLipids;
-  requested.forEach(function(item) {
-    item.count = Math.min(item.count, remaining);
-    remaining -= item.count;
-  });
-  if (remaining > 0 && requested.length) {
-    var dominant = requested[0];
-    requested.forEach(function(item) {
-      if (item.ratio > dominant.ratio) dominant = item;
-    });
-    dominant.count += remaining;
+  const byName = new Map();
+  for (const entry of mix) {
+    const ratio = Number(entry.ratio);
+    if (!Number.isFinite(ratio) || ratio <= 0) continue;
+    const name = entry.name.toUpperCase();
+    if (!byName.has(name)) byName.set(name, {name, ratio: 0, count: 0});
+    byName.get(name).ratio += ratio;
   }
-  return requested;
+  if (!byName.size || byName.size > nLipids || !Number.isSafeInteger(nLipids) || nLipids > 5000) return [];
+  const ordered = [...byName.keys()].sort().map(name => byName.get(name));
+  const scale = ordered.reduce((sum, item) => sum + item.ratio, 0);
+  let remaining = nLipids;
+  for (const item of ordered) {
+    item.count = Math.max(1, Math.floor(nLipids * item.ratio / scale));
+    remaining -= item.count;
+  }
+  const step = Math.sign(remaining);
+  while (remaining) {
+    let chosen, best = -Infinity;
+    for (const item of ordered) {
+      if (step < 0 && item.count === 1) continue;
+      const priority = step * (nLipids * item.ratio - item.count * scale);
+      if (priority > best) {
+        chosen = item;
+        best = priority;
+      }
+    }
+    chosen.count += step;
+    remaining -= step;
+  }
+  return [...byName.values()];
 }
 
 async function renderMembraneViewer() {
@@ -401,11 +434,12 @@ async function renderMembraneViewer() {
 
   // Use the membrane checkpoint PDB if available (set by checkComposition
   // after a successful build), otherwise the orient reference model.
+  const assembledMessage = 'Assembled membrane. Review lipid packing and the box dimensions before continuing.';
   var hasCheckpoint = _checkedSteps.has('membrane');
   if (hasCheckpoint && window.GMXViewer) {
     const data = await GMXViewer.render('membrane-3d-viewer', 'membrane');
     if (data) {
-      if (status) status.textContent = 'Assembled coordinates. Equilibration of the complete system is not established by this view.';
+      if (status) status.textContent = assembledMessage;
       document.getElementById('membrane-viewer-label').textContent = 'Checked box: ' + data.box_nm.map(row=>Math.hypot(...row).toFixed(2)).join(' × ') + ' nm';
     }
     return;
@@ -432,7 +466,7 @@ async function renderMembraneViewer() {
     // Preview: compute box XY from user-specified lipids-per-leaflet
     var nLipids = 150;
     var nLipidsEl = document.getElementById('n-lipids-per-leaflet');
-    if (nLipidsEl) { var nv = parseInt(nLipidsEl.value); if (!isNaN(nv) && nv >= 64) nLipids = nv; }
+    if (nLipidsEl) { var nv = Number(nLipidsEl.value); if (!isNaN(nv) && nv >= 64) nLipids = nv; }
     var lipids = _lipidPickerData.lipids || [];
     var avgAPL = previewBilayerAPL(lipids);
     // Protein XY extent
@@ -454,9 +488,9 @@ async function renderMembraneViewer() {
     var lipidArea = nLipids * avgAPL;
     // Geometric preview only; the server measures each leaflet's footprint.
     boxXY = Math.max(Math.sqrt(lipidArea), protXY + (protXY > 0 ? 4.0 : 0), 4.0);
-    var protExt = isPureMembrane ? {z: 0.0} : _proteinExtent(pdbContent);
+    var protExt = isPureMembrane ? {membraneZ: 0.0} : _proteinExtent(pdbContent);
     var dh = (_dominantLipidDHH || 3.8);
-    boxZ = Math.max(protExt.z, dh * 1.8);
+    boxZ = Math.max(protExt.membraneZ, dh * 1.8);
   }
 
   var halfXY_A = (boxXY / 2.0) * 10.0;
@@ -499,13 +533,13 @@ async function renderMembraneViewer() {
   v.zoomTo();
   v.render();
   if (status) status.textContent = hasCheckpoint
-    ? 'Assembled coordinates. This view does not establish equilibration of the complete system.'
+    ? assembledMessage
     : 'Geometric preview. Lipid placement and final box dimensions are determined when the membrane is built.';
   var label = document.getElementById('membrane-viewer-label');
   if (label) {
     var nLipidsLabel = 150;
     var nLipidsEl2 = document.getElementById('n-lipids-per-leaflet');
-    if (nLipidsEl2) { var nv2 = parseInt(nLipidsEl2.value); if (!isNaN(nv2)) nLipidsLabel = nv2; }
+    if (nLipidsEl2) { var nv2 = Number(nLipidsEl2.value); if (!isNaN(nv2)) nLipidsLabel = nv2; }
     label.textContent = 'Box: ' + boxXY.toFixed(1) + '×' + boxXY.toFixed(1) + '×' + boxZ.toFixed(1)
       + ' nm  (n=' + (hasCheckpoint ? 'built' : nLipidsLabel) + '/leaflet)';
   }
@@ -640,7 +674,9 @@ function refreshAllRatios() {
 async function checkComposition() {
   if (_stepRunning) return;
   revokeStepPass('membrane');
+  const current = stepResponseGuard('membrane');
   await refreshV4LipidAvailability();
+  if (!current() || _stepRunning) return;
   var errors = v4CompositionErrors();
   const upperSum = _mixUpper.reduce((s, m) => s + m.ratio, 0);
   const lowerSum = _asymmetric ? _mixLower.reduce((s, m) => s + m.ratio, 0) : upperSum;
@@ -650,8 +686,10 @@ async function checkComposition() {
 
   // Validate lipids per leaflet
   var nLipidsEl = document.getElementById('n-lipids-per-leaflet');
-  var totalLipids = nLipidsEl ? parseInt(nLipidsEl.value) : 150;
-  if (isNaN(totalLipids) || totalLipids < 64) {
+  var totalLipids = nLipidsEl ? Number(nLipidsEl.value) : 150;
+  if (!Number.isInteger(totalLipids)) {
+    errors.push('Lipids per leaflet must be a whole number.');
+  } else if (totalLipids < 64) {
     errors.push('Minimum 64 lipids per leaflet required (recommended ≥100).');
   } else if (totalLipids > 5000) {
     errors.push('At most 5000 lipids per leaflet are allowed by the build resource budget.');
@@ -669,12 +707,13 @@ async function checkComposition() {
     if (button) button.disabled = true;
     var progress = startStepProgress('membrane', 'check-composition-btn', 'composition-status');
     try {
-      var cfg = buildModuleConfig().membrane || {};
+      var cfg = buildModuleConfig('membrane').membrane || {};
       var resp = await fetch('/api/step/' + state.taskId + '/membrane', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ config: cfg }),
       });
       var result = await resp.json();
+      if (!current()) return;
       if (result.status === 'ok') {
         finishStepProgress(progress, true);
         _compositionChecked = true; _compositionErrors = [];
@@ -700,6 +739,7 @@ async function checkComposition() {
 
       }
     } catch(e) {
+      if (!current()) return;
       revokeStepPass('membrane');
       finishStepProgress(progress, false, e.message || 'Network error');
       _invalidateMembraneBuild();
@@ -737,15 +777,17 @@ function updateCompositionStatus() {
     warningEl.classList.toggle('hidden', !warning);
   }
   if (_compositionChecked && _compositionErrors.length === 0) {
+    const advice = document.querySelector('#panel-membrane .membrane-composition-advice:not([hidden])');
+    const review = advice ? 'review membrane warnings' : warning ? 'review lipid ratios' : '';
     var progressEl = document.getElementById('step-progress-check-composition-btn');
     if (progressEl) {
-      progressEl.dataset.state = warning ? 'warning' : 'done';
-      progressEl.querySelector('.step-progress-phase').textContent = warning
-        ? 'Complete with warning — review lipid ratios' : 'Complete';
+      progressEl.dataset.state = review ? 'warning' : 'done';
+      progressEl.querySelector('.step-progress-phase').textContent = review
+        ? 'Complete with warning — ' + review : 'Complete';
       el.textContent = '';
     } else {
-      el.textContent = warning ? '⚠ Check complete — review lipid ratios' : '✓ Composition valid';
-      el.style.color = warning ? '#d97706' : 'var(--success)';
+      el.textContent = review ? '⚠ Check complete — ' + review : '✓ Composition valid';
+      el.style.color = review ? '#d97706' : 'var(--success)';
     }
   } else if (_compositionErrors && _compositionErrors.length > 0) {
     var feedback = stepFeedbackElement({stepName:'membrane', buttonId:'check-composition-btn',
@@ -770,8 +812,34 @@ function updateNextButtonState() {
   const nextBtn = activePanel.querySelector('.next-btn');
   if (!nextBtn) return;
 
-  const check = currentCheckNotice();
-  const fulfilled = !(check && !check.handle.settled) && isCurrentStepFulfilled();
+  const missing = missingCheckpointBefore(state.currentStepIdx);
+  const fulfilled = missing < 0 && isCurrentStepFulfilled();
+  // Use the same prerequisite gate as Next and the step navigation. A green
+  // current step cannot repair a previously invalidated upstream checkpoint.
+  let warning = activePanel.querySelector('.missing-prerequisite');
+  if (missing < 0) {
+    warning?.remove();
+  } else {
+    const step = state.wizardSteps[missing];
+    if (!warning) {
+      warning = document.createElement('div');
+      warning.className = 'missing-prerequisite';
+      warning.setAttribute('role', 'alert');
+      (nextBtn.closest('.panel-actions') || nextBtn).before(warning);
+    }
+    if (warning.dataset.step !== step) {
+      warning.dataset.step = step;
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.className = 'btn';
+      back.textContent = 'Return to Step ' + (missing + 1) + ' · ' + (STEP_META[step]?.title || step);
+      back.addEventListener('click', () => goToWizardStep(missing));
+      const message = step === 'forcefield' && state.wizardSteps[state.currentStepIdx] === 'structure'
+        ? 'Reconfirm the ligand settings at the current pH before checking the structure. '
+        : 'An earlier step needs to be checked again. ';
+      warning.replaceChildren(message, back);
+    }
+  }
   nextBtn.disabled = !fulfilled;
   nextBtn.style.opacity = fulfilled ? '' : '0.45';
   nextBtn.style.cursor = fulfilled ? '' : 'not-allowed';
@@ -801,7 +869,7 @@ function updateLipidCounts() {
   var protArea=protXY*protXY;
 
   var nLipidsEl=document.getElementById('n-lipids-per-leaflet');
-  var nLipids=nLipidsEl?parseInt(nLipidsEl.value):150;
+  var nLipids=nLipidsEl?Number(nLipidsEl.value):150;
   if(isNaN(nLipids)||nLipids<64)nLipids=150;
 
   var lipids=_lipidPickerData.lipids||[];
@@ -844,6 +912,7 @@ function updateLipidCounts() {
     if(nLipids<64)html+=' <span class="error-text">⚠ Min 64 required</span>';
     html+='</td></tr>';
     html+='<tr><th>Lipid</th><th>Ratio</th><th>Count</th></tr>';
+    if (!actual && sumOK && !r.counts.length) html+='<tr><td colspan="3" class="error-text">Cannot allocate this starting count. Allow at least one molecule per selected lipid within the supported range.</td></tr>';
     if (actual && !r.counts.length) html+='<tr><td colspan="3">Species counts unavailable for this older checkpoint.</td></tr>';
     r.counts.forEach(function(c){html+='<tr><td>'+escapeHtml(c.name)+'</td><td>'+c.ratio+'%</td><td><b>'+c.count+'</b></td></tr>';});
     html+='</table>';

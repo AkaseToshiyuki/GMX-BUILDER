@@ -6,16 +6,16 @@ the run. Web development and deployment can then continue in the main checkout.
 
 The queue requires physically valid artifacts and at least **10 effective area
 samples in each replica**. Area convergence and cross-replica disagreement are
-separate diagnostics; neither silently increases this stopping threshold.
-Analysis uses the complete selected stationary window, not just ten records.
-The 200 ns cap is a resource limit and does not establish a physical phase.
+reported separately. Analysis uses the entire selected stationary window.
+The queue limits compute time to 300 ns per replica.
+Recorded 200 ns protocols remain compatible only when
+all physical conditions and acceptance criteria are otherwise identical.
 
 Current V4 admission uses retained trajectory frames and separately records
 local-conformation readiness and area diagnostics. Preserve the original
 trajectories, checkpoints and parameter/source fingerprints when extending a run.
-Older entries without the required evidence cannot be promoted by changing a
-saved ready flag. The shipped 1.0.0 assets are initialization conformers only;
-see [release support](release-support.md).
+To admit an older entry, supply its missing evidence and repeat the checks.
+The [1.0.50 distribution](release-support.md) provides initialization conformers.
 
 The offline queue performs molecular dynamics and is an administrator workflow.
 Ordinary installation, library status queries and Web construction do not start it.
@@ -52,7 +52,7 @@ The unit does not automatically restart a failed queue or overwrite partial data
 GROMACS version and queue configuration. Adjacent `.operations.jsonl` files
 record each replica launch, seed, target time and previous metadata hash.
 `queue-progress.jsonl` separates queue completion from area diagnostics.
-These records establish new launches, not the origin of older trajectories.
+Launch records cover runs started after logging was enabled.
 
 ## Maintenance and recovery
 

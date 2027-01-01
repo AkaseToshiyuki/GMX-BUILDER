@@ -40,6 +40,8 @@ def compute_step_metrics(system: System, step_name: str) -> dict:
     if step_name == "membrane":
         membranes = system.component_by_kind(ComponentKind.MEMBRANE)
         if membranes:
+            from gmxbuilder.modules.solvation.solvate import membrane_z_padding
+
             metadata = membranes[0].metadata
             metrics["membrane"] = {
                 key: metadata[key]
@@ -55,9 +57,16 @@ def compute_step_metrics(system: System, step_name: str) -> dict:
                 )
                 if key in metadata
             }
+            padding = membrane_z_padding(system)
+            metrics["membrane"]["z_padding"] = padding.metrics()
+            metrics["membrane"]["z_padding_sides"] = padding.side_metrics()
+            metrics["membrane"]["lipid_z_span_nm"] = padding.upper - padding.lower
 
     if step_name == "ions":
         metrics["ions"] = system.metadata.get("ions", {})
+
+    if step_name == "cg_orientation":
+        metrics["orientation_quality"] = system.metadata.get("cg_orientation", {})
 
     if step_name == "cg_mapping":
         metrics["cg_mapping"] = system.metadata.get("cg_mapping", {})

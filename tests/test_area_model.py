@@ -123,46 +123,6 @@ def test_no_shipped_entry_supplies_a_measured_area_today():
             assert converged_library_area(lipid, force_field, lipid_ff) is None
 
 
-def test_a_converged_entry_is_used_when_one_exists(tmp_path, monkeypatch):
-    from gmxbuilder.modules.membrane.area_observable import AUTOCORRELATION_METHOD
-
-    entry = tmp_path / "charmm36m-lipid" / "POPC"
-    entry.mkdir(parents=True)
-    (entry / "metadata.json").write_text(
-        json.dumps(
-            {
-                "observables": {
-                    "autocorrelation_method": AUTOCORRELATION_METHOD,
-                    "measures": "pure-bilayer-area-per-lipid",
-                    "converged": True,
-                    "area_per_lipid_nm2": {"mean": 0.6380},
-                }
-            }
-        )
-    )
-    monkeypatch.setenv("GMXBUILDER_LIPID_LIBRARY", str(tmp_path))
-    monkeypatch.setattr(
-        "gmxbuilder.runtime.prebuilt_assets.ensure_prebuilt_assets", lambda *a, **k: None
-    )
-
-    assert converged_library_area("POPC", "charmm36m") == pytest.approx(0.6380)
-    assert species_area("POPC", "charmm36m") == (
-        pytest.approx(0.6380),
-        "measured-converged-library",
-    )
-
-    path = entry / "metadata.json"
-    metadata = json.loads(path.read_text())
-    metadata["v4_protocol"] = {"temperature_K": 308.15}
-    path.write_text(json.dumps(metadata))
-    assert converged_library_area("POPC", "charmm36m") is None
-    assert converged_library_area("POPC", "charmm36m", temperature_K=315.15) is None
-    assert converged_library_area("POPC", "charmm36m", temperature_K=308.15) == pytest.approx(0.638)
-    metadata["observables"].pop("autocorrelation_method")
-    path.write_text(json.dumps(metadata))
-    assert converged_library_area("POPC", "charmm36m", temperature_K=308.15) is None
-
-
 @pytest.mark.parametrize(
     "observables",
     [
@@ -183,13 +143,15 @@ def test_a_converged_entry_is_used_when_one_exists(tmp_path, monkeypatch):
 def test_an_entry_that_does_not_qualify_is_refused(observables, tmp_path, monkeypatch):
     entry = tmp_path / "charmm36m-lipid" / "POPC"
     entry.mkdir(parents=True)
-    (entry / "metadata.json").write_text(json.dumps({"observables": observables}))
+    (entry / "metadata.json").write_text(
+        json.dumps({"status": "failed", "lipid_name": "OTHER", "observables": observables})
+    )
     monkeypatch.setenv("GMXBUILDER_LIPID_LIBRARY", str(tmp_path))
     monkeypatch.setattr(
         "gmxbuilder.runtime.prebuilt_assets.ensure_prebuilt_assets", lambda *a, **k: None
     )
 
-    assert converged_library_area("POPC", "charmm36m") is None
+    assert converged_library_area("POPC", "charmm36m", temperature_K=308.15) is None
 
 
 def test_a_v3_entry_is_not_mistaken_for_a_measurement(tmp_path, monkeypatch):

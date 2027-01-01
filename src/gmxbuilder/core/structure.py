@@ -145,11 +145,15 @@ class Structure:
         """
         self.validate_atom_fields()
         other.validate_atom_fields()
-        fields = {
-            name: list(getattr(self, name)) + list(getattr(other, name)) for name in PER_ATOM_FIELDS
-        }
+        fields = {}
+        for name in PER_ATOM_FIELDS:
+            if name != "resids":
+                values = list(getattr(self, name))
+                values.extend(getattr(other, name))
+                fields[name] = values
         shift = max(self.resids) + 1 - min(other.resids) if self.resids and other.resids else 0
-        fields["resids"] = list(self.resids) + [number + shift for number in other.resids]
+        fields["resids"] = list(self.resids)
+        fields["resids"].extend(number + shift for number in other.resids)
         return Structure(
             coordinates=np.vstack([self.coordinates, other.coordinates]),
             box_vectors=self.box_vectors.copy(),
@@ -172,9 +176,13 @@ class Structure:
         indices = np.asarray(indices, dtype=int)
         if indices.ndim != 1:
             raise ValueError("Atom selection must be one-dimensional")
-        fields = {name: [getattr(self, name)[i] for i in indices] for name in PER_ATOM_FIELDS}
+        positions = indices.tolist()
+        fields = {}
+        for name in PER_ATOM_FIELDS:
+            values = getattr(self, name)
+            fields[name] = [values[i] for i in positions]
         return Structure(
-            self.coordinates[indices].copy(),
+            self.coordinates[indices],
             self.box_vectors.copy(),
             **fields,
             source_info=copy.deepcopy(self.source_info),

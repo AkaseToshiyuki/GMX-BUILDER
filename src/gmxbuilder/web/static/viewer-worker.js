@@ -5,6 +5,8 @@ self.onmessage = function (event) {
     const data = JSON.parse(new TextDecoder().decode(event.data));
     if (data.schema !== 3) throw new Error('Unsupported viewer data version');
     const decode = (value, Type) => {
+      if (typeof Uint8Array.fromBase64 === 'function')
+        return new Type(Uint8Array.fromBase64(value).buffer);
       const text = atob(value), bytes = new Uint8Array(text.length);
       for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
       return new Type(bytes.buffer);

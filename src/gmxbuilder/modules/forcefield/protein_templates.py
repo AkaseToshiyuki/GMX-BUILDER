@@ -23,6 +23,20 @@ def protein_template_names(structure, indices, force_field):
             observed[key] = set()
             chains.setdefault(key[0], []).append(key)
         observed[key].add(str(structure.atom_names[i]).strip())
+    if force_field == "oplsaa":
+        # A pre-r2b checkpoint can label a neutral two-H lysine as LYS.
+        # Reject that stale inventory before either assignment or export.
+        for (chain, name, resid), atoms in observed.items():
+            if name not in {"LYS", "LYSN", "CYS"}:
+                continue
+            prefix = "HG" if name == "CYS" else "HZ"
+            expected = {a[0] for a in parser.get_residue(name)["atoms"] if a[0].startswith(prefix)}
+            actual = {a for a in atoms if a.startswith(prefix)}
+            if actual != expected:
+                raise TopologyError(
+                    f"OPLS {name} at {chain}:{resid} requires {sorted(expected)}, "
+                    f"found {sorted(actual)}. Repeat structure processing."
+                )
     resolved = {}
     for residues in chains.values():
         if len(residues) <= 1:

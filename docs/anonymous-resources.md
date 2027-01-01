@@ -4,7 +4,10 @@ The managed Linux installation accepts anonymous jobs without a queue-count,
 daily job-count or rolling CPU-hour limit. It schedules expensive upload parsing,
 Check operations, previews, protonation, ligand preparation and finalization in
 one persistent FIFO. Requests waiting for the same task's active operation are
-serialized; other tasks can use available slots.
+serialized; other tasks can use available slots. The displayed position counts
+eligible project heads. An operation waiting on its own project is identified
+separately. Wait estimates use free slots and comparable durations of the
+operations ahead, and remain pending when that history is insufficient.
 
 The defaults, exposed by `install-local.sh`, are:
 
@@ -30,16 +33,21 @@ interaction time. Reads, downloads, retries and resume do not extend it. On
 expiry the coordinator stops the operation's entire cgroup, confirms exit, and
 then removes its files. Existing downloads are also ended at the deadline;
 termination can include a short process-exit grace period. Queued expired work
-never starts. Under storage pressure the oldest non-running task is removed
-first; active uploads/downloads hold file leases. If no space can be released,
-new writes and starts pause while reads and queue status remain available.
+never starts. Maintenance cancels expired waiting operations regardless of queue
+position. It removes a task only after confirming expiry and acquiring an exclusive
+lease. Active uploads and downloads hold shared leases. When storage is full,
+new writes and starts pause. Unexpired tasks remain available for reading, and
+queue status stays accessible.
 
 Each running process group receives a systemd memory ceiling and no swap.
 Memory admission reserves the unused part of existing operations' allowances.
+With current quota accounting, a dispatch reserves only the remaining growth
+of each active or newly admitted project.
 CPU quotas are redistributed when operations start and finish, within the
-installation allocation. External scientific programs already running retain
-their thread counts; increasing their allowed CPU time does not guarantee a
-linear speedup. There is no additional fixed anonymous compute pool or
+installation allocation. Operations admitted together start with a common
+CPU share; managed finalization inherits its assigned thread count. External scientific programs already running retain
+their thread counts. Measure throughput after changing CPU allocations.
+There is no additional fixed anonymous compute pool or
 60-minute operation timeout. Necessary tool-specific timeouts still apply.
 
 ## Installation and upgrade
@@ -55,8 +63,7 @@ to 4 KiB and charged an additional 4 KiB per inode. Sparse files and files
 deleted while still open remain accounted for. A small reserve within the total
 limit is kept for queue cancellation/error records. Landlock confines Web and
 scientific-process file writes to the managed mount. The Web service's own
-memory is bounded separately from its operation cgroups; it is not a second
-anonymous computation pool.
+memory has a separate limit from its operation cgroups.
 
 For an existing installation, inspect Web workers and stop the Web service
 before migration. `python -m gmxbuilder.web.resource_setup --source-tasks PATH
@@ -98,7 +105,10 @@ resource pause reason and an estimate based on comparable completed operations.
 Without enough history the estimate is explicitly unavailable. It is not a
 promise that a task will start before expiry. HTTP 410 means expired/removed;
 507 reports unavailable storage; a failed operation reports its error while
-valid checkpoints remain available until expiry or pressure cleanup.
+valid checkpoints remain available until expiry. A Build acknowledgement
+indicates acceptance. Poll `/api/build/{task_id}/queue-status` for its outcome.
+The managed log endpoint can return the saved summary after completion,
+with no incremental worker log while the Build is running.
 
 `/api/resource-policy` distinguishes configured defaults from whether managed
 isolation is active. `/health` reports managed running/waiting operations so the

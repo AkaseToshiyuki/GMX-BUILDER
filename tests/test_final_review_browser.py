@@ -35,7 +35,8 @@ def test_workflows_have_separate_final_review_and_full_width_checks(page, workfl
     assert "final_review" in result["steps"]
     assert result["final"] == "panel-final_review" and result["ion"] == "panel-ions"
     assert result["viewer"] == "panel-final_review"
-    assert "not equilibrium ion sampling" in result["ionText"]
+    assert "Seeded random replacement is the validated default" in result["ionText"]
+    assert "formal-charge scores to select initial ion positions" in result["ionText"]
     assert "Experimental: dimensionless Metropolis site optimization" in result["ionText"]
     assert result["bad"] == []
 

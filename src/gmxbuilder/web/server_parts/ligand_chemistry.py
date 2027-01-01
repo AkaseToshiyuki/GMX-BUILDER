@@ -82,3 +82,101 @@ def identify_groups(system, config, *, only=None):
 
 def preview(checkpoint, config):
     return identify_groups(System.load_checkpoint(checkpoint), config)
+
+
+def review_cgenff(checkpoint, name, force_field, paths, ph):
+    import tempfile
+
+    from gmxbuilder.modules.forcefield.cgenff_identity import review_package
+    from gmxbuilder.modules.forcefield.cgenff_import import prepare_cgenff_molecule
+
+    system = System.load_checkpoint(checkpoint)
+    with tempfile.TemporaryDirectory() as tmp:
+        template = prepare_cgenff_molecule(
+            name, paths["mol2_path"], paths["str_path"], force_field, tmp
+        )
+        return review_package(
+            template,
+            system.structure,
+            molecule_groups(system).get(name, []),
+            paths["mol2_path"],
+            paths["str_path"],
+            force_field,
+            ph,
+        )
+
+
+def store_cgenff_upload(manager, task_id, name, force_field, mol2, stream, ph=7.0):
+    """Validate in isolation, then publish an immutable pair and switch its state pointer."""
+    import errno
+    import hashlib
+    import tempfile
+
+    from gmxbuilder.modules.forcefield.cgenff_import import prepare_cgenff_molecule
+
+    version = hashlib.sha256(
+        hashlib.sha256(mol2).digest() + hashlib.sha256(stream).digest()
+    ).hexdigest()
+    with manager.active_task(task_id):
+        root = manager.get_task_dir(task_id) / "cgenff" / name
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as temporary:
+            work = Path(temporary)
+            inputs = work / "inputs"
+            inputs.mkdir()
+            mol2_name, stream_name = f"{name}.mol2", f"{name}.str"
+            (inputs / mol2_name).write_bytes(mol2)
+            (inputs / stream_name).write_bytes(stream)
+            template = prepare_cgenff_molecule(
+                name, inputs / mol2_name, inputs / stream_name, force_field, work / "generated"
+            )
+            from gmxbuilder.modules.forcefield.cgenff_identity import review_package
+
+            system = System.load_checkpoint(manager.get_task_dir(task_id) / "steps/input")
+            review = review_package(
+                template,
+                system.structure,
+                molecule_groups(system).get(name, []),
+                inputs / mol2_name,
+                inputs / stream_name,
+                force_field,
+                ph,
+            )
+            published = root / version
+            try:
+                inputs.rename(published)
+            except OSError as exc:
+                if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
+                    raise
+                # Another request may publish the same pair while validation runs.
+                if (published / mol2_name).read_bytes() != mol2 or (
+                    published / stream_name
+                ).read_bytes() != stream:
+                    raise ValueError("Stored CGenFF package failed its content check") from exc
+            record = {
+                "mol2_file": f"{version}/{mol2_name}",
+                "str_file": f"{version}/{stream_name}",
+                "force_field": force_field,
+                "cgenff_version": template.cgenff_version,
+                "maximum_penalty": template.maximum_penalty,
+            }
+            if not manager.save_ligand_upload(task_id, "cgenff_uploads", name, record):
+                raise FileNotFoundError("Task not found or expired")
+    return template, review
+
+
+def download_cgenff(checkpoint, name, config):
+    from gmxbuilder.modules.forcefield.cgenff_identity import prepare_download
+
+    system = System.load_checkpoint(checkpoint)
+    # Undo Step 1 centering only in this fresh, in-memory checkpoint copy.
+    shift = system.metadata.get("input_coordinate_transform", {}).get("translation_nm")
+    if shift is not None:
+        system.structure.translate(shift)
+    return prepare_download(
+        name,
+        system.structure,
+        molecule_groups(system).get(name),
+        config.get("ligand_pH", 7.0),
+        config.get("_ligand_source_path"),
+    )

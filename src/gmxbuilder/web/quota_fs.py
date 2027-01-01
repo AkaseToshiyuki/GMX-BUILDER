@@ -15,6 +15,7 @@ import functools
 import json
 import logging
 import os
+import re
 import stat
 import time
 from collections import defaultdict
@@ -23,6 +24,8 @@ from pathlib import Path
 
 import pyfuse3
 import trio
+
+from gmxbuilder.web.resource_policy import USAGE_BATCH, USAGE_XATTR
 
 BLOCK = 4096
 logger = logging.getLogger(__name__)
@@ -78,6 +81,8 @@ class QuotaFS(pyfuse3.Operations):
         self.total_limit = total_bytes
         self.task_limit = task_bytes
         self.used = 0
+        self.accounting_revision = 0
+        self.detached_charges: dict[str, int] = {}
         self.write_fault = False
         self._cleanup_log_times: dict[str, float] = {}
         self.owners: dict[str, int] = defaultdict(int)
@@ -125,6 +130,19 @@ class QuotaFS(pyfuse3.Operations):
         else:
             self.owners.pop(node.owner, None)
         self.used = total
+        if difference:
+            self.accounting_revision += 1
+            if node.path is None:
+                self._charge_detached(node.owner, difference)
+
+    def _charge_detached(self, owner, difference):
+        amount = self.detached_charges.get(owner, 0) + difference
+        if amount < 0:
+            raise QuotaStateError("Detached charge would become negative")
+        if amount:
+            self.detached_charges[owner] = amount
+        else:
+            self.detached_charges.pop(owner, None)
 
     def _control(self, path: Path) -> bool:
         parts = path.relative_to(self.backing).parts
@@ -246,6 +264,8 @@ class QuotaFS(pyfuse3.Operations):
     def _detach(self, inode: int, retained_fd: int | None) -> None:
         node = self.nodes[inode]
         self.paths.pop(node.path, None)
+        self._charge_detached(node.owner, node.charge)
+        self.accounting_revision += 1
         node.path = None
         node.detached_fd = retained_fd
         self._collect(inode)
@@ -539,6 +559,19 @@ class QuotaFS(pyfuse3.Operations):
             return json.dumps(
                 {"total_bytes": self.total_limit, "task_bytes": self.task_limit}
             ).encode()
+        prefix = USAGE_XATTR.encode("ascii")
+        if inode == pyfuse3.ROOT_INODE and name.startswith(prefix):
+            owners = name[len(prefix) :].split(b".")
+            if len(owners) <= USAGE_BATCH and all(
+                re.fullmatch(rb"[0-9a-f]{12}(?:[0-9a-f]{20})?", owner) for owner in owners
+            ):
+                keys = [owner.decode("ascii") for owner in owners]
+                visible = [
+                    self.owners.get(key, 0) - self.detached_charges.get(key, 0) for key in keys
+                ]
+                stats = await self.statfs(ctx)
+                free = stats.f_bavail * stats.f_frsize
+                return json.dumps([self.accounting_revision, free, visible]).encode()
         raise pyfuse3.FUSEError(errno.ENODATA)
 
 

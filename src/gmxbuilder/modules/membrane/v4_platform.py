@@ -11,11 +11,11 @@ from __future__ import annotations
 import numpy as np
 
 from gmxbuilder.modules.membrane.area_observable import AUTOCORRELATION_METHOD
+from gmxbuilder.modules.membrane.v4_budget import MAXIMUM_NS, policy_compatible
 
 PRIMARY_OBSERVABLES = ("area_per_lipid_nm2", "head_to_head_nm")
 METHOD = "apl-dhh-construction-platform-1"
 RELATIVE_TOLERANCE = 0.02  # Reviewed observed-change tolerance, not a confidence bound.
-MAXIMUM_NS = 200.0  # Compute budget per replica, not an equilibrium timescale.
 
 
 def construction_policy():
@@ -87,7 +87,7 @@ def platform_evidence(times, series, start):
 def assess_platform(analysis):
     """Raise for invalid evidence; return deficits for an observed moving membrane."""
     evidence = analysis["construction_platform"]
-    if evidence["policy"] != construction_policy():
+    if not policy_compatible(evidence["policy"], construction_policy()):
         raise ValueError("Missing or incompatible construction platform policy")
     times = np.asarray(evidence["time_ps"], dtype=float)
     if times.ndim != 1 or len(times) < 10 or not np.isfinite(times).all():

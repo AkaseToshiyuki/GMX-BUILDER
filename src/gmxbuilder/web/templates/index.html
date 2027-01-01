@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>GMXBUILDER — Flexible, Powerful and Effective GROMACS Simulation System Generator</title>
-<link rel="icon" type="image/png" href="/static/assets/gmxbuilder-mark.webp?v={{ version }}">
-<link rel="stylesheet" href="/static/style.css?v={{ version }}">
+<link rel="icon" type="image/webp" sizes="64x64" href="/static/assets/gmxbuilder-icon-64.webp?v={{ version }}">
+<link rel="stylesheet" href="/static/style.css?v={{ version }}&amp;rev=home-links">
 <!-- The classic theme is preserved; the dark overlay changes presentation only. -->
 <link id="dark-appearance" rel="stylesheet" href="/static/style-dark.css?v={{ version }}" media="not all" data-default="dark">
 <script src="/static/appearance.js?v={{ version }}"></script>
@@ -15,7 +15,9 @@
 <!-- Header -->
 <header class="header">
   <div class="logo">
-    <img class="brand-logo" src="/static/assets/gmxbuilder-logo.webp?v={{ version }}" alt="GMXBUILDER">
+    <img class="brand-logo" src="/static/assets/gmxbuilder-logo-200.webp?v={{ version }}"
+         srcset="/static/assets/gmxbuilder-logo-400.webp?v={{ version }} 2x, /static/assets/gmxbuilder-logo-600.webp?v={{ version }} 3x"
+         width="200" height="60" alt="GMXBUILDER">
     <span class="release-badge">v{{ version }}</span>
   </div>
   <span class="header-sub" id="header-task-title"></span>
@@ -52,6 +54,10 @@
 <div class="container">
 
   <!-- Step indicator (dynamically populated) -->
+  <div class="step-overview">
+    <strong id="step-position" aria-live="polite"></strong>
+    <span>Scroll steps ↔</span>
+  </div>
   <nav class="steps" id="step-nav" aria-label="Step navigation"></nav>
 
   <!-- Panels -->
@@ -61,15 +67,25 @@
     <!-- Step 0: Task Type Selection                                  -->
     <!-- ============================================================ -->
     <section class="panel active" id="panel-task-type">
-      <h2>Choose Task Type</h2>
-      <p class="section-desc">Select an available workflow to start building. <span class="hint">Planned workflows are listed separately below.</span></p>
-            <div style="margin-bottom:20px;padding:10px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">
-        <label style="font-size:13px;color:#475569;font-weight:600;">Resume existing task by ID</label>
-        <div style="display:flex;gap:8px;margin-top:4px;">
-          <input type="text" id="resume-task-id" placeholder="e.g. a1b2c3d4e5f6" style="flex:1;max-width:220px;padding:6px 10px;border:1px solid #cbd5e1;border-radius:5px;font-family:monospace;font-size:13px;" aria-label="Resume task ID">
-          <button type="button" class="btn primary" id="resume-task-btn" aria-label="Resume existing task">Resume</button>
+      <div class="home-heading">
+        <h2>Choose Task Type</h2>
+        <div class="home-links" itemscope itemtype="https://schema.org/SoftwareSourceCode">
+          <meta itemprop="name" content="GMXBUILDER">
+          <link itemprop="url" href="https://gmxbuilder.com/">
+          <a href="/docs">Documentation</a>
+          <a itemprop="codeRepository" href="https://github.com/AkaseToshiyuki/GMX-BUILDER">Official GitHub repository</a>
         </div>
-        <p id="task-retention-notice" class="hint" style="margin-top:4px;margin-bottom:0;">Tasks expire 24 hours after creation. Viewing or downloading does not extend this time.</p>
+      </div>
+      <div class="resume-row">
+        <label for="resume-task-id">Resume a task</label>
+        <input type="text" id="resume-task-id" placeholder="Task ID" aria-label="Resume task ID" aria-describedby="task-retention-notice">
+        <button type="button" class="btn primary" id="resume-task-btn" aria-label="Resume existing task">Resume</button>
+        <p id="task-retention-notice" class="hint">Tasks expire 24 hours after creation. Viewing or downloading does not extend this time.</p>
+      </div>
+      <div class="library-summary" role="status" aria-live="polite" aria-atomic="true">
+        <strong>V4 lipid library</strong>
+        <progress id="v4-coverage" aria-label="Available lipid and parameter combinations"></progress>
+        <span id="v4-coverage-label">Checking availability…</span>
       </div>
       <!-- Optional homepage announcements. Filled by a deployment extension via
            gmxbuilder.extensions; substituted with an empty string when none is
@@ -87,72 +103,88 @@
       <h2>Simulation Parameters</h2>
       <p class="section-desc">Six-stage equilibration with decaying restraints, followed by production. Click any stage to expand and tune.</p>
 
+      <section class="ion-panel hidden" id="ion-restraints" aria-labelledby="ion-restraint-title">
+        <strong id="ion-restraint-title">Input ion restraints during equilibration</strong>
+        <p class="hint">Optional. Select ions to restrain at their input.gro positions. Added salt stays free. Restraints halve at each enabled stage and are off for the final equilibration stage, minimization and production.</p>
+        <div id="ion-restraint-list"></div>
+        <p class="hint" id="ion-schedule" aria-live="polite"></p>
+      </section>
       <div class="form-grid" id="simparams-stages">
         <!-- Dynamically populated by JS -->
       </div>
       <div id="cg-simparams" class="hidden">
         <div class="sim-stage-card" style="border-color:#f59e0b"><div class="sim-stage-header open"><button type="button" class="sim-stage-toggle" aria-expanded="true" aria-controls="cg-stage-minimization-body"><span class="sim-stage-icon">&#9673;</span><span class="sim-stage-title">Energy Minimization</span><span class="sim-stage-summary">Steepest descent; Martini 3 non-bonded protocol</span></button></div><div class="sim-stage-body open" id="cg-stage-minimization-body"><div class="param-row">
-          <span class="param-item"><label for="cg-mini-steps">Maximum steps</label><input id="cg-mini-steps" type="number" value="20000" min="100" max="1000000" step="1000"></span>
-          <span class="param-item"><label for="cg-mini-tolerance">Force tolerance</label><input id="cg-mini-tolerance" type="number" value="200" min="1" max="10000" step="10"></span>
-          <span class="param-item"><label for="cg-mini-step">Step size (nm)</label><input id="cg-mini-step" type="number" value="0.005" min="0.0001" max="0.1" step="0.001"></span>
+          <span class="param-item"><label for="cg-mini-steps">Maximum steps</label><input id="cg-mini-steps" type="number" value="20000" min="100" max="1000000" step="1"></span>
+          <span class="param-item"><label for="cg-mini-tolerance">Force tolerance</label><input id="cg-mini-tolerance" type="number" value="200" min="1" max="10000" step="any"></span>
+          <span class="param-item"><label for="cg-mini-step">Step size (nm)</label><input id="cg-mini-step" type="number" value="0.005" min="0.0001" max="0.1" step="any"></span>
         </div><p class="hint">Reaction-field electrostatics and Martini 3 cutoffs are fixed to prevent incompatible parameter combinations.</p></div></div>
         <div class="sim-stage-card"><div class="sim-stage-header"><button type="button" class="sim-stage-toggle" aria-expanded="false" aria-controls="cg-stage-equilibration-1-body"><span class="sim-stage-icon">&#9678;</span><span class="sim-stage-title">NVT Pre-equilibration</span><span class="sim-stage-summary">Optional, conservative 10 fs timestep</span></button><label class="stage-enabled" for="cg-eq1"><input id="cg-eq1" type="checkbox" checked> Run</label></div><div class="sim-stage-body" id="cg-stage-equilibration-1-body"><div class="param-row">
-          <span class="param-item"><label for="cg-eq1-duration">Duration (ns)</label><input id="cg-eq1-duration" type="number" value="1" min="0.001" max="1000" step="0.1"></span>
-          <span class="param-item"><label for="cg-eq1-dt">Timestep (fs)</label><input id="cg-eq1-dt" type="number" value="10" min="1" max="20" step="1"></span>
-          <span class="param-item"><label for="cg-eq1-temperature">Temperature (K)</label><input id="cg-eq1-temperature" type="number" value="310" min="250" max="370" step="1"></span>
-          <span class="param-item"><label for="cg-eq1-tau-t">Thermostat tau (ps)</label><input id="cg-eq1-tau-t" type="number" value="1" min="0.1" max="20" step="0.1"></span>
+          <span class="param-item"><label for="cg-eq1-duration">Duration (ns)</label><input id="cg-eq1-duration" type="number" value="1" min="0.001" max="1000" step="any"></span>
+          <span class="param-item"><label for="cg-eq1-dt">Timestep (fs)</label><input id="cg-eq1-dt" type="number" value="10" min="1" max="20" step="any"></span>
+          <span class="param-item"><label for="cg-eq1-temperature">Temperature (K)</label><input id="cg-eq1-temperature" type="number" value="310" min="250" max="370" step="any"></span>
+          <span class="param-item"><label for="cg-eq1-tau-t">Thermostat tau (ps)</label><input id="cg-eq1-tau-t" type="number" value="1" min="0.1" max="20" step="any"></span>
         </div><p class="hint">V-rescale thermostat; velocities are generated only for the first enabled dynamics stage.</p></div></div>
         <div class="sim-stage-card"><div class="sim-stage-header"><button type="button" class="sim-stage-toggle" aria-expanded="false" aria-controls="cg-stage-equilibration-2-body"><span class="sim-stage-icon">&#9674;</span><span class="sim-stage-title">NPT Equilibration</span><span class="sim-stage-summary">Optional, C-rescale pressure coupling</span></button><label class="stage-enabled" for="cg-eq2"><input id="cg-eq2" type="checkbox" checked> Run</label></div><div class="sim-stage-body" id="cg-stage-equilibration-2-body"><div class="param-row">
-          <span class="param-item"><label for="cg-eq2-duration">Duration (ns)</label><input id="cg-eq2-duration" type="number" value="10" min="0.001" max="10000" step="1"></span>
-          <span class="param-item"><label for="cg-eq2-dt">Timestep (fs)</label><input id="cg-eq2-dt" type="number" value="20" min="1" max="20" step="1"></span>
-          <span class="param-item"><label for="cg-eq2-temperature">Temperature (K)</label><input id="cg-eq2-temperature" type="number" value="310" min="250" max="370" step="1"></span>
-          <span class="param-item"><label for="cg-eq2-tau-t">Thermostat tau (ps)</label><input id="cg-eq2-tau-t" type="number" value="1" min="0.1" max="20" step="0.1"></span>
-          <span class="param-item"><label for="cg-eq2-pressure">Pressure (bar)</label><input id="cg-eq2-pressure" type="number" value="1" min="0.1" max="100" step="0.1"></span>
-          <span class="param-item"><label for="cg-eq2-tau-p">Barostat tau (ps)</label><input id="cg-eq2-tau-p" type="number" value="5" min="0.1" max="50" step="0.1"></span>
+          <span class="param-item"><label for="cg-eq2-duration">Duration (ns)</label><input id="cg-eq2-duration" type="number" value="10" min="0.001" max="10000" step="any"></span>
+          <span class="param-item"><label for="cg-eq2-dt">Timestep (fs)</label><input id="cg-eq2-dt" type="number" value="20" min="1" max="20" step="any"></span>
+          <span class="param-item"><label for="cg-eq2-temperature">Temperature (K)</label><input id="cg-eq2-temperature" type="number" value="310" min="250" max="370" step="any"></span>
+          <span class="param-item"><label for="cg-eq2-tau-t">Thermostat tau (ps)</label><input id="cg-eq2-tau-t" type="number" value="1" min="0.1" max="20" step="any"></span>
+          <span class="param-item"><label for="cg-eq2-pressure">Pressure (bar)</label><input id="cg-eq2-pressure" type="number" value="1" min="0.1" max="100" step="any"></span>
+          <span class="param-item"><label for="cg-eq2-tau-p">Barostat tau (ps)</label><input id="cg-eq2-tau-p" type="number" value="5" min="0.1" max="50" step="any"></span>
         </div><p class="hint">Pressure geometry is automatically semi-isotropic for bilayers and isotropic for solution systems.</p></div></div>
         <div class="sim-stage-card" style="border-color:#6366f1"><div class="sim-stage-header open"><button type="button" class="sim-stage-toggle" aria-expanded="true" aria-controls="cg-stage-production-body"><span class="sim-stage-icon">&#9679;</span><span class="sim-stage-title">Production</span><span class="sim-stage-summary">Required; starts after the last enabled equilibration stage</span></button></div><div class="sim-stage-body open" id="cg-stage-production-body"><div class="param-row">
-          <span class="param-item"><label for="cg-production-ns">Duration (ns)</label><input id="cg-production-ns" type="number" value="1000" min="1" max="100000" step="100"></span>
-          <span class="param-item"><label for="cg-production-dt">Timestep (fs)</label><input id="cg-production-dt" type="number" value="20" min="1" max="20" step="1"></span>
-          <span class="param-item"><label for="cg-production-temperature">Temperature (K)</label><input id="cg-production-temperature" type="number" value="310" min="250" max="370" step="1"></span>
-          <span class="param-item"><label for="cg-production-tau-t">Thermostat tau (ps)</label><input id="cg-production-tau-t" type="number" value="1" min="0.1" max="20" step="0.1"></span>
-          <span class="param-item"><label for="cg-production-pressure">Pressure (bar)</label><input id="cg-production-pressure" type="number" value="1" min="0.1" max="100" step="0.1"></span>
-          <span class="param-item"><label for="cg-production-tau-p">Barostat tau (ps)</label><input id="cg-production-tau-p" type="number" value="5" min="0.1" max="50" step="0.1"></span>
+          <span class="param-item"><label for="cg-production-ns">Duration (ns)</label><input id="cg-production-ns" type="number" value="1000" min="1" max="100000" step="any"></span>
+          <span class="param-item"><label for="cg-production-dt">Timestep (fs)</label><input id="cg-production-dt" type="number" value="20" min="1" max="20" step="any"></span>
+          <span class="param-item"><label for="cg-production-temperature">Temperature (K)</label><input id="cg-production-temperature" type="number" value="310" min="250" max="370" step="any"></span>
+          <span class="param-item"><label for="cg-production-tau-t">Thermostat tau (ps)</label><input id="cg-production-tau-t" type="number" value="1" min="0.1" max="20" step="any"></span>
+          <span class="param-item"><label for="cg-production-pressure">Pressure (bar)</label><input id="cg-production-pressure" type="number" value="1" min="0.1" max="100" step="any"></span>
+          <span class="param-item"><label for="cg-production-tau-p">Barostat tau (ps)</label><input id="cg-production-tau-p" type="number" value="5" min="0.1" max="50" step="any"></span>
         </div><div class="param-row">
-          <span class="param-item"><label for="cg-output-ps">Trajectory interval (ps)</label><input id="cg-output-ps" type="number" value="100" min="1" step="10"></span>
-          <span class="param-item"><label for="cg-energy-ps">Energy interval (ps)</label><input id="cg-energy-ps" type="number" value="20" min="0.02" step="1"></span>
-          <span class="param-item"><label for="cg-log-ps">Log interval (ps)</label><input id="cg-log-ps" type="number" value="20" min="0.02" step="1"></span>
+          <span class="param-item"><label for="cg-output-ps">Trajectory interval (ps)</label><input id="cg-output-ps" type="number" value="100" min="1" step="any"></span>
+          <span class="param-item"><label for="cg-energy-ps">Energy interval (ps)</label><input id="cg-energy-ps" type="number" value="20" min="0.02" step="any"></span>
+          <span class="param-item"><label for="cg-log-ps">Log interval (ps)</label><input id="cg-log-ps" type="number" value="20" min="0.02" step="any"></span>
           <span class="param-item"><label for="cg-comm-mode">COM removal</label><select id="cg-comm-mode"><option value="Linear">Linear translation</option><option value="None">Disabled</option></select></span>
           <span class="param-item"><label for="cg-comm-interval">COM interval (steps)</label><input id="cg-comm-interval" type="number" value="100" min="1" step="1"></span>
         </div></div></div>
         <div class="sim-stage-card" style="border-color:#2563eb"><div class="sim-stage-header open"><button type="button" class="sim-stage-toggle" aria-expanded="true" aria-controls="cg-stage-hardware-body"><span class="sim-stage-icon">&#9889;</span><span class="sim-stage-title">Execution Hardware</span><span class="sim-stage-summary">Written to run_md.sh; does not change MDP physics</span></button></div><div class="sim-stage-body open" id="cg-stage-hardware-body"><div class="param-row">
-          <span class="param-item"><label>GPU execution</label><label class="hint"><input id="cg-use-gpu" type="checkbox" checked> Enable</label></span>
+          <span class="param-item"><label>GPU execution</label><label class="hint"><input id="cg-use-gpu" type="checkbox"> Enable</label></span>
           <span class="param-item"><label for="cg-gpu-ids">Logical GPU IDs</label><input id="cg-gpu-ids" value="0" pattern="[0-9]+(,[0-9]+)*"></span>
-          <span class="param-item"><label for="cg-threads">Total CPU threads</label><input id="cg-threads" type="number" value="8" min="1" step="1"></span>
+          <span class="param-item"><label for="cg-threads">Total CPU threads</label><input id="cg-threads" type="number" value="{{ default_threads }}" min="1" step="1"></span>
           <span class="param-item"><label for="cg-mpi-ranks">Thread-MPI ranks</label><input id="cg-mpi-ranks" type="number" value="1" min="1" step="1"></span>
         </div><p class="hint">CPU threads must be exactly divisible by ranks. GPU IDs are passed only to short-ranged non-bonded work.</p></div></div>
       </div>
 
+      <div id="replica-options" data-default-threads="{{ default_threads }}">
+        <label><input type="checkbox" id="enable-replicas" aria-controls="replica-settings"> Run simulation replicas</label>
+        <div id="replica-settings" class="hidden">
+          <fieldset class="replica-modes">
+            <legend>When should replicas branch?</legend>
+            <label><input type="radio" name="replica-equilibration" id="replica-independent" value="independent" checked>
+              <span><strong>Independent equilibration</strong><small>Start each replica from the minimized structure with its own velocities.</small></span>
+            </label>
+            <label><input type="radio" name="replica-equilibration" id="replica-shared" value="shared">
+              <span><strong>Shared equilibration</strong><small>Equilibrate once. Start production replicas from the same coordinates with different velocities.</small></span>
+            </label>
+          </fieldset>
+          <label class="replica-number" for="replica-count">Number of replicas
+            <input type="number" id="replica-count" min="2" max="100" step="1" value="3">
+          </label>
+          <output id="replica-plan" for="replica-count replica-independent replica-shared" aria-live="polite"></output>
+          <p class="hint">CPU threads and MPI ranks apply per replica. Choose concurrency on the compute node; each active GPU replica uses one device.</p>
+        </div>
+      </div>
       <div class="panel-actions">
         <button type="button" class="btn back-btn" aria-label="Go to previous step">&larr; Back</button>
         <button type="button" class="btn primary" id="run-btn">&#9654; Build System</button>
       </div>
 
-      <!-- Progress -->
-      <div class="progress-section hidden" id="progress-section">
-        <!-- The shared progress widget is inserted above the retained log. -->
-        <details id="build-log-panel" class="hidden">
-        <summary>Build log</summary>
-        <div class="build-log" id="build-log" style="margin-top:8px;max-height:400px;overflow-y:auto;background:#1e293b;color:#e2e8f0;font-family:monospace;font-size:12px;padding:8px;border-radius:6px;display:none;">
-          <div id="build-log-content"></div>
+      <div id="build-feedback">
+        <div class="progress-section hidden" id="progress-section"></div>
+        <div class="result-section hidden" id="result-section">
+          <h3 id="result-heading"></h3>
+          <div id="result-details"></div>
+          <a class="btn primary" id="download-link">Download ZIP</a>
         </div>
-        </details>
-      </div>
-
-      <!-- Result -->
-      <div class="result-section hidden" id="result-section">
-        <h3 id="result-heading">&#10003; Build Complete</h3>
-        <div id="result-details"></div>
-        <a class="btn primary" id="download-link" href="#">Download ZIP</a>
       </div>
     </section>
 
@@ -213,16 +245,13 @@
           <legend>Protein fragments and residue numbering</legend>
           <label><input type="checkbox" id="input-allow-incomplete">
             Accept an approximate model of the observed protein fragments</label>
-          <p class="hint">Accept missing sequence and split geometric breaks into separate chains.
-            No loop is rebuilt and no bond is made across a gap. Each fragment has independent
-            N/C termini; review their chemistry in Structure Processing (or Martini mapping).
-            A coordinate gap does not establish that the source protein was cleaved.
-            For a continuous protein model, rebuild and validate the missing region before upload.
-            Neither charged ends nor caps replace the missing region.</p>
+          <p class="hint">Split geometric breaks into separate chains. Each fragment keeps its coordinates
+            and receives independent N/C termini. Review the end groups in Structure Processing
+            or Martini mapping. For a continuous protein model, rebuild and validate the missing
+            region before upload.</p>
           <label><input type="checkbox" id="input-renumber-residues">
             Renumber residues from 1 within each resulting chain</label>
-          <p class="hint">Original identifiers remain in the saved structure mapping.
-            Renumbering alone does not repair a structural break.</p>
+          <p class="hint">Renumbering updates residue labels. The saved mapping retains the original identifiers.</p>
         </fieldset>
         <button type="button" class="btn primary" id="input-check-btn">&#10003; Check Upload</button>
         <span id="input-check-status" style="margin-left:8px;font-size:13px;"></span>
@@ -269,6 +298,7 @@
           <div class="orient-method-tabs">
             <button type="button" class="cg-orient-tab active" data-method="ppm" id="cg-orient-tab-ppm">&#9678; Auto</button>
             <button type="button" class="cg-orient-tab" data-method="manual" id="cg-orient-tab-manual">&#9681; Manual Adjustment</button>
+            <button type="button" class="cg-orient-tab" data-method="tm_guided" id="cg-orient-tab-tm">TM-Guided <span class="tm-exp" title="Experimental rigid-body positioning">EXP</span></button>
           </div>
         </div>
 
@@ -280,41 +310,63 @@
           <table>
             <tr><td>Z-offset</td><td id="cg-orient-result-z">— nm</td></tr>
             <tr><td>Tilt refinement</td><td id="cg-orient-result-tilt">—°</td></tr>
-            <tr><td>Description</td><td><span class="hint">Local PPM-like transfer-energy minimization over mapped Martini backbone beads. Review the result because this is not the external OPM/PPM server.</span></td></tr>
+            <tr><td>Description</td><td><span class="hint">Review the orientation calculated locally by PPM-like transfer-energy minimization over mapped Martini backbone beads.</span></td></tr>
           </table>
           <p class="hint" style="margin-top:6px;">&#9432; If the orientation appears incorrect, switch to Manual Adjustment.</p>
           <button type="button" class="btn" id="cg-orient-rerun-btn">&#8635; Re-run</button>
         </div>
 
         <div class="orient-manual hidden" id="cg-orient-manual">
-          <p class="hint">Adjust the automatic base pose. The grey membrane remains fixed; every slider movement previews the exact independent Martini backend transform that Check will save.</p>
+          <p class="hint" id="cg-orient-basis">Adjust from the automatic pose. The membrane moves as you drag. Check saves the protein coordinates.</p>
           <div class="orient-controls">
             <div class="field">
-              <label>Z-offset: <span id="cg-orient-manual-z-val">0.00</span> nm</label>
+              <label>Z-offset: <span id="cg-orient-manual-z-val">0.00</span> nm · <span class="hint" id="cg-orient-manual-z-range"></span></label>
               <div class="slider-with-input">
-                <input type="range" id="cg-orient-manual-z" min="-10" max="10" step="0.05" value="0">
-                <input type="number" id="cg-orient-manual-z-num" value="0.00" min="-10" max="10" step="0.05" style="width:80px">
+                <input type="range" id="cg-orient-manual-z" min="-10" max="10" step="0.01" value="0">
+                <input type="number" id="cg-orient-manual-z-num" value="0.00" min="-10" max="10" step="0.01" style="width:80px">
               </div>
             </div>
             <div class="field">
               <label>Tilt angle: <span id="cg-orient-manual-tilt-val">0</span>°</label>
               <div class="slider-with-input">
-                <input type="range" id="cg-orient-manual-tilt" min="0" max="45" step="1" value="0">
-                <input type="number" id="cg-orient-manual-tilt-num" value="0" min="0" max="45" step="1" style="width:80px">
+                <input type="range" id="cg-orient-manual-tilt" min="0" max="45" step="0.01" value="0">
+                <input type="number" id="cg-orient-manual-tilt-num" value="0" min="0" max="45" step="0.01" style="width:80px">
               </div>
             </div>
             <div class="field">
               <label>Tilt direction: <span id="cg-orient-manual-phi-val">0</span>°</label>
               <div class="slider-with-input">
-                <input type="range" id="cg-orient-manual-phi" min="0" max="360" step="5" value="0">
-                <input type="number" id="cg-orient-manual-phi-num" value="0" min="0" max="360" step="1" style="width:80px">
+                <input type="range" id="cg-orient-manual-phi" min="0" max="360" step="0.01" value="0">
+                <input type="number" id="cg-orient-manual-phi-num" value="0" min="0" max="360" step="0.01" style="width:80px">
               </div>
             </div>
           </div>
         </div>
 
-        <h3 class="info-section-title" style="margin-top:16px;">Membrane Position Preview <span class="hint">— grey planes show membrane</span></h3>
+        <section class="tm-panel hidden" id="cg-orient-guide" aria-label="Transmembrane guidance">
+          <p class="hint">Experimental · Select spans by processed residue number. Each span must cross both core boundaries. Optimize moves the whole complex together.</p>
+          <div class="tm-rows"></div>
+          <div class="tm-actions">
+            <button type="button" class="btn tm-add">+ Add range</button>
+            <button type="button" class="btn primary tm-optimize" id="cg-orient-optimize" disabled>Optimize</button>
+          </div>
+          <details class="tm-sequence"><summary>Pick endpoints from sequence</summary>
+            <p class="hint">Select two residues on one chain for the active range. Hover to see the original number when available.</p>
+            <div class="tm-residues"></div>
+          </details>
+          <p class="hint">Directions follow the sequence from N to C. Named roles place extracellular water at +Z and cytosolic water at −Z. Water-side rules apply to all backbone sites in the range. Interface ranges can touch the membrane.</p>
+          <div class="tm-summary" aria-live="polite"></div>
+        </section>
+        <div class="pose-heading"><h3 class="info-section-title">Membrane position</h3>
+          <button type="button" class="btn hidden" id="cg-orient-undo">Restore last saved pose</button>
+          <button type="button" class="btn pose-reset hidden" id="cg-orient-reset">Reset adjustments</button>
+        </div>
+        <div class="pose-key" id="cg-orient-key">
+          <span class="core">Hydrophobic core</span><span class="head">Headgroups (estimate)</span>
+          <span class="pose-depth"></span>
+        </div>
         <div class="viewer-box" id="cg-orientation-viewer"></div>
+        <div id="cg-orient-quality-report" class="hidden" aria-live="polite"></div>
         <p id="cg-orient-preview-status" class="hint" aria-live="polite"></p>
         <div class="cg-check-row"><button type="button" class="btn primary cg-check-button" id="cg-orientation-check">&#10003; Check Orientation</button><span class="hint" id="cg-orientation-status"></span></div>
       </div>
@@ -350,14 +402,23 @@
       </div>
       <div class="cg-check-row"><button type="button" class="btn primary cg-check-button" id="cg-environment-check">&#10003; Build Environment</button><span class="hint" id="cg-environment-status"></span></div>
       <div class="viewer-box" id="cg-environment-viewer"></div>
-      <p class="hint cg-construction-state-note">This viewer shows the dry COBY construction geometry with topology-defined Martini bead connections. It is not an energy-minimized or equilibrated membrane. Use the exported minimization, NVT, and semi-isotropic NPT stages before interpreting bilayer structure or properties.</p>
+      <p class="hint cg-construction-state-note">This view shows the dry COBY structure with Martini bead connections from the topology. Run energy minimization, NVT and semi-isotropic NPT before measuring bilayer properties.</p>
       <div class="panel-actions"><button type="button" class="btn back-btn">&larr; Back</button><button type="button" class="btn primary next-btn">Next &rarr;</button></div>
     </section>
 
     <section class="panel" id="panel-cg_solvation">
       <h2>CG Solvation</h2>
       <p class="section-desc">Set the solvent padding and add regular Martini water. Target bulk salt is added in the next Ions step.</p>
-      <div class="form-grid"><div class="field checkbox-field"><label><input id="cg-include-solvent" type="checkbox" checked> Include Martini water</label></div><div class="field"><label for="cg-padding" id="cg-padding-label">Z padding above and below the bilayer (nm)</label><input id="cg-padding" type="number" value="2.0" min="1.0" max="8" step="0.1"><span class="hint" id="cg-padding-hint">The membrane X/Y area remains fixed by the bilayer composition.</span></div></div>
+      <div class="form-grid"><div class="field checkbox-field"><label><input id="cg-include-solvent" type="checkbox" checked> Include Martini water</label></div><div class="field"><div id="cg-layer-mode" class="hidden">
+            <label for="cg-layers">Water layers</label>
+            <select id="cg-layers"><option value="equal">Equal thickness</option><option value="separate">Set each side separately</option></select>
+            <div class="form-grid hidden" id="cg-layer-fields">
+              <div class="field"><label for="cg-padding-upper">Upper · +Z (nm)</label><input id="cg-padding-upper" type="number" step="0.1" min="1" max="8" value="2.0" required></div>
+              <div class="field"><label for="cg-padding-lower">Lower · −Z (nm)</label><input id="cg-padding-lower" type="number" step="0.1" min="1" max="8" value="2.0" required></div>
+              <span class="hint">Measured from the outer lipid surfaces. Each layer requires at least 1 nm plus sufficient clearance for protruding solutes.</span>
+            </div>
+          </div>
+          <label for="cg-padding" id="cg-padding-label">Z padding above and below the bilayer (nm)</label><input id="cg-padding" type="number" value="2.0" min="1.0" max="8" step="0.1"><span class="hint" id="cg-padding-hint">The membrane X/Y area remains fixed by the bilayer composition.</span></div></div>
       <div class="cg-check-row"><button type="button" class="btn primary cg-check-button" id="cg-solvation-check">&#10003; Solvate</button><span class="hint" id="cg-solvation-status"></span></div>
       <div class="viewer-box" id="cg-solvation-viewer"></div>
       <div class="panel-actions"><button type="button" class="btn back-btn">&larr; Back</button><button type="button" class="btn primary next-btn">Next &rarr;</button></div>
@@ -389,7 +450,7 @@
           <select id="ff-protein">
             <option value="amber14sb">AMBER ff14SB (GROMACS 2026.3) — project default</option>
           </select>
-          <span class="hint">Amber14SB + GAFF2 is the project default for proteins with organic small molecules. The new native GROMACS Amber14SB port is still validation-pending; production systems require topology and energy QA.</span>
+          <span class="hint" id="ff-amber-hint">Amber14SB + GAFF2 is the project default for proteins with organic small molecules. The new native GROMACS Amber14SB port is still validation-pending; production systems require topology and energy QA.</span>
         </div>
         <div class="field" id="ff-lipid-field">
           <label for="ff-lipid">Lipid Force Field</label>
@@ -536,6 +597,7 @@
           <div class="orient-method-tabs">
             <button type="button" class="orient-tab active" data-method="ppm" id="orient-tab-ppm">&#9678; Auto</button>
             <button type="button" class="orient-tab" data-method="manual" id="orient-tab-manual">&#9681; Manual Adjustment</button>
+            <button type="button" class="orient-tab" data-method="tm_guided" id="orient-tab-tm">TM-Guided <span class="tm-exp" title="Experimental rigid-body positioning">EXP</span></button>
           </div>
         </div>
 
@@ -547,7 +609,7 @@
               <option value="ppm">PPM-like — Wimley-White/TM-helix consensus</option>
               <option value="hmoment">Hydrophobic Moment — Eisenberg consensus scale</option>
               <option value="tmd">TMD Detection — Kyte-Doolittle sliding-window scan</option>
-              <option value="com">Centre of Mass — simple geometric centre</option>
+              <option value="com">Geometric centre</option>
             </select>
           </div>
           <table>
@@ -561,34 +623,55 @@
 
         <!-- Manual adjustment (hidden by default) -->
         <div class="orient-manual hidden" id="orient-manual">
-          <p class="hint">Adjust the protein insertion depth and tilt. The grey membrane remains fixed; the previewed protein coordinates are generated by the same backend module used by Check and Membrane Builder.</p>
+          <p class="hint" id="orient-basis">Adjust from the automatic pose. The membrane moves as you drag. Check saves the protein coordinates.</p>
           <div class="orient-controls">
             <div class="field">
-              <label>Z-offset: <span id="orient-manual-z-val">0.00</span> nm</label>
+              <label>Z-offset: <span id="orient-manual-z-val">0.00</span> nm · <span class="hint" id="orient-manual-z-range"></span></label>
               <div class="slider-with-input">
-                <input type="range" id="orient-manual-z" min="-10.0" max="10.0" step="0.05" value="0">
-                <input type="number" id="orient-manual-z-num" value="0.00" step="0.05" style="width:80px">
+                <input type="range" id="orient-manual-z" min="-10.0" max="10.0" step="0.01" value="0">
+                <input type="number" id="orient-manual-z-num" min="-10" max="10" value="0.00" step="0.01" style="width:80px">
               </div>
             </div>
             <div class="field">
               <label>Tilt angle: <span id="orient-manual-tilt-val">0</span>°</label>
               <div class="slider-with-input">
-                <input type="range" id="orient-manual-tilt" min="0" max="45" step="1" value="0">
-                <input type="number" id="orient-manual-tilt-num" value="0" step="1" min="0" max="45" style="width:80px">
+                <input type="range" id="orient-manual-tilt" min="0" max="45" step="0.01" value="0">
+                <input type="number" id="orient-manual-tilt-num" value="0" step="0.01" min="0" max="45" style="width:80px">
               </div>
             </div>
             <div class="field">
               <label>Tilt direction: <span id="orient-manual-phi-val">0</span>°</label>
               <div class="slider-with-input">
-                <input type="range" id="orient-manual-phi" min="0" max="360" step="5" value="0">
-                <input type="number" id="orient-manual-phi-num" value="0" step="1" min="0" max="360" style="width:80px">
+                <input type="range" id="orient-manual-phi" min="0" max="360" step="0.01" value="0">
+                <input type="number" id="orient-manual-phi-num" value="0" step="0.01" min="0" max="360" style="width:80px">
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Shared 3D viewer — always visible, both Auto and Manual use it -->
-        <h3 class="info-section-title" style="margin-top:16px;">Membrane Position Preview <span class="hint">— grey planes show membrane</span></h3>
+        <!-- Shared orientation viewer -->
+        <section class="tm-panel hidden" id="orient-guide" aria-label="Transmembrane guidance">
+          <p class="hint">Experimental · Select spans by processed residue number. Each span must cross both core boundaries. Optimize moves the whole complex together.</p>
+          <div class="tm-rows"></div>
+          <div class="tm-actions">
+            <button type="button" class="btn tm-add">+ Add range</button>
+            <button type="button" class="btn primary tm-optimize" id="orient-optimize" disabled>Optimize</button>
+          </div>
+          <details class="tm-sequence"><summary>Pick endpoints from sequence</summary>
+            <p class="hint">Select two residues on one chain for the active range. Hover to see the original number when available.</p>
+            <div class="tm-residues"></div>
+          </details>
+          <p class="hint">Directions follow the sequence from N to C. Named roles place extracellular water at +Z and cytosolic water at −Z. Water-side rules apply to all backbone sites in the range. Interface ranges can touch the membrane.</p>
+          <div class="tm-summary" aria-live="polite"></div>
+        </section>
+        <div class="pose-heading"><h3 class="info-section-title">Membrane position</h3>
+          <button type="button" class="btn hidden" id="orient-undo">Restore last saved pose</button>
+          <button type="button" class="btn pose-reset hidden" id="orient-reset">Reset adjustments</button>
+        </div>
+        <div class="pose-key" id="orient-key">
+          <span class="core">Hydrophobic core</span><span class="head">Headgroups (estimate)</span>
+          <span class="pose-depth"></span>
+        </div>
         <div id="orient-viewer" class="mol-viewer"></div>
         <p id="orient-preview-status" class="hint" aria-live="polite"></p>
         <div id="orient-quality-report" class="hidden" aria-live="polite"></div>
@@ -672,7 +755,7 @@
           </label>
         </div>
         <div id="pure-membrane-dry-notice" class="validation-warnings hidden">
-          Dry bilayer export selected. Solvation and ion placement will be omitted; the package will contain the assembled bilayer coordinates and topology. Equilibration of the complete system is still required.
+          Dry bilayer export includes the assembled coordinates and topology. This option skips solvation and ion placement.
         </div>
         <div id="solvation-controls">
         <div class="field">
@@ -681,8 +764,20 @@
           <span class="hint">Selected and compatibility-checked in Step 2. Return to Force Field Selection to change it.</span>
         </div>
         <div class="field">
+          <div id="box-layer-mode" class="hidden">
+            <label for="box-layers">Water layers</label>
+            <select id="box-layers"><option value="equal">Equal thickness</option><option value="separate">Set each side separately</option></select>
+            <div class="form-grid hidden" id="box-layer-fields">
+              <div class="field"><label for="box-padding-upper">Upper · +Z (nm)</label><input id="box-padding-upper" type="number" step="0.1" min="1" max="20" value="2.0" required></div>
+              <div class="field"><label for="box-padding-lower">Lower · −Z (nm)</label><input id="box-padding-lower" type="number" step="0.1" min="1" max="20" value="2.0" required></div>
+              <span class="hint">Measured from the outer lipid surfaces. Each layer requires at least 1 nm plus sufficient clearance for protruding solutes.</span>
+            </div>
+          </div>
           <label for="box-padding" id="box-padding-label">Z Padding (nm) <span class="hint">— water thickness above &amp; below membrane</span></label>
-          <input type="number" id="box-padding" value="2.0" step="0.1" min="0.0">
+          <input type="number" id="box-padding" value="2.0" step="0.1" min="0.0"
+                 aria-describedby="box-padding-hint solv-padding-minimum solv-clearance-warning">
+          <span class="hint hidden" id="solv-padding-minimum"></span>
+          <div id="solv-clearance-warning" class="validation-errors hidden" role="alert"></div>
           <span class="hint" id="box-padding-hint">Box XY is fixed by Membrane step; this padding only extends the Z (vertical) direction.</span>
         </div>
         <div class="field">
@@ -743,8 +838,8 @@
             <option value="replace">Experimental: formal-charge-ranked water replacement</option>
             <option value="mc">Experimental: dimensionless Metropolis site optimization</option>
           </select>
-          <span class="hint">All methods replace complete waters at oxygen coordinates. Seeded random replacement is the validated default. Experimental modes optimize heuristic formal-charge scores; they are not equilibrium ion sampling and should not be interpreted as a physical ion distribution.</span>
-          <span class="warning hidden" id="ion-method-warning">Experimental placement selected. The resulting sites are heuristic starting coordinates only; validate and equilibrate the ion distribution for the intended scientific use.</span>
+          <span class="hint">Each ion replaces a complete water molecule at its oxygen position. Seeded random replacement is the validated default. Experimental methods use formal-charge scores to select initial ion positions.</span>
+          <span class="warning hidden" id="ion-method-warning">Experimental placement scores proteins, nucleic acids, lipids, ligands and retained ions using approximate charge sites. Validate and equilibrate the resulting ion distribution.</span>
         </div>
 
         <div class="field checkbox-field">
@@ -779,7 +874,7 @@
 
         <div class="field">
           <label for="ion-exclusion">Exclusion Radius (nm)</label>
-          <input type="number" id="ion-exclusion" value="0.35" step="0.01" min="0.1" style="width:80px;">
+          <input type="number" id="ion-exclusion" required value="0.35" step="any" min="0.1" max="1" style="width:80px;">
         </div>
 
         <!-- Check button -->
@@ -831,6 +926,7 @@
 <!-- Keep the classic application scripts in source order; they share globals. -->
 <script defer src="/static/resource_queue.js?v={{ version }}"></script>
 <script defer src="/static/app.js?v={{ version }}"></script>
+<script defer src="/static/app_parts/orientation.js?v={{ version }}"></script>
 <script defer src="/static/app_parts/custom_lipids.js?v={{ version }}"></script>
 <script defer src="/static/app_parts/structure_processing.js?v={{ version }}"></script>
 <script defer src="/static/app_parts/simulation.js?v={{ version }}"></script>

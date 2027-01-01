@@ -68,7 +68,7 @@ def test_legacy_resume_cannot_restore_stale_flags_or_jump_to_results(page):
     result = page.execute_async_script("""
         const done = arguments[0];
         const type = {id:'solvator',pipeline:'solvator',
-          visible_modules:['input','forcefield','simparams']};
+          visible_modules:['input','forcefield','structure','simparams']};
         state.taskType = type; state.wizardSteps = type.visible_modules;
         state.completedSteps = new Set([0,1,2]);
         _checkedSteps.add('input'); _checkedSteps.add('forcefield');
@@ -77,6 +77,7 @@ def test_legacy_resume_cannot_restore_stale_flags_or_jump_to_results(page):
         window.fetch = async (url, options) => {
           if (String(url).endsWith('/resume')) return {ok:true,json:async () => ({
             task_type:type, task_type_id:'solvator', pdb_info:{num_atoms:0},
+            step_structure_config:{pH:7.4},step_forcefield_config:{ligand_pH:7},
             steps_completed:['input','forcefield'], input_check_required:true,
             resume_step:'input', current_step:'simparams',
             build_status:{status:'completed',download_available:true,result:{}}
@@ -87,12 +88,14 @@ def test_legacy_resume_cannot_restore_stale_flags_or_jump_to_results(page):
           return originalFetch(url,options);
         };
         resumeTask('legacy-input-gate',2).then(() => done({
+          buildPH:buildModuleConfig("structure").structure.pH,
           step:state.wizardSteps[state.currentStepIdx], checked:Array.from(_checkedSteps),
           completed:Array.from(state.completedSteps), alert:window.resumeAlert,
           next:document.querySelector('#panel-input .next-btn').disabled
         })).catch(e => done({error:String(e)}));
     """)
     assert result.get("alert") is None, result
+    assert result["buildPH"] == 7.4, result
     assert result["step"] == "input", result
     assert result["checked"] == result["completed"] == []
     assert result["next"] is True
@@ -422,3 +425,28 @@ def test_source_tooltips_keep_insertion_codes_in_upload_view(page):
           .filter(x=>x.textContent).map(x=>x.title);
     """)
     assert result == ["ALA 1 · Deposited: R:27A", "GLY 2 · Deposited: R:27B"]
+
+
+@pytest.mark.parametrize("status", [200, 502])
+def test_filter_empty_response_explains_failure_without_replaying_write(page, status):
+    page.execute_async_script("selectTaskType('solvator').then(arguments[0])")
+    result = page.execute_async_script(
+        """
+        const [status,done]=arguments;
+        state.taskId='a'.repeat(32);
+        const sent=[];
+        window.fetch=async(url,options)=>{
+          if(options?.method==='POST') sent.push(url.split('/')[2]);
+          return new Response('',{status});
+        };
+        _doCheckStep('input','input-check-status','input-check-btn').then(()=>done({
+          sent,passed:_checkedSteps.has('input'),
+          text:document.getElementById('input-readiness-report').textContent
+        }));
+        """,
+        status,
+    )
+    assert result["sent"] == ["filter-pdb"]
+    assert not result["passed"]
+    assert "Please retry" in result["text"]
+    assert "JSON" not in result["text"]

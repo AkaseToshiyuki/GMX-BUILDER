@@ -8,7 +8,7 @@ from pathlib import Path
 from gmxbuilder.core.enums import ComponentKind
 from gmxbuilder.core.exceptions import ModuleConfigError
 from gmxbuilder.io.mdp import derive_velocity_seed
-from gmxbuilder.modules.export.layout import STRUCTURE_DIR, TOPOLOGY_DIR
+from gmxbuilder.modules.export.single import write_single_script
 
 
 def normalize_protocol(
@@ -304,48 +304,4 @@ def write_run_script(
     config: dict,
     execution: dict | None = None,
 ) -> None:
-    from gmxbuilder.runtime.hardware import normalize_simulation_hardware
-
-    hardware = normalize_simulation_hardware(execution)
-    gpu = ""
-    if hardware["use_gpu"]:
-        # Martini's validated protocol uses Reaction-Field electrostatics, so
-        # requesting PME offload is both meaningless and rejected by GROMACS.
-        gpu_ids = "".join(str(value) for value in hardware["gpu_ids"])
-        gpu = f' -nb gpu -gpu_id "{gpu_ids}"'
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        'GMX="${GMX:-gmx}"',
-        f"NTMPI=${{NTMPI:-{hardware['mpi_ranks']}}}",
-        f"NTOMP=${{NTOMP:-{hardware['omp_threads']}}}",
-        (
-            'command -v "$GMX" >/dev/null || { echo "GROMACS executable not found: $GMX" >&2; exit '
-            "127; }"
-        ),
-        f'coord="{STRUCTURE_DIR}/input.gro"',
-        'checkpoint=""',
-    ]
-    for stage, filename in stages:
-        lines += [
-            f'echo "[GMXBUILDER] Preparing {stage}"',
-            'if [[ -n "$checkpoint" ]]; then',
-            (
-                f'  "$GMX" grompp -f "mdp/{filename}" -c "$coord" -t "$checkpoint" '
-                f"-p {TOPOLOGY_DIR}/topol.top -n "
-                f'{STRUCTURE_DIR}/index.ndx -o "{stage}.tpr" -maxwarn 0'
-            ),
-            "else",
-            (
-                f'  "$GMX" grompp -f "mdp/{filename}" -c "$coord" -p {TOPOLOGY_DIR}/topol.top '
-                f"-n {STRUCTURE_DIR}/index.ndx -o "
-                f'"{stage}.tpr" -maxwarn 0'
-            ),
-            "fi",
-            f'"$GMX" mdrun -deffnm "{stage}" -ntmpi "$NTMPI" -ntomp "$NTOMP"{gpu}',
-            f'coord="{stage}.gro"',
-            # Steepest descent writes coordinates but no dynamics checkpoint.
-            'checkpoint=""' if stage == "mini" else f'checkpoint="{stage}.cpt"',
-        ]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    path.chmod(0o755)
+    write_single_script(path, stages, execution, atomistic=False)

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "asset_version": 7,
-  "software_version": "0.9.143",
+  "asset_version": 8,
+  "software_version": "1.0.50",
   "scope": "initialization_conformers_only",
   "catalog_entries": 336,
-  "ready_entries": 37,
+  "ready_entries": 31,
   "gaff_parameter_cache_count": 67,
   "entries": [
     {
@@ -229,58 +229,6 @@
       "amber_mixed_ready": false
     },
     {
-      "lipid_name": "POP2",
-      "force_field": "amber14sb",
-      "lipid_ff": "gaff2",
-      "parameter_family": "amber-gaff2",
-      "n_conformations": 1240,
-      "validation_scope": {
-        "kind": "initialization",
-        "label": "Initialization conformers",
-        "description": "Validated for initial construction; bulk membrane equilibrium is not certified. Equilibrate the constructed system before production MD."
-      },
-      "amber_mixed_ready": true
-    },
-    {
-      "lipid_name": "POP2",
-      "force_field": "charmm36m",
-      "lipid_ff": "charmm36m",
-      "parameter_family": "charmm36m-lipid",
-      "n_conformations": 1640,
-      "validation_scope": {
-        "kind": "initialization",
-        "label": "Initialization conformers",
-        "description": "Validated for initial construction; bulk membrane equilibrium is not certified. Equilibrate the constructed system before production MD."
-      },
-      "amber_mixed_ready": false
-    },
-    {
-      "lipid_name": "POP3",
-      "force_field": "charmm36m",
-      "lipid_ff": "charmm36m",
-      "parameter_family": "charmm36m-lipid",
-      "n_conformations": 880,
-      "validation_scope": {
-        "kind": "initialization",
-        "label": "Initialization conformers",
-        "description": "Validated for initial construction; bulk membrane equilibrium is not certified. Equilibrate the constructed system before production MD."
-      },
-      "amber_mixed_ready": false
-    },
-    {
-      "lipid_name": "POP3",
-      "force_field": "charmm36",
-      "lipid_ff": "charmm36",
-      "parameter_family": "charmm36-lipid",
-      "n_conformations": 1480,
-      "validation_scope": {
-        "kind": "initialization",
-        "label": "Initialization conformers",
-        "description": "Validated for initial construction; bulk membrane equilibrium is not certified. Equilibrate the constructed system before production MD."
-      },
-      "amber_mixed_ready": false
-    },
-    {
       "lipid_name": "POPC",
       "force_field": "amber14sb",
       "lipid_ff": "lipid21",
@@ -377,32 +325,6 @@
       "lipid_ff": "charmm36",
       "parameter_family": "charmm36-lipid",
       "n_conformations": 4096,
-      "validation_scope": {
-        "kind": "initialization",
-        "label": "Initialization conformers",
-        "description": "Validated for initial construction; bulk membrane equilibrium is not certified. Equilibrate the constructed system before production MD."
-      },
-      "amber_mixed_ready": false
-    },
-    {
-      "lipid_name": "POPI",
-      "force_field": "charmm36m",
-      "lipid_ff": "charmm36m",
-      "parameter_family": "charmm36m-lipid",
-      "n_conformations": 2520,
-      "validation_scope": {
-        "kind": "initialization",
-        "label": "Initialization conformers",
-        "description": "Validated for initial construction; bulk membrane equilibrium is not certified. Equilibrate the constructed system before production MD."
-      },
-      "amber_mixed_ready": false
-    },
-    {
-      "lipid_name": "POPI",
-      "force_field": "charmm36",
-      "lipid_ff": "charmm36",
-      "parameter_family": "charmm36-lipid",
-      "n_conformations": 2520,
       "validation_scope": {
         "kind": "initialization",
         "label": "Initialization conformers",

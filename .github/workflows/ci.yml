@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+env:
+  UV_PYTHON: "3.13"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -23,8 +26,8 @@ jobs:
     name: Lint and format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       # Ruff alone: no project dependencies are needed to check style, and
@@ -36,22 +39,18 @@ jobs:
         run: uvx ruff@0.16.2 format --check --config pyproject.toml src tests scripts
 
   test:
-    name: Tests (Python ${{ matrix.python-version }})
+    name: Tests (Python 3.13)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # The declared floor and the current default, not every version in
-        # between: the middle ones have never caught anything the ends did not.
-        python-version: ["3.10", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       - name: Install dependencies
-        run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
+        run: uv sync --locked --extra dev --python "$UV_PYTHON"
+      - name: Fetch the Martini 3 parameter file
+        run: git lfs pull --include="src/gmxbuilder/data/martini3/v3.0.0/martini_v3.0.0.itp" --exclude=""
       - name: Install pinned external force fields
         run: uv run --no-sync python scripts/install_external_assets.py
       - name: Run tests
@@ -62,13 +61,19 @@ jobs:
           GMXBUILDER_RATE_LIMIT_DB: ${{ runner.temp }}/gmxbuilder-rate-limits.sqlite3
         run: uv run --no-sync pytest -q -rs --construction-only --maxfail=5
 
+      - name: Verify private V4 admission
+        if: github.event.repository.private
+        run: uv run --no-sync pytest -q --maxfail=1 Private/v4_admission/test_publish.py
+
   browser:
     name: Page health (headless Firefox)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7.0.1
+      - name: Materialize Martini topology
+        run: git lfs pull --include="src/gmxbuilder/data/martini3/v3.0.0/martini_v3.0.0.itp" --exclude=""
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
       # Firefox ships on the runner image; geckodriver does not.
@@ -76,7 +81,7 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install dependencies
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --extra dev --python "$UV_PYTHON"
       # The page-health checks boot the real application and drive a browser at
       # it. They are the only checks that can see a white screen: the classic
       # scripts share one global scope, so a throw part-way through one file
@@ -94,12 +99,12 @@ jobs:
         run: uv run --no-sync pytest -q -rs --construction-only --maxfail=5 -m browser tests/
 
   dependency-audit:
-    name: Locked dependency advisories
+    name: Locked dependency advisories (Python 3.13)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Install locked runtime and development dependencies
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --extra dev --python "$UV_PYTHON"
       - name: Audit installed locked dependencies
         run: uv run --no-sync pip-audit
